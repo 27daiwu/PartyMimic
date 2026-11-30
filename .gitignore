@@ -29,7 +29,7 @@ runs/
 *.pth
 *.onnx
 !checkpoints/*.pt
-!deploy/partymimic_cpp/assets/policy.onnx
+!deploy/partymimic_cpp/assets/ssb/policy.onnx
 
 # ---- trajectories / media derived from CC BY-NC-ND LAFAN1 motions
 *.mp4

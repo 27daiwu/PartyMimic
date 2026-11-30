@@ -22,7 +22,6 @@
 
 #include "pm/app.hpp"
 #include "pm/exit_policy.hpp"
-#include "pm/frozen.hpp"
 #include "pm/logtool.hpp"
 #include "pm/runlog.hpp"
 #include "pm/version.hpp"
@@ -950,7 +949,10 @@ int logtool_check(const std::string& dir, bool quiet_pass) {
     size_t s = manifest.find("\"sha256\":");
     jstring(manifest, "policy_onnx", pol, s); jstring(manifest, "policy_params", par, s); jstring(manifest, "motion_bin", mot, s);
     jstring(manifest, "program_version", ver);
-    bool a = pol == FROZEN_SHA256_POLICY, bb = par == FROZEN_SHA256_POLICY_PARAMS, c = mot == FROZEN_SHA256_MOTION;
+    std::string ep, epar, em;  // the values config.yaml demanded for this dance at the time of the run (manifest "expected")
+    const size_t sx = manifest.find("\"expected\":");
+    jstring(manifest, "policy_onnx", ep, sx); jstring(manifest, "policy_params", epar, sx); jstring(manifest, "motion_bin", em, sx);
+    bool a = !ep.empty() && pol == ep, bb = !epar.empty() && par == epar, c = !em.empty() && mot == em;
     C.ok(a && bb && c, "manifest_frozen_hashes", std::string("policy ") + (a ? "OK" : "MISMATCH " + pol) + ", params " + (bb ? "OK" : "MISMATCH") + ", motion " + (c ? "OK" : "MISMATCH") + ", program " + ver);
   }
   Csv tr;
@@ -1099,7 +1101,9 @@ int logtool_replay(const std::string& dir, const std::string& onnx, double tol) 
   return (bad == 0 && nrec > 0) ? 0 : 1;
 }
 
-int run_logtool(int argc, char** argv, const Paths& P) {
+int run_logtool(int argc, char** argv, const Paths& P0) {
+  Paths P = P0;
+  std::string derr;
   if (argc < 2) { fprintf(stderr, "usage: partymimic logtool finalize|check|replay <run_dir> [--onnx FILE] [--tol 1e-5]\n"); return 2; }
   std::string cmd = argv[0], dir = argv[1];
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
@@ -1110,7 +1114,10 @@ int run_logtool(int argc, char** argv, const Paths& P) {
   }
   if (cmd == "check") return logtool_check(dir, false);
   if (cmd == "replay") {
-    std::string onnx = P.asset("policy.onnx");
+    std::string manifest_doc, dn;
+    if (read_file(dir + "/manifest.json", manifest_doc)) dn = json_find_string(manifest_doc, "dance");  // the dance of the run selects its model
+    if (!P.select_dance(dn, derr) && !P.select_dance("", derr)) { fprintf(stderr, "logtool: %s\n", derr.c_str()); return 2; }
+    std::string onnx = P.dance.onnx;
     double tol = 1e-5;  // same CPU architecture: bit-exact (0); aarch64 robot log replayed on x86: float32 rounding <= ~3e-6
     for (int i = 2; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--onnx")) onnx = argv[i + 1]; else if (!strcmp(argv[i], "--tol")) tol = atof(argv[i + 1]); }
     return logtool_replay(dir, onnx, tol);

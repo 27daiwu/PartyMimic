@@ -7,7 +7,7 @@
 
 | 文件 | 内容 | 写入方式 |
 |---|---|---|
-| `manifest.json` | 程序版本/编译时间、**可执行文件、policy.onnx、policy_params、motion.bin、fk_chain、site.conf、modes.conf 的 sha256**，与冻结值是否一致，运行参数（模式、run_s、authority、ramp、ref_mode、命令行），kp/kd/default/action_scale/限位/力矩限，安全门阈值，obs 布局 | CHECKING 阶段写一次 |
+| `manifest.json` | 程序版本/编译时间、**可执行文件、policy.onnx、policy_params、motion.bin、fk_chain、config.yaml runtime、modes.conf 的 sha256**，与冻结值是否一致，运行参数（模式、run_s、authority、ramp、ref_mode、命令行），kp/kd/default/action_scale/限位/力矩限，安全门阈值，obs 布局 | CHECKING 阶段写一次 |
 | `trace.csv` | **每个控制 tick 一行**（见 §2） | 异步 |
 | `obs.bin` | 每个 tick 送入 ONNX 的**原始 4 个输入**（float32，逐位）→ 逐 tick 回放 | 异步 |
 | `state_stream.bin` | **每个 rt/lowstate 样本**（真机实测约 1 kHz，G1 `tick` 是毫秒计数；dev 回环 500 Hz）：接管前 5 s（pre-roll）+ 运行 + 退出确认后 2 s | 异步 |
@@ -61,7 +61,7 @@ guardian 接管时另写 `logs/guardian/takeover_<时间>/`（events、每个 HO
 ## 6. 说明与局限
 - “DDS 延迟”：`dds_loop_ms` = 本机发布 → 自己的订阅者收到的时间（DDS 栈 + 调度），`send_us` = Write 调用耗时，`state_age_*` = 状态样本到达到被使用的年龄，lowstate 传输抖动由「到达时间 − 机器人 tick」去漂移得到。**机器人侧收到指令的真实单向延迟无法由机载程序测得**，只能用 `command_to_response_lag`（指令变化到实测变化的相关滞后）间接估计。
 - `tau_est` 是驱动器估计力矩（含摩擦/负载），不等于 `tau_pd`；分析时用 `pd` 子命令的回归与滞后。
-- 每次 12 s 运行约 10 MB（≈0.9 MB/s，线性增长：60 s 约 55 MB；runner 的 `log_disk_space` 准入项会按本次 run_s 显示估算）（trace 3 MB + obs 3.5 MB + state_stream 4 MB）；`site.conf` 的 `log_obs 0` / `log_state_stream 0` 可关闭二进制流，**不建议**。
+- 每次 12 s 运行约 10 MB（≈0.9 MB/s，线性增长：60 s 约 55 MB；runner 的 `log_disk_space` 准入项会按本次 run_s 显示估算）（trace 3 MB + obs 3.5 MB + state_stream 4 MB）；`config.yaml runtime` 的 `log_obs 0` / `log_state_stream 0` 可关闭二进制流，**不建议**。
 
 ## 7. P5.3 新增
 - `trace.csv`：新增 `tau_ff:*`（实际发出的前馈力矩，默认 0）、`tau_train:*`（训练执行器对**未裁剪** `q_policy` 会给的力矩，力矩上限内饱和）。

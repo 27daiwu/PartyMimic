@@ -195,10 +195,12 @@ std::string report_json(const TakeOverReport& r, const std::string& action) {
 
 }  // namespace
 
-int run_guardian(int argc, char** argv, const Paths& P) {
+int run_guardian(int argc, char** argv, const Paths& P0) {
+  Paths P = P0;
   Args a;
   std::string err;
   if (!a.parse(argc, argv, flags_guardian(), err)) { fprintf(stderr, "guardian: %s\n", err.c_str()); return 2; }
+  if (!P.select_dance(a.get("--dance"), err)) { fprintf(stderr, "guardian: %s\n", err.c_str()); return 2; }  // robot-level parameters (kp/kd/limits) are identical for every dance of a config: check_seal enforces it
   const bool sim = a.has("--sim");
   const std::string iface = a.get("--iface");
   const int domain = sim ? SIM_DOMAIN : (int)a.num("--domain", 0);
@@ -211,7 +213,7 @@ int run_guardian(int argc, char** argv, const Paths& P) {
   log_set_tag("[guardian]");
   {  // V1.8: identity gate (package id vs files vs the service that started me) BEFORE any DDS object; rc 2 = deterministic refusal (the service does not restart-loop on it)
     std::string why;
-    if (!identity_gate(P, sim, a.get("--expect-id"), false, why)) { logf("REFUSED: %s", why.c_str()); fprintf(stderr, "guardian: %s\n", why.c_str()); return 2; }
+    if (!identity_gate(P, a.get("--expect-id"), false, why)) { logf("REFUSED: %s", why.c_str()); fprintf(stderr, "guardian: %s\n", why.c_str()); return 2; }
   }
   // V1.8: ONE guardian per machine. The lock is held for the whole life of the process (closed by the kernel at exit). A guardian that is still finishing ("normal end") while the service starts the next one
   // is waited for up to 4 s; a second LIVE guardian (older build / second service) makes this one exit with rc 3 (a retry with backoff, not a configuration error).
@@ -230,11 +232,11 @@ int run_guardian(int argc, char** argv, const Paths& P) {
   for (int s : {SIGINT, SIGTERM, SIGHUP}) sigaction(s, &sa, nullptr);
 
   Ctx cx;
-  cx.site = Site::load(P.config + "/site.conf");
+  cx.site = Site::from_config(P.cfg);
   if (!cx.site.err.empty()) { fprintf(stderr, "guardian: %s\n", cx.site.err.c_str()); return 2; }
   cx.site.exit.estop_file = estop_file;
   Params params;
-  if (!Params::load(P.asset("policy_params.txt"), params, err)) { fprintf(stderr, "guardian: %s\n", err.c_str()); return 2; }
+  if (!Params::load(P.dance.params, params, err)) { fprintf(stderr, "guardian: %s\n", err.c_str()); return 2; }
   cx.params = &params;
   cx.guard.reset(new SafetyGuard(params, cx.site.guard));
   cx.alive_file = alive_file;
@@ -365,23 +367,25 @@ int run_guardian(int argc, char** argv, const Paths& P) {
 }
 
 // Normal (non-emergency) hand-back: ONLY if the robot is positively in user control (GetFsmId == user fsm) and no runner holds the lock. Same ExitPolicy.
-int run_release(int argc, char** argv, const Paths& P) {
+int run_release(int argc, char** argv, const Paths& P0) {
+  Paths P = P0;
   Args a;
   std::string err;
   if (!a.parse(argc, argv, {}, err)) { fprintf(stderr, "release: %s\n", err.c_str()); return 2; }
+  if (!P.select_dance(a.get("--dance"), err)) { fprintf(stderr, "release: %s\n", err.c_str()); return 2; }
   std::string iface = a.get("--iface");
   if (iface.empty()) { fprintf(stderr, "usage: partymimic release --iface IFACE [--domain 0] [--user-fsm 1000] [--exit-mode AUTO|WALKRUN|PASSIVE]\n"); return 2; }
   int uf = (int)a.num("--user-fsm", USER_FSM_EXPECTED);
   std::string mode = a.get("--exit-mode", "AUTO");
   if (mode != "AUTO" && mode != "WALKRUN" && mode != "PASSIVE") { fprintf(stderr, "release: --exit-mode must be AUTO|WALKRUN|PASSIVE\n"); return 2; }
-  { std::string why; if (!identity_gate(P, iface == "lo", "", false, why)) { printf("REFUSED: %s\n", why.c_str()); return 2; } }  // V1.8: scripts/configs/executable of one package only
+  { std::string why; if (!identity_gate(P, "", false, why)) { printf("REFUSED: %s\n", why.c_str()); return 2; } }  // V1.8: scripts/configs/executable of one package only
   LockInfo li = lock_probe(a.get("--lock-path", DEFAULT_LOCK));
   if (li.held) { printf("REFUSED: a runner (pid %d) holds the control lock. Stop it first (./stop.sh).\n", li.pid); return 2; }
   Ctx cx;
-  cx.site = Site::load(P.config + "/site.conf");
+  cx.site = Site::from_config(P.cfg);
   if (!cx.site.err.empty()) { fprintf(stderr, "release: %s\n", cx.site.err.c_str()); return 2; }
   Params params;
-  if (!Params::load(P.asset("policy_params.txt"), params, err)) { fprintf(stderr, "release: %s\n", err.c_str()); return 2; }
+  if (!Params::load(P.dance.params, params, err)) { fprintf(stderr, "release: %s\n", err.c_str()); return 2; }
   cx.params = &params;
   cx.logs = P.logs;
   cx.guard.reset(new SafetyGuard(params, cx.site.guard));

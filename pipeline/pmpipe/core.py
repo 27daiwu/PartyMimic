@@ -2,7 +2,7 @@
 
 Design rules
   * One output directory per dance: results/<dance>/ (override the root with PM_RESULTS). Nothing outside results/<dance>/ is ever written
-    (SSB history under results/p0..p5, deploy/partymimic_cpp, src/, tools/ are read-only inputs).
+    (deploy/partymimic_cpp, src/, tools/ are read-only inputs).
   * Run layout. A dance can hold several runs (one per training-config version / experiment). The legacy YTHN run that predates this
     pipeline lives in the *flat* layout (results/ythn/training/run, eval, best, final ...); new runs use the *nested* layout
     results/<dance>/runs/<run_id>/{train,eval,best,final,state,logs,tb,gate,reports,deploy,analysis}. Both are addressed through `Run`.
@@ -30,9 +30,6 @@ CONFIGS = PIPE / "configs"
 RESULTS = Path(os.environ.get("PM_RESULTS", REPO / "results"))
 DATASETS = Path(os.environ.get("PM_DATASETS", "/home/unitree/motion_datasets/video"))
 PY = str(REPO / ".venv/bin/python")  # main env: torch / mjlab / mujoco-warp (training, evaluation, ONNX export)
-S2R = Path(os.environ.get("PM_SIM2REAL", REPO.parent / "sim2real_party_p0_patched"))
-S2R_PY = str(S2R / ".venv/bin/python")  # py3.10 env with the sim2real G1 model (Sim2Sim, deploy asset export)
-SUPERMIMIC = Path(os.environ.get("PM_SUPERMIMIC", REPO.parent / "unitree_rl_mjlab/extensions/supermimic"))
 CPP = REPO / "deploy/partymimic_cpp"  # latest C++ deployment framework (read-only input)
 TMUX = shutil.which("tmux") or os.path.expanduser("~/.local/bin/tmux")
 # directories of SSB / earlier projects that a dance name must never collide with
@@ -163,9 +160,9 @@ class Dance:
         self.motions = self.dir / "motions"
         self.metrics = self.dir / "metrics"
 
-    # source files (never written)
-    def source_pkl(self, override: str | None = None) -> Path:
-        return Path(override) if override else self.src_dir / "robot_motion.pkl"
+    # source: the Video2Robot project of the dance (never written)
+    @property
+    def source_dir(self) -> Path: return self.src_dir / "partymimic"
 
     # derived motion files (same names as the validated YTHN layout)
     @property

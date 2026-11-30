@@ -141,9 +141,9 @@ requested_mode, final_mode, final_fsm, recovery_ok, walkrun_recovered, confirmed
 * guardian 触发 → 先决策（µs）→ **SIGKILL 唯一写者并等待回收** → 同一个 `ExitExecutor`（立即 RPC + HOLD/DAMP 帧 + FSM 确认 + 兜底）。runner 已消失时（崩溃）先做一次 `GetFsmId`（`precheck`）：FSM 已是 WalkRun 家族就不再盲发 RPC，只做稳定确认。
 * guardian 的心跳现在由独立线程写，接管过程中不中断。
 
-## 9. 可配置项（`config/site.conf`，默认即下表；范围检查强制，越界 = runner/guardian 拒绝启动）
+## 9. 可配置项（`config.yaml (runtime)`，默认即下表；范围检查强制，越界 = runner/guardian 拒绝启动）
 
-| site.conf 键 | 字段 | 默认 | 范围 |
+| config.yaml runtime 键 | 字段 | 默认 | 范围 |
 |---|---|---|---|
 | `unstable_tilt_rad` | `ExitConfig.unstable_tilt_rad` | 0.40 | [0.1, fallen) |
 | `unstable_soft_tilt_rad` | `unstable_soft_tilt_rad` | 0.30 | [0.05, unstable_tilt] |

@@ -94,7 +94,7 @@ class TestOneclickRules(unittest.TestCase):
         from types import SimpleNamespace
         from pmpipe import package as P
         from pmpipe.core import load_cfg, sha256
-        cfg = load_cfg("train", "robust_d_v1"); dcfg = load_cfg("deploy", "cpp_g1_v3_2")
+        cfg = load_cfg("train", "robust_d_v1"); dcfg = load_cfg("deploy", "cpp_g1_v4")
         def run(**m):
             man = dict(train_cfg="robust_d_v1", train_cfg_frozen=cfg["_path"], gpu=dict(num_envs=cfg["num_envs"]), smoke=False); man.update(m.pop("man", {}))
             gate = m.pop("gate", True)
@@ -105,7 +105,7 @@ class TestOneclickRules(unittest.TestCase):
             g, reasons = P.grade_package(r, dcfg)
             self.assertEqual(g, "experimental", why); self.assertTrue(any(why in x for x in reasons), (why, reasons))
         self.assertEqual(P.grade_package(run(), dcfg, force_experimental=True)[0], "experimental")
-        self.assertEqual(P.grade_package(run(), load_cfg("deploy", "cpp_g1_v3_1"))[0], "experimental")
+        self.assertEqual(P.grade_package(run(), dict(dcfg, name="cpp_g1_other"))[0], "experimental")
 
     def test_launcher_and_cli_wiring(self):
         from pmpipe import cli, oneclick as O

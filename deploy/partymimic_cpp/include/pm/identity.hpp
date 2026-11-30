@@ -1,12 +1,11 @@
-// V1.8 package identity, seal check and framework-process scan. No DDS, no robot access: safe to call before anything else exists.
+// Identity of THIS installation and the framework-process scan. No DDS, no robot access: safe to call before anything else exists.
 //
-// WHY (field log logs.zip, ROOT_CAUSE.md): an old V1.6 service/guardian/standby-runner stayed alive after the V1.6.1 files were unpacked over the same directory. Two frameworks then shared the
-// same fixed files (runner_status.json / TRIGGER / GO / guardian.alive / control lock) and the same remote controller.
-// RULES:
-//   * the executable carries ONE package id (version.hpp, written at packaging time). The package carries PACKAGE_ID.json (identity) + PACKAGE.SHA256 (every shipped file except config/site.conf), site.conf
-//     carries `package_id <id>`. service / runner / guardian / release refuse to start (rc 2, exact reason in the log) if any of these disagree, or if the process that started them (--expect-id) is another build.
-//   * an unsealed development build (package id "dev-unsealed") only runs with --sim.
-//   * only processes of this program (executable name `partymimic`, sub-command service|runner|guardian|release, same user) are ever looked at; stale ones are cleaned up cautiously (see cleanup_stale).
+// V2.3 (fixed deployment template): there is ONE framework (version string PM_VERSION) and ONE editable config.yaml. The identity of a process is derived at start-up:
+//   package_id = first 16 hex of sha256( sha256(executable) + ":" + sha256(config.yaml) )
+// service / runner / guardian / release hand it to each other (--expect-id) and refuse to run when they disagree, i.e. when the executable was replaced or config.yaml was edited AFTER the
+// service started (stop + start the service to apply a new config). Assets are verified against the sha256 values recorded in config.yaml (per dance), not against constants compiled in.
+// WHY (field log, V1.8 ROOT_CAUSE.md): an old service/guardian/standby-runner stayed alive after new files were unpacked over the same directory; two frameworks then shared the fixed
+// runtime files (runner_status.json / TRIGGER / GO / guardian.alive / control lock) and the same remote controller. The process scan / cleanup below is unchanged.
 #pragma once
 #include <functional>
 #include <string>
@@ -14,24 +13,31 @@
 
 namespace pm {
 
-struct Identity { std::string version, package_id, framework_hash, deploy_cfg, policy_name; bool sealed = false; };
-const Identity& self_identity();  // compiled in
-std::string identity_line();      // one line for logs: "V1.8.0 package <id> framework <hash12> deploy <cfg> policy <name>"
+struct Paths;
+struct Identity { std::string version, package_id, framework_hash /*sha256 of the executable*/, deploy_cfg /*config.yaml `package`*/, policy_name /*selected dance*/; bool sealed = true; };
+void identity_init(const Paths& p);   // computed once per process, right after Paths::resolve()
+void identity_set_dance(const std::string& name);
+const Identity& self_identity();
+std::string identity_line();          // "V2.3.0 package <id> exe <hash12> config <label> dance <name>"
+// macros keep the (many) call sites readable: they are plain runtime strings now
+const char* pm_package_id();
+const char* pm_framework_hash();
+const char* pm_deploy_cfg();
+const char* pm_policy_name();
+#define PM_PACKAGE_ID (::pm::pm_package_id())
+#define PM_FRAMEWORK_HASH (::pm::pm_framework_hash())
+#define PM_DEPLOY_CFG (::pm::pm_deploy_cfg())
+#define PM_POLICY_NAME (::pm::pm_policy_name())
 
 struct SealReport {
   bool ok = true;
-  bool sealed = false;                // false = development tree (no package id compiled in)
-  std::string package_id_file;        // PACKAGE_ID.json "package_id" ("" = no file)
-  std::string package_id_site;        // site.conf "package_id" ("" = none)
   std::vector<std::string> problems;  // every disagreement, human readable
-  std::vector<std::string> warnings;  // non-fatal (site.conf edited after packaging, unsealed tree in --sim next to a sealed package)
+  std::vector<std::string> warnings;
   std::string summary() const;        // "OK ..." | "MISMATCH: a; b; ..."
 };
-// Cross-check of the executable's compiled-in identity against the files in `root` (+ the assets when include_assets).
-// sim=true allows the unsealed development build. runtime files verified against PACKAGE.SHA256: scripts, config/modes.conf, fk_chain/SHA256SUMS, include/pm/version.hpp, PACKAGE_ID.json (+ assets).
-SealReport check_seal(const std::string& root, bool sim, bool include_assets);
-SealReport check_seal_as(const Identity& me, const std::string& root, bool sim, bool include_assets);  // same with an explicit compiled-in identity (selfcheck 7m, tests)
-std::string read_site_package_id(const std::string& site_conf);  // helper (tests)
+// Installation check: config.yaml valid and for this framework version, no file of an OLDER package left in the directory (authorize.sh, config/*.conf, PACKAGE.SHA256 ...),
+// and, when include_assets, every dance's model files present with the sha256 recorded in config.yaml.
+SealReport check_seal(const Paths& p, bool include_assets);
 
 // ---- process scan (/proc)
 struct ProcInfo {

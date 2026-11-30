@@ -447,8 +447,8 @@ scn_log_complete() {
   check "logtool check: files well-formed, rows consistent, time order, frozen hashes" 'ltool check "$R" >"$LG/check.out" 2>&1; grep -q "LOGCHECK PASS" "$LG/check.out"'
   check "bit-exact policy replay: obs.bin through the ONNX model reproduces every logged action (tolerance 1e-6)" 'ltool replay "$R" > "$LG/replay.out" 2>&1; grep -q "REPLAY PASS" "$LG/replay.out"'
   echo "  [info] $(cat "$LG/replay.out" | cut -c1-200)"
-  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.site_conf "$R/manifest.json")" = "$(sha256sum "$HERE/config/site.conf" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V1.8.0 ] && [ "$(jq -r .policy_name "$R/manifest.json")" = robust_d_it12000 ]'
-  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V1.8.0 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
+  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.site_conf "$R/manifest.json")" = "$(sha256sum "$HERE/config/site.conf" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V1.8.0 ] && [ "$(jq -r .policy_name "$R/manifest.json")" = robust_d_it12000 ]'
+  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V2.3.0 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
   check "run_report timing (dt / inference / state age / send / DDS loopback), lowstate loss, log stats present; no dropped log records" '[ "$(rrj .timing.dt_ms.p99)" != null ] && [ "$(rrj .timing.infer_ms.max)" != null ] && [ "$(rrj .timing.state_age_ms.max)" != null ] && [ "$(rrj .timing.dds_loopback_ms.max)" != null ] && [ "$(rrj .timing.lowstate_lost_est)" != null ] && [ "$(rrj .logging.dropped.ticks)" = 0 ] && [ "$(rrj .logging.dropped.states)" = 0 ] && [ "$(rrj .logging.complete)" = true ]'
   check "pre-take-over state >= 3.5 s before the first tick, post-exit state >= 1.0 s after the last tick (state_stream.bin)" 'awk -v a="$(rrj .logging.state_preroll_s)" -v b="$(rrj .logging.state_post_exit_s)" "BEGIN{exit !(a>=3.5 && b>=1.0)}"'
   check "state_stream has the full lowstate rate (> 200 samples / s over the recorded span)" 'n=$(rrj .logging.rows.state_stream); span=$(awk -v a="$(rrj .logging.state_stream_t_first)" -v b="$(rrj .logging.state_stream_t_last)" "BEGIN{print b-a}"); awk -v n=$n -v s=$span "BEGIN{exit !(s>4 && n/s>200)}"'
@@ -565,7 +565,7 @@ scn_modes() {
   echo "  -- export (all logs of the run in one archive)"
   out=$(PM_BIN="$EXE" PM_LOGS="$LG" bash "$HERE/export_logs.sh" "$LG/export" 2>&1); rc=$?
   A=$(ls "$LG"/export/*.tar.gz 2>/dev/null | head -1); tar -tzf "$A" > "$LG/export.list" 2>/dev/null
-  check "export_logs.sh: one archive + sha256, INDEX.txt, runs, service log, mode records, config" '[ $rc -eq 0 ] && [ -n "$A" ] && ( cd "$LG/export" && sha256sum -c --quiet *.tar.gz.sha256 ) && grep -q "INDEX.txt" "$LG/export.list" && grep -q "logs/runs/.*/trace.csv" "$LG/export.list" && grep -q "logs/runs/.*/state_stream.bin" "$LG/export.list" && grep -q "service.log" "$LG/export.list" && grep -q "mode_pass.jsonl" "$LG/export.list" && grep -q "config/modes.conf" "$LG/export.list" && grep -q MANIFEST.sha256 "$LG/export.list"'
+  check "export_logs.sh: one archive + sha256, INDEX.txt, runs, service log, mode records, config" '[ $rc -eq 0 ] && [ -n "$A" ] && ( cd "$LG/export" && sha256sum -c --quiet *.tar.gz.sha256 ) && grep -q "INDEX.txt" "$LG/export.list" && grep -q "logs/runs/.*/trace.csv" "$LG/export.list" && grep -q "logs/runs/.*/state_stream.bin" "$LG/export.list" && grep -q "service.log" "$LG/export.list" && grep -q "mode_pass.jsonl" "$LG/export.list" && grep -q "config/config.yaml" "$LG/export.list" && grep -q MANIFEST.sha256 "$LG/export.list"'
   out=$(PM_BIN="$EXE" PM_LOGS="$LG" bash "$HERE/export_logs.sh" "$LG/export_l" --light 2>&1); A2=$(ls "$LG"/export_l/*.tar.gz | head -1); tar -tzf "$A2" > "$LG/export_l.list" 2>/dev/null
   check "--light leaves out obs.bin / state_stream.bin but keeps trace + reports" '! grep -q "obs.bin" "$LG/export_l.list" && ! grep -q "state_stream.bin" "$LG/export_l.list" && grep -q "run_report.json" "$LG/export_l.list"'
 }
@@ -894,163 +894,31 @@ scn_term_wait() {
 # ---- V1.6 A1: reference-aware instability judge, end to end on the loopback robot. The loopback robot REPLAYS the pelvis attitude of a MuJoCo rollout of the whole DIY dance (sim_robot --quat-replay);
 #      the runner runs the real policy stack, so its reference quaternion is the real one. Replay files: results/diy/v16/A_deploy/a1_make_replay.py (TJ_REPLAY_DIR, default /tmp/a1_replay).
 #      Use PM_ROOT_OVERRIDE=<DIY package root> (the DIY dance, 45.5 s): the default package only has the generic clip.
-tj_root() {   # tj_root <extra site.conf lines> : a copy of PM_ROOT whose config/site.conf has the extra lines (assets are symlinked, never modified)
-  local d=/tmp/pm_tj_root; rm -rf "$d"; mkdir -p "$d"; for f in "$PM_ROOT"/*; do [ "$(basename "$f")" = config ] || ln -s "$f" "$d/$(basename "$f")"; done
-  cp -r "$PM_ROOT/config" "$d/config"; printf '%s\n' "$1" >> "$d/config/site.conf"; echo "$d"
+# ---- V2.3 config scenario helpers: a private copy of the package tree (symlinks except config.yaml), so that config.yaml / assets can be changed freely
+cfg_case() {   # cfg_case <name> -> directory with config.yaml (copy) and assets/ (symlinked per dance dir)
+  local d=/tmp/pm_cfg_$1; rm -rf "$d"; mkdir -p "$d/assets"; for f in "$HERE"/*; do case "$(basename "$f")" in config.yaml|assets|build|logs) ;; *) ln -s "$f" "$d/$(basename "$f")";; esac; done
+  cp "$HERE/config.yaml" "$d/config.yaml"; for a in "$HERE"/assets/*; do ln -s "$a" "$d/assets/$(basename "$a")"; done; echo "$d"
 }
-tj_ev() { jq -r "select(.kind==\"tilt_judge_trigger\")|$1" "$(latest_report)/events.jsonl" 2>/dev/null | head -1; }
-scn_tiltjudge() {
-  echo "== S44 (V1.6 A1) reference-aware instability judge end to end: the whole dance does NOT trip at 0.40 (legacy would), injected falls still hand back to WalkRun, no valid reference -> fixed 0.40"
-  RD="${TJ_REPLAY_DIR:-/tmp/a1_replay}"; OFF="${TJ_OFF:--0.02}"; RS="${TJ_RUN_S:-45.5}"; OEMT=0.9
-  if [ ! -f "$RD/normal_real0.txt" ]; then echo "  [SKIP] no replay files in $RD (python results/diy/v16/A_deploy/a1_make_replay.py $RD)"; return; fi
-  # (a) whole dance, nominal MuJoCo attitude: no exit before the window ends
-  start_env tjnom --quat-replay "$RD/normal_real0.txt,$OFF" --oem-fall-tilt $OEMT -- --run-s "$RS" --ref-mode running
-  press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
-  check "(a) whole dance finished COMPLETED (no UNSTABLE exit at tilt 0.40; replayed pelvis leans to ~0.48 rad)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 100'
-  sleep 3.5
-  check "(a) report: COMPLETED, fault NONE, no tilt_judge_trigger event" '[ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .summary.fault)" = NONE ] && [ -z "$(tj_ev .rule)" ]'
-  echo "  [info] tilt_judge: $(rj '.tilt_judge.stats|tostring')"
-  check "(a) the robot really leaned beyond the old 0.40 limit (max tilt >= 0.45) while the gravity error stayed < 0.35 (min margin > 0), reference valid for most samples" 'awk -v m="$(rj .tilt_judge.stats.max_tilt_rad)" -v e="$(rj .tilt_judge.stats.max_gravity_err_rad)" -v g="$(rj .tilt_judge.stats.min_margin_gravity_err_rad)" -v n="$(rj .tilt_judge.stats.samples_ref_valid)" -v s="$(rj .tilt_judge.stats.samples)" "BEGIN{exit !(m>=0.45 && e<0.35 && g>0 && n>0.9*s)}"'
-  check "(a) the whole clip ran (>= 2300 control ticks) and the judge limits are recorded in run_report and events" '[ "$(rj .control_ticks)" -ge 2300 ] && [ "$(rj .tilt_judge.config.unstable_hard_tilt_rad)" = 0.7 ] && grep -q "\"kind\":\"tilt_judge_config\"" "$(latest_report)/events.jsonl"'
-  stop_env
-  # (b) the SAME run with the legacy judge (ref_aware_unstable 0): fixed 0.40 trips on the dance
-  PM_ROOT_SAVE="$PM_ROOT"; PM_ROOT=$(tj_root "ref_aware_unstable 0")
-  start_env tjleg --quat-replay "$RD/normal_real0.txt,$OFF" --oem-fall-tilt $OEMT -- --run-s "$RS" --ref-mode running
-  press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
-  check "(b) legacy judge (ref_aware_unstable 0): the dance is cut by UNSTABLE (rc=10), rule FIXED_LIMIT" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 100'
-  sleep 3.5
-  check "(b) report: fault UNSTABLE via the fixed limit, tilt just above 0.40" '[ "$(rj .summary.fault)" = UNSTABLE ] && [ "$(tj_ev .rule)" = FIXED_LIMIT ] && awk -v t="$(tj_ev .tilt_rad)" "BEGIN{exit !(t>0.40 && t<0.45)}"'
-  stop_env; PM_ROOT="$PM_ROOT_SAVE"
-  # (c) injected falls: the judge hands back to WalkRun before tilt 1.0. 0152_kp: gain collapse; 0092_joint_off: leg torque lost; 0098_stall: control stall; 0347_push: impulse
-  for F in fault_0152_kp fault_0092_joint_off fault_0098_stall fault_0347_push; do
-    [ -f "$RD/$F.txt" ] || { echo "  [SKIP] $F replay missing"; continue; }
-    start_env tj_$F --quat-replay "$RD/$F.txt,$OFF" --oem-fall-tilt $OEMT -- --run-s "$RS" --ref-mode running
-    press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
-    check "(c) $F: run ended by the judge (rc=10 = EXITED_WALKRUN, WalkRun confirmed), not PASSIVE" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 100'
-    sleep 3.5
-    check "(c) $F: fault UNSTABLE, requested WALKRUN, final fsm 802, tilt at decision < 1.0 (not fallen), event tilt_judge_trigger has rule + reference tilt + gravity error + limits" '[ "$(rj .summary.fault)" = UNSTABLE ] && [ "$(rj .summary.requested_mode)" = WALKRUN ] && [ "$(rj .summary.final_fsm)" = 802 ] && awk -v t="$(rj .exit_detail.attitude_at_decision.tilt_rad)" "BEGIN{exit !(t<1.0)}" && [ -n "$(tj_ev .rule)" ] && [ "$(tj_ev .ref_valid)" = true ] && [ "$(tj_ev .limits.ref_dev_rad)" = 0.35 ] && [ "$(tj_ev .gravity_err_rad)" != null ]'
-    echo "  [info] $F: rule=$(tj_ev .rule) tilt=$(tj_ev .tilt_rad) ref_tilt=$(tj_ev .ref_tilt_rad) gravity_err=$(tj_ev .gravity_err_rad) monitor=$(tj_ev .monitor) exit_reason: $(rj .summary.exit_reason)"
-    stop_env
-  done
-  # (d) reference NOT running (--ref-mode paused: lead-in/hold semantics): the old fixed 0.40 is back; a replayed fall still hands back
-  if [ -f "$RD/fault_0152_kp.txt" ]; then
-    start_env tjpaused --quat-replay "$RD/fault_0152_kp.txt,$OFF" --oem-fall-tilt $OEMT -- --run-s "$RS" --ref-mode paused
-    press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
-    check "(d) paused reference: fixed-limit fallback fires (rc=10), rule FIXED_LIMIT (or the absolute rate/cap rules), reference reported not valid" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 100'
-    sleep 3.5
-    check "(d) event: ref_valid=false, rule in {FIXED_LIMIT, ABS_RATE, HARD_CAP}" '[ "$(tj_ev .ref_valid)" = false ] && case "$(tj_ev .rule)" in FIXED_LIMIT|ABS_RATE|HARD_CAP) true;; *) false;; esac'
-    stop_env
-  fi
-}
-
-# ======================================================================================================================================================================================
-# V1.8 (B line) scenarios. ROOT_CAUSE.md: an old V1.6 service/guardian/standby stayed alive next to the V1.6.1 one (shared fixed files) -> mixed versions, hash failure + READY of two different runners, wrong voices.
-#   S46 identity  : package identity / version consistency (sealed tree: dev/make_sealed.py + a sealed build)       S47 admission_fail : admission failure NEVER reaches READY (hash / identity / foreign status)
-#   S48 residue   : single instance, stale-process refusal / cautious clean-up, appearing strays, single guardian
-SEALED=/tmp/pm_sealed
-ensure_sealed() {   # sealed copy of this tree (package id compiled in) + loopback simulator, rebuilt when the sources are newer than the copy
-  local py="$HERE/../../.venv/bin/python" ort; ort=$(sed -n 's/^PM_ORT_ROOT:PATH=//p' "$B/CMakeCache.txt" 2>/dev/null | head -1); ort="${ort:-/tmp/pm_ort}"
-  if [ ! -x "$SEALED/build/partymimic" ] || [ ! -x "$SEALED/build/dev/sim_robot" ] || [ -n "$(find "$HERE/src" "$HERE/include" "$HERE/config" "$HERE/start.sh" "$HERE/stop.sh" "$HERE/build.sh" "$HERE/status.sh" -newer "$SEALED/PACKAGE_ID.json" 2>/dev/null | head -1)" ]; then
-    echo "  [info] building the sealed test tree $SEALED (a few minutes the first time)"
-    { "$py" "$HERE/dev/make_sealed.py" "$SEALED" && cmake -S "$SEALED" -B "$SEALED/build" -DCMAKE_BUILD_TYPE=Release -DPM_ORT_ROOT="$ort" >/dev/null && cmake --build "$SEALED/build" -j16 --target partymimic sim_robot; } > /tmp/pm_sealed_build.log 2>&1
-  fi
-  [ -x "$SEALED/build/partymimic" ] && [ -x "$SEALED/build/dev/sim_robot" ]
-}
-mk_case() { local d=/tmp/pm_case_$1; rm -rf "$d"; mkdir -p "$d"; cp -rs "${2:-$SEALED}"/. "$d"/ 2>/dev/null; rm -rf "$d/build" "$d/logs"; echo "$d"; }   # symlink farm of a tree; edit_file makes a private copy of ONE file
-edit_file() { local t; t=$(readlink -f "$1"); rm -f "$1"; cp "$t" "$1"; }
-tamper() {   # tamper <case name> <kind> -> prints the case directory (a sealed tree with ONE thing wrong)
-  local c; c=$(mk_case "$1")
-  case "$2" in
-    script) edit_file "$c/start.sh"; echo "# edited" >> "$c/start.sh";;
-    stopsh) edit_file "$c/stop.sh"; echo "# edited" >> "$c/stop.sh";;
-    modes) edit_file "$c/config/modes.conf"; echo "# edited" >> "$c/config/modes.conf";;
-    asset) edit_file "$c/assets/motion.bin"; printf 'x' >> "$c/assets/motion.bin";;
-    site) edit_file "$c/config/site.conf"; sed -i 's/^package_id .*/package_id 0000000000000000/' "$c/config/site.conf";;
-    nosite) edit_file "$c/config/site.conf"; sed -i '/^package_id/d' "$c/config/site.conf";;
-    idjson) edit_file "$c/PACKAGE_ID.json"; sed -i 's/"package_id": "[0-9a-f]*"/"package_id": "0000000000000000"/' "$c/PACKAGE_ID.json";;
-    version) edit_file "$c/include/pm/version.hpp"; echo "// edited" >> "$c/include/pm/version.hpp";;
-    authorize) printf '#!/bin/sh\n' > "$c/authorize.sh";;
-    authzcpp) printf '//\n' > "$c/src/authz.cpp";;
-    authzconf) : > "$c/config/authz.conf";;
-    tuned) edit_file "$c/config/site.conf"; printf '\noem_lowcmd_confirmed 0\n' >> "$c/config/site.conf";;
-  esac; echo "$c"
-}
-kill_by_exe_prefix() { local p exe; for p in $(pgrep -x partymimic); do exe=$(readlink /proc/$p/exe 2>/dev/null); case "$exe" in "$1"*) kill -9 "$p" 2>/dev/null;; esac; done; return 0; }
-scn_identity() {
-  echo "== S46 (V1.8) version consistency: ONE package id in executable / PACKAGE_ID.json / PACKAGE.SHA256 (scripts, assets, configs) / site.conf / the process that starts a child; any disagreement = refusal with the exact reason; unsealed dev build refuses the real robot"
-  ensure_sealed || { bad "the sealed test tree could not be built (see /tmp/pm_sealed_build.log)"; return; }
-  local EXE_DEV="$EXE" SIM_DEV="$SIM" ROOT_DEV="$PM_ROOT" PID
-  PID=$(jq -r .package_id "$SEALED/PACKAGE_ID.json")
-  EXE="$SEALED/build/partymimic"; SIM="$SEALED/build/dev/sim_robot"; export PM_ROOT="$SEALED"
-  echo "  -- (a) a sealed package is consistent; the development build is not allowed near the real robot"
-  check "sealed tree: executable id == PACKAGE_ID.json == site.conf == manifest (seal OK, version prints the id)" 'o=$("$EXE" seal --sim 2>&1) && echo "$o" | grep -q "package $PID" && echo "$o" | grep -q "OK (sealed" && "$EXE" version --json | jq -e ".package_id == \"$PID\" and .sealed == true" >/dev/null'
-  check "the same tree also validates for the real target (sealed build, no --sim needed)" '"$EXE" seal >/dev/null 2>&1'
-  check "UNSEALED development executable: seal refuses the real target (rc 2, UNSEALED) but accepts --sim" 'o=$(PM_ROOT="$ROOT_DEV" "$EXE_DEV" seal 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q UNSEALED && PM_ROOT="$ROOT_DEV" "$EXE_DEV" seal --sim >/dev/null 2>&1'
-  check "dev executable: runner for the real interface refuses with VERSION MISMATCH / UNSEALED before any DDS object (rc 2); dev service too" 'o=$(PM_LOGS=/tmp/pm_logs_try PM_ROOT="$ROOT_DEV" "$EXE_DEV" runner --iface nonexistent_pm0 --run-s 1.0 --authority-max 1.0 --ref-mode paused 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "VERSION MISMATCH" && o2=$(PM_LOGS=/tmp/pm_logs_try PM_ROOT="$ROOT_DEV" timeout 20 "$EXE_DEV" service --iface nonexistent_pm0 2>&1); [ $? -eq 2 ] && echo "$o2" | grep -q "VERSION MISMATCH"'
-  echo "  -- (b) every kind of mixed / edited install is detected (old files, other package's config, edited script, asset, leftover V1.6 authorisation files)"
-  for k in script stopsh modes asset site nosite idjson version authorize authzcpp authzconf; do
-    check "tamper '$k': seal rc 2 MISMATCH" 'c=$(tamper t_'$k' '$k'); o=$(PM_ROOT=$c "$EXE" seal --sim 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q MISMATCH'
-  done
-  check "site.conf TUNED on site (values changed, package_id line intact) is accepted (warning only)" 'c=$(tamper t_tuned tuned); o=$(PM_ROOT=$c "$EXE" seal --sim 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "WARNING: config/site.conf was edited"'
-  for k in script authzcpp asset; do
-    check "service refuses to start on '$k' mismatch: rc 2, VERSION MISMATCH in log + stderr, never 'service starting', nothing spawned" 'c=$(tamper s_'$k' '$k'); rm -rf /tmp/pm_logs_try; mkdir -p /tmp/pm_logs_try; PM_ROOT=$c PM_LOGS=/tmp/pm_logs_try timeout 30 "$EXE" service --sim > /tmp/pm_logs_try/out.txt 2>&1; rc=$?; [ $rc -eq 2 ] && grep -q "VERSION MISMATCH" /tmp/pm_logs_try/out.txt && grep -q "REFUSED TO START" /tmp/pm_logs_try/service.log && ! grep -q "service starting" /tmp/pm_logs_try/service.log && [ ! -d /tmp/pm_logs_try/guardian ] || [ -z "$(ls /tmp/pm_logs_try/guardian 2>/dev/null)" ]'
-  done
-  echo "  -- (c) a child refuses to run for a service of another build (--expect-id), guardian and runner alike"
-  check "runner --expect-id <other>: rc 2, 'started by a process of package', REFUSED report with the reason" 'rm -rf /tmp/pm_logs_try; mkdir -p /tmp/pm_logs_try; o=$(PM_LOGS=/tmp/pm_logs_try "$EXE" runner --sim --iface lo --run-s 1.0 --authority-max 1.0 --expect-id 0000000000000000 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "started by a process of package" && jq -e ".result == \"REFUSED\" and (.exit_reason | startswith(\"VERSION MISMATCH\"))" /tmp/pm_logs_try/runs/*/run_report.json >/dev/null'
-  check "guardian --expect-id <other>: rc 2 (deterministic refusal: the service would not restart-loop on it)" 'o=$(PM_LOGS=/tmp/pm_logs_try "$EXE" guardian --sim --iface lo --expect-id 0000000000000000 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "VERSION MISMATCH"'
-  echo "  -- (d) end to end on the sealed package: identity in every log, heartbeat and report; F1+F3 -> READY -> L1+A -> COMPLETED"
-  start_env sealed -- --run-s 1.0
-  press $KEY_LOAD 0.5
-  check "sealed service: identity logged, READY reached, voice 准备就绪, state.json carries version + package id" 'waitfor "$LG/service.log" "READY: model loaded" 30 && log_has "identity: V1.8.0 package $PID" && sim_has "TTS.*准备就绪" && jq -e ".package_id == \"$PID\" and .version == \"V1.8.0\" and .blocked == \"\"" "$LG/state.json" >/dev/null'
-  check "guardian heartbeat carries its package id and parent (the service); runner admission lists package_identity PASS" 'grep -q "^pkg $PID" /tmp/partymimic_cpp_guardian.alive && grep -q "^ppid $SVCPID" /tmp/partymimic_cpp_guardian.alive && jq -e "[.[]|select(.item==\"package_identity\" and .pass==true)]|length==1" "$(latest_report)/admission.json" >/dev/null'
-  press $KEY_GO 0.5
-  waitfor "$LG/service.log" "RUN FINISHED rc=0" 40; sleep 3.5; R=$(latest_report)
-  check "run_report + manifest: package_id, framework_hash, deploy_cfg, runner_pid recorded; result COMPLETED" '[ "$(rrj .result)" = COMPLETED ] && [ "$(rrj .package_id)" = "$PID" ] && [ "$(rrj .runner_pid)" != null ] && [ "$(jq -r .package_id "$(latest_report)/manifest.json")" = "$PID" ] && [ "$(jq -r .deploy_cfg "$(latest_report)/manifest.json")" = cpp_g1_v3_2 ] && [ "$(jq -r .framework_hash "$(latest_report)/manifest.json")" = "$(jq -r .framework_hash "$SEALED/PACKAGE_ID.json")" ]'
-  stop_env
-  echo "  -- (e) a file changes AFTER the service started (older/other files copied in): F1+F3 must end BLOCKED, never READY, and say 版本不一致"
-  C=$(mk_case mut)
-  PM_ROOT="$C" start_env idmut -- --run-s 1.0
-  edit_file "$C/config/modes.conf"; echo "# edited after start" >> "$C/config/modes.conf"
-  press $KEY_LOAD 0.5
-  check "F1+F3: admission BLOCKED (package_identity + artifact rehash FAIL), service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "\"item\":\"package_identity\",\"pass\":false" "$LG/service.log" && grep -q "artifact_rehash_at_trigger" "$LG/service.log"'
-  check "NEVER READY: no 'READY: model loaded' line, no 准备就绪 voice, no take-over command; the voice said 版本不一致" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && sim_has "TTS.*版本不一致"'
-  sleep 4
-  press $KEY_LOAD 0.5
-  check "the next F1+F3 is refused as well (the new standby runner / the service latched the VERSION MISMATCH): still no READY, still 版本不一致" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && [ "$(sim_count "TTS.*版本不一致")" -ge 2 ]'
-  stop_env
-  PM_ROOT="$SEALED"
-  echo "  -- (f) the service executable is REPLACED on disk while it runs (an older service over newer files): detected, F1+F3 refused, 版本不一致"
-  rm -rf /tmp/pm_exe_x; mkdir -p /tmp/pm_exe_x; cp "$SEALED/build/partymimic" /tmp/pm_exe_x/partymimic
-  EXE=/tmp/pm_exe_x/partymimic
-  start_env exerepl -- --run-s 1.0
-  cp "$SEALED/build/partymimic" /tmp/pm_exe_x/partymimic.new; mv -f /tmp/pm_exe_x/partymimic.new /tmp/pm_exe_x/partymimic   # new inode, same path
-  check "within a few seconds: CRITICAL 'executable ... changed on disk', voice 版本不一致" 'waitfor "$LG/service.log" "changed on disk after this service started" 12 && sleep 0.5 && sim_has "TTS.*版本不一致"'
-  press $KEY_LOAD 0.5
-  check "F1+F3 REFUSED with the reason, no READY, state.json 'blocked' names it, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && jq -e ".blocked | startswith(\"VERSION MISMATCH\")" "$LG/state.json" >/dev/null && ! sim_has "SwitchToUserCtrl"'
-  kill -TERM "$SVCPID" 2>/dev/null; sleep 2; kill_by_exe_prefix /tmp/pm_exe_x; stop_env
-  EXE="$EXE_DEV"; SIM="$SIM_DEV"; export PM_ROOT="$ROOT_DEV"; kill_test_procs -9
-}
-
 scn_admission_fail() {
   echo "== S47 (V1.8) admission failure (hash / identity / foreign status) never reaches READY, never takes over, and never plays 准备就绪"
   local C D
-  echo "  -- (a) assets already differ from the compiled-in frozen hashes when the standby runner starts: REFUSED at once, no restart loop, F1+F3 refused"
-  C=/tmp/pm_case_hash1; rm -rf "$C"; mkdir -p "$C/assets"; for f in "$HERE"/*; do [ "$(basename "$f")" = assets ] || [ "$(basename "$f")" = build ] || ln -s "$f" "$C/$(basename "$f")"; done; for f in "$HERE"/assets/*; do ln -s "$f" "$C/assets/$(basename "$f")"; done
-  rm -f "$C/assets/policy_params.txt"; cp "$HERE/assets/policy_params.txt" "$C/assets/policy_params.txt"; echo "# edited: hash differs from the frozen value" >> "$C/assets/policy_params.txt"
+  echo "  -- (a) assets already differ from the sha256 in config.yaml when the standby runner starts: REFUSED at once, no restart loop, F1+F3 refused"
+  C=$(cfg_case hash1); rm -f "$C/assets/ssb"; mkdir -p "$C/assets/ssb"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$C/assets/ssb/$(basename "$f")"; done
+  rm -f "$C/assets/ssb/policy_params.txt"; cp "$HERE/assets/ssb/policy_params.txt" "$C/assets/ssb/policy_params.txt"; echo "# edited: hash differs from config.yaml" >> "$C/assets/ssb/policy_params.txt"
   PM_ROOT="$C" start_env hash1 -- --run-s 1.0
   sleep 4
-  check "standby runner REFUSED 'ARTIFACT MISMATCH' (status + service log), identity latched (CRITICAL), exactly ONE standby spawn (no restart loop)" 'log_has "runner REFUSED: ARTIFACT MISMATCH" && log_has "CRITICAL: VERSION MISMATCH: ARTIFACT MISMATCH" && [ "$(grep -c "standby runner started" "$LG/service.log")" -eq 1 ] && sim_has "TTS.*版本不一致"'
+  check "standby runner REFUSED 'ARTIFACT MISMATCH' (status + service log), identity latched (CRITICAL), exactly ONE standby spawn (no restart loop)" 'log_has "runner REFUSED: VERSION MISMATCH" && log_has "CRITICAL: VERSION MISMATCH" && [ "$(grep -c "standby runner started" "$LG/service.log")" -eq 1 ] && sim_has "TTS.*版本不一致"'
   press $KEY_LOAD 0.5; sleep 1
   check "F1+F3 REFUSED (reason in the log), no runner started, no READY, no 准备就绪, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && ! log_has "pre-warmed runner" && ! log_has "runner started (cold" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl"'
   stop_env
   echo "  -- (b) a hash changes AFTER the standby runner started (the V1.6.1 field case): admission BLOCKED; (c) + rogue READY statuses written by ANOTHER pid meanwhile are ignored"
-  D=/tmp/pm_case_hash2; rm -rf "$D"; mkdir -p "$D/assets"; for f in "$HERE"/*; do [ "$(basename "$f")" = assets ] || [ "$(basename "$f")" = build ] || ln -s "$f" "$D/$(basename "$f")"; done; for f in "$HERE"/assets/*; do ln -s "$f" "$D/assets/$(basename "$f")"; done
-  rm -f "$D/assets/policy_params.txt"; cp "$HERE/assets/policy_params.txt" "$D/assets/policy_params.txt"
+  D=$(cfg_case hash2); rm -f "$D/assets/ssb"; mkdir -p "$D/assets/ssb"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$D/assets/ssb/$(basename "$f")"; done
+  rm -f "$D/assets/ssb/policy_params.txt"; cp "$HERE/assets/ssb/policy_params.txt" "$D/assets/ssb/policy_params.txt"
   PM_ROOT="$D" start_env hash2 -- --run-s 1.0
-  echo "# edited after the standby runner started" >> "$D/assets/policy_params.txt"
+  echo "# edited after the standby runner started" >> "$D/assets/ssb/policy_params.txt"
   ( while true; do printf '{"phase":"READY","tm":1.0,"time":1.0,"pid":99999,"pkg":"%s","ver":"V1.8.0","ready_ok":true,"n_fail":0}' "rogue" > "$LG/runner_status.json.tmp"; mv -f "$LG/runner_status.json.tmp" "$LG/runner_status.json"; sleep 0.03; done ) & ROGUE=$!
   press $KEY_LOAD 0.5
-  check "BLOCKED: artifact_rehash_at_trigger / frozen hash FAIL reported; service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "artifact_rehash_at_trigger\|artifact_policy_params" "$LG/service.log"'
+  check "BLOCKED: artifact_rehash_at_trigger / frozen hash FAIL reported; service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "artifact_rehash_at_trigger\|artifact_policy_params\|package_identity" "$LG/service.log"'
   sleep 2; kill $ROGUE 2>/dev/null; wait $ROGUE 2>/dev/null
   check "NEVER READY: no READY line, no 准备就绪 voice, no take-over / stiff frame; voice 版本不一致 (hash problems are named)" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && sim_has "TTS.*版本不一致"'
   check "the rogue status of another pid was seen and IGNORED (CRITICAL ... IGNORED), never believed" 'log_has "runner_status.json is written by pid 99999" && log_has "IGNORED"'
@@ -1118,6 +986,84 @@ scn_residue() {
   kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_control.lock /tmp/partymimic_cpp_guardian.alive
 }
 
-SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait tiltjudge v161 identity admission_fail residue)
+scn_config() {
+  echo "== S49 (V2.3) config.yaml: strict validation / refusal matrix, and a TWO-dance config (second dance = model files + YAML only, no rebuild) switched by its own load chord"
+  local C o rc
+  edit() { python3 - "$@" <<'PY'
+import sys,re
+p,a,b=sys.argv[1],sys.argv[2],sys.argv[3]
+t=open(p).read(); assert a in t,(a); open(p,'w').write(t.replace(a,b,1))
+PY
+  }
+  echo "  -- (a) every kind of broken config is REFUSED before anything starts (check rc 2 with the reason; a direct service start refuses too and never logs 'service starting')"
+  refuse_case() {   # refuse_case <name> <expected text> <edit python-args...>
+    local n="$1" want="$2"; shift 2
+    C=$(cfg_case "$n"); edit "$C/config.yaml" "$@"
+    o=$(PM_ROOT="$C" "$EXE" check 2>&1); rc=$?
+    local o2; o2=$(PM_ROOT="$C" PM_LOGS="/tmp/pm_cfgrefuse_logs" timeout 8 "$EXE" service --sim 2>&1); local rc2=$?
+    if [ $rc -eq 2 ] && echo "$o" | grep -q -- "$want" && [ $rc2 -eq 2 ] && ! grep -q "service starting" /tmp/pm_cfgrefuse_logs/service.log 2>/dev/null; then ok "refused: $n  ($want)"; else bad "refused: $n  (rc=$rc/$rc2: $o)"; fi
+    rm -rf /tmp/pm_cfgrefuse_logs
+  }
+  C=$(cfg_case good); check "the shipped example config validates (check rc 0, dance listed, protections named)" 'o=$(PM_ROOT="$C" "$EXE" check 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "dance ssb" && echo "$o" | grep -q "START x2 hand back, L2+B emergency PASSIVE"'
+  rm -rf /tmp/pm_cfgrefuse_logs
+  refuse_case badsha "sha256 .* != config.yaml" "onnx: $(sed -n 's/^ *onnx: \([0-9a-f]\{64\}\)$/\1/p' "$HERE/config.yaml" | head -1)" "onnx: 0000000000000000000000000000000000000000000000000000000000000000"
+  refuse_case shaform "64 lowercase hex" "onnx: $(sed -n 's/^ *onnx: \([0-9a-f]\{64\}\)$/\1/p' "$HERE/config.yaml" | head -1)" "onnx: abc123"
+  refuse_case nomodel "is missing" "onnx: assets/ssb/policy.onnx" "onnx: assets/ssb/nothere.onnx"
+  refuse_case escape "relative path under assets" "onnx: assets/ssb/policy.onnx" "onnx: ../../etc/passwd"
+  refuse_case badyaml "YAML error" "package: dev_ssb_example" "package: [unterminated"
+  refuse_case tabs "tab indentation" "  go: L1+A" "	go: L1+A"
+  refuse_case unknownkey "unknown top-level key" "
+keys:
+" "
+bogus: 1
+keys:
+"
+  refuse_case badver "framework" "framework: V2.3.0" "framework: V1.8.0"
+  refuse_case startkey "START is reserved" "load: F1+F3" "load: F1+START"
+  refuse_case dampkey "L2+B" "load: F1+F3" "load: L2+B+F1"
+  refuse_case singlekey "at least two keys" "load: F1+F3" "load: F1"
+  refuse_case sameasgo "ambiguous chords" "load: F1+F3" "load: L1+A"
+  refuse_case badkeyname "unknown key" "load: F1+F3" "load: F1+ZZ"
+  refuse_case toolong "max_run_s" "run_s: 7.1" "run_s: 30"
+  refuse_case rangebad "watchdog_s must be" "  iface: auto" "  iface: auto
+  watchdog_s: 9"
+  echo "  -- (b) a SECOND dance: copy its model files + add a YAML entry (no rebuild); load chord F1+X selects it, L1+A runs the loaded dance, F1+F3 still loads the default"
+  C=$(cfg_case two); rm -f "$C/assets/ssb"; mkdir -p "$C/assets/ssb" "$C/assets/ssb2"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$C/assets/ssb/$(basename "$f")"; cp "$f" "$C/assets/ssb2/"; done
+  python3 - "$C/config.yaml" <<'PY'
+import sys
+p=sys.argv[1]; t=open(p).read()
+i=t.index('  - name: ssb'); j=t.index('modes:')
+blk=t[i:j].rstrip('\n')+'\n'
+b2=blk.replace('name: ssb','name: ssb2').replace('load: F1+F3','load: F1+X').replace('assets/ssb/','assets/ssb2/')
+open(p,'w').write(t[:j].rstrip('\n')+'\n'+b2+'\n'+t[j:])
+PY
+  check "two-dance config validates, both dances listed with their chords" 'o=$(PM_ROOT="$C" "$EXE" check 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "dance ssb  " && echo "$o" | grep -q "dance ssb2 .*load F1+X"'
+  PM_ROOT="$C" start_env two -- --run-s 1.0
+  check "service log names both dances; the first is the default (pre-warmed)" 'log_has "dance ssb \[default, pre-warmed\]: load F1+F3" && log_has "dance ssb2: load F1+X"'
+  press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
+  check "F1+F3 -> dance ssb -> L1+A: COMPLETED, report + manifest name the dance" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .policy_name)" = ssb ] && [ "$(jq -r .dance "$(latest_report)/manifest.json")" = ssb ]'
+  sleep 3
+  press 0x440 0.5   # F1 (0x40) + X (0x400)
+  check "F1+X selects dance ssb2: the pre-warmed standby (ssb) is replaced by a cold runner for ssb2, READY" 'log_has "load chord F1+X detected (dance ssb2)" && log_has "standby runner stopped, cold runner for .ssb2." && waitn "$LG/service.log" "READY: model loaded" 2 40'
+  waitn "$LG/service.log" "READY: model loaded" 2 40
+  press $KEY_GO 0.5
+  check "L1+A runs the LOADED dance: second run COMPLETED as ssb2 (own model files, hashes from config.yaml)" 'waitn "$LG/service.log" "RUN FINISHED rc=0" 2 40 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .policy_name)" = ssb2 ] && [ "$(jq -r .dance "$(latest_report)/manifest.json")" = ssb2 ] && [ "$(jq -r .expected.policy_onnx "$(latest_report)/manifest.json")" = "$(sha256sum "$C/assets/ssb2/policy.onnx" | cut -d" " -f1)" ]'
+  check "protections unchanged for the second dance: no damping frame on the WALKRUN hand-back, fsm 802 confirmed" '! sim_has "first damping user_lowcmd frame" && sim_has "SwitchToInternalCtrl mode=2(WALKRUN) -> fsm 802"'
+  sleep 3
+  press $KEY_LOAD 0.5
+  check "F1+F3 again loads the default dance (cold runner switch back, READY)" 'log_has "load chord F1+F3 detected (dance ssb)" && waitn "$LG/service.log" "READY: model loaded" 3 40'
+  dclick
+  check "START x2 while READY still cancels before control" 'waitfor "$LG/service.log" "runner ended before taking control" 15'
+  stop_env
+  echo "  -- (c) config.yaml EDITED while the service runs (identity changes): F1+F3 / L1+A refused with VERSION MISMATCH until restarted"
+  C=$(cfg_case edit); PM_ROOT="$C" start_env edit -- --run-s 1.0
+  echo "# edited while running" >> "$C/config.yaml"; sleep 5
+  check "service notices (CRITICAL config.yaml changed), voice 版本不一致" 'log_has "config.yaml changed on disk after this service started" && sim_has "TTS.*版本不一致"'
+  press $KEY_LOAD 0.5; sleep 1
+  check "F1+F3 REFUSED, no READY, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && ! sim_has "SwitchToUserCtrl"'
+  stop_env
+}
+
+SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config)
 for s in "${SCN[@]}"; do "scn_$s"; done
 echo; echo "exit-path checks: $PASS passed, $FAILN failed"; [ $FAILN -eq 0 ]

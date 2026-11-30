@@ -4,7 +4,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
 LOGS="${PM_LOGS:-logs}"
 show() {
   BIN="${PM_BIN:-$HERE/build/partymimic}"
-  [ -x "$BIN" ] && { [ -f build/env.sh ] && . build/env.sh; echo "package: $("$BIN" seal $([ -n "${PM_SIM:-}" ] && echo --sim) 2>&1 | head -3 | tr '\n' ' ')"; "$BIN" procs $([ -n "${PM_SIM:-}" ] && echo --sim) 2>&1 | head -8 | sed 's/^/processes: /'; }
+  [ -x "$BIN" ] && { [ -f build/env.sh ] && . build/env.sh; echo "package: $("$BIN" check 2>&1 | head -1)"; "$BIN" procs $([ -n "${PM_SIM:-}" ] && echo --sim) 2>&1 | head -8 | sed 's/^/processes: /'; }
   P="$(cat "$LOGS/service.pid" 2>/dev/null || true)"
   if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo "service: RUNNING pid $P"; else echo "service: NOT running (./start.sh)"; fi
   if command -v jq >/dev/null 2>&1 && [ -f "$LOGS/state.json" ]; then

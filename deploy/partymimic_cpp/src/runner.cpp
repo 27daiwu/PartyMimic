@@ -26,7 +26,6 @@
 #include <thread>
 
 #include "pm/app.hpp"
-#include "pm/frozen.hpp"
 #include "pm/guard.hpp"
 #include "pm/identity.hpp"
 #include "pm/link.hpp"
@@ -113,10 +112,12 @@ WriterVerdict oem_writer_verdict(const Writers& w, const std::map<std::string, u
   return {note.empty() ? L_PASS : L_WARN, "no active competing writer; idle factory writers are not conflicts; rt/lowcmd baseline not set (informational). " + seen + note};
 }
 
-int run_runner(int argc, char** argv, const Paths& P) {
+int run_runner(int argc, char** argv, const Paths& P0) {
+  Paths P = P0;
   Args a;
   std::string err;
   if (!a.parse(argc, argv, flags_runner(), err)) { fprintf(stderr, "runner: %s\n", err.c_str()); return 2; }
+  if (!P.select_dance(a.get("--dance"), err)) { fprintf(stderr, "runner: %s\n", err.c_str()); return 2; }
   const bool sim = a.has("--sim");
   const std::string iface = a.get("--iface");
   const int domain = sim ? SIM_DOMAIN : (int)a.num("--domain", 0);
@@ -167,7 +168,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
     return 2;
   };
 
-  Site site = Site::load(P.config + "/site.conf");
+  Site site = Site::from_config(P.cfg);
   if (!site.err.empty()) return refuse(site.err);
   for (auto& w : site.warnings) logf("WARNING: %s", w.c_str());
   const double unconfirmed_hold = a.num("--unconfirmed-hold-s", site.exit.unconfirmed_hold_s);
@@ -199,7 +200,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
 
   {  // V1.8: package identity (executable <-> PACKAGE_ID.json <-> PACKAGE.SHA256 <-> site.conf <-> scripts <-> assets <-> the service that started me). A mismatch is a REFUSAL, never a READY.
     std::string why;
-    if (!identity_gate(P, sim, expect_id, true, why)) return refuse(why);
+    if (!identity_gate(P, expect_id, true, why)) return refuse(why);
     if (standby) {  // a standby runner whose artifacts already differ from the compiled-in frozen hashes can never be READY: refuse NOW (the service then does not pre-warm / says so at F1+F3)
       ArtifactHashes h0 = hash_artifacts(P);
       if (!(h0.policy_ok && h0.params_ok && h0.motion_ok)) return refuse(std::string("ARTIFACT MISMATCH: assets differ from the hashes compiled into this executable (policy ") + (h0.policy_ok ? "ok" : "MISMATCH") + ", params " + (h0.params_ok ? "ok" : "MISMATCH") + ", motion " + (h0.motion_ok ? "ok" : "MISMATCH") + "): the package is mixed or edited");
@@ -208,7 +209,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
   }
   Params params;
   Motion motion;
-  if (!Params::load(P.asset("policy_params.txt"), params, err) || !Motion::load(P.asset("motion.bin"), motion, err)) return refuse(err);
+  if (!Params::load(P.dance.params, params, err) || !Motion::load(P.dance.motion, motion, err)) return refuse(err);
   const std::string mode_name = mode_arg;
   // ---- P5.1 run log options (async writer, 5 s lowstate pre-roll ring from the moment it is opened; see LOGGING.md). The options are validated NOW (a refusal must come before any DDS object);
   // a cold runner opens the log here, a standby runner opens it when the trigger arrives (the lowstate listener only feeds the ring once it is open).
@@ -347,7 +348,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
   try {
     // ---- model + warm-up (read-only)
     goto_phase(standby ? "STANDBY_LOADING" : "LOADING_MODEL");
-    ps.reset(new PolicyStack(params, motion_run, P.asset("policy.onnx"), (int)(getenv("PM_ORT_THREADS") ? atoi(getenv("PM_ORT_THREADS")) : 2)));
+    ps.reset(new PolicyStack(params, motion_run, P.dance.onnx, (int)(getenv("PM_ORT_THREADS") ? atoi(getenv("PM_ORT_THREADS")) : 2)));
     const int seg_frames = tl.seg_frames;  // run_s = seconds of DANCE; the lead-in comes on top; the window is over when the reference reaches this frame (whole clip = last frame)
     logf("timeline: lead-in %.2f s (%d frames) + dance %.2f s (%d frames) -> window over at tick %d (frame %d%s), then %.2f s last-frame hold; planned %.2f s, runner fail-safe %.2f s (margin %.2f s)", tl.lead_in_s, tl.lead_in_frames, tl.dance_s,
          tl.dance_frames, tl.window_over_tick, tl.seg_frames, tl.covers_whole_dance ? " = LAST frame: whole dance" : " (partial window)", tl.running ? end_hold_s : 0.0, tl.planned_total_s, tl.failsafe_s, tl.margin_s);
@@ -426,13 +427,13 @@ int run_runner(int argc, char** argv, const Paths& P) {
     if (g_quit) { result = "ABORTED_BEFORE_ARM"; exit_reason = "signal before checks"; throw 0; }
     {  // frozen artifacts (+ everything else that identifies this run: executable, config; recorded in manifest.json)
       hashes = standby ? hashes_pre : hash_artifacts(P);  // standby: the verdict below is taken from a FRESH full hash (hash_fut), joined after the other checks
-      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? std::string("sha256 == frozen value (policy ") + PM_POLICY_NAME + ", see frozen.hpp)" : "MISMATCH policy.onnx " + hashes.policy});
-      items.push_back({"artifact_policy_params.txt_frozen", hashes.params_ok ? L_PASS : L_FAIL, hashes.params_ok ? "sha256 == frozen value" : "MISMATCH policy_params.txt"});
-      items.push_back({"artifact_motion.bin_frozen", hashes.motion_ok ? L_PASS : L_FAIL, hashes.motion_ok ? "sha256 == frozen value" : "MISMATCH motion.bin"});
+      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? std::string("sha256 == config.yaml value (dance ") + PM_POLICY_NAME + ")" : "MISMATCH policy.onnx " + hashes.policy + " != config.yaml " + P.dance.sha_onnx});
+      items.push_back({"artifact_policy_params.txt_frozen", hashes.params_ok ? L_PASS : L_FAIL, hashes.params_ok ? "sha256 == config.yaml value" : "MISMATCH policy_params.txt"});
+      items.push_back({"artifact_motion.bin_frozen", hashes.motion_ok ? L_PASS : L_FAIL, hashes.motion_ok ? "sha256 == config.yaml value" : "MISMATCH motion.bin"});
       {  // V1.8: package identity re-checked at every F1+F3 (a file replaced while a standby runner waited = FAIL, never READY)
         std::string why;
-        const bool idok = identity_gate(P, sim, expect_id, true, why);
-        items.push_back({"package_identity", idok ? L_PASS : L_FAIL, idok ? identity_line() + " == PACKAGE_ID.json == PACKAGE.SHA256 == site.conf" : why});
+        const bool idok = identity_gate(P, expect_id, true, why);
+        items.push_back({"package_identity", idok ? L_PASS : L_FAIL, idok ? identity_line() + " (config.yaml valid, one installation, assets == config.yaml sha256)" : why});
       }
       struct statvfs vf;  // the run must be recordable: free space in the log directory
       if (statvfs(run_dir.c_str(), &vf) == 0) {
@@ -487,7 +488,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
     for (auto& r : pf) items.push_back({"pf_" + r.name, r.level, r.detail});
     if (standby) {  // the frozen-artifact verdict at the trigger: a fresh FULL sha256 (run in parallel with the checks above) must equal the start-up hashes and the frozen values
       ArtifactHashes hf = hash_fut.get();
-      const bool same = hf.policy == hashes_pre.policy && hf.params == hashes_pre.params && hf.motion == hashes_pre.motion && hf.fk_chain == hashes_pre.fk_chain && hf.site_conf == hashes_pre.site_conf && hf.modes_conf == hashes_pre.modes_conf && hf.exe == hashes_pre.exe;
+      const bool same = hf.policy == hashes_pre.policy && hf.params == hashes_pre.params && hf.motion == hashes_pre.motion && hf.config_yaml == hashes_pre.config_yaml && hf.exe == hashes_pre.exe;
       const bool ok = same && hf.policy_ok && hf.params_ok && hf.motion_ok;
       items.push_back({"artifact_rehash_at_trigger", ok ? L_PASS : L_FAIL, same ? (ok ? "full sha256 of policy/params/motion/config/executable re-verified at the trigger == start-up hashes == frozen values" : "fresh hashes differ from the frozen values")
                                                                            : "ARTIFACT CHANGED since service start-up (policy/params/motion/config/executable differ from the start-up hashes)"});
@@ -859,7 +860,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
   rep += jbool("exceeds_legacy_caps", exceeds_legacy) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + ",";
   rep += jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jstr("framework_hash", PM_FRAMEWORK_HASH) + "," + jstr("deploy_cfg", PM_DEPLOY_CFG) + "," + jnum("runner_pid", (double)getpid()) + "," + jstr("policy_name", PM_POLICY_NAME) + "," + jstr("mode", mode_name.empty() ? "custom" : mode_name) + "," + jstr("target", sim ? "sim" : "real") + "," +
          jstr("ref_mode", ref_mode) + "," + jbool("check_only", check_only) + "," + jstr("run_dir", run_dir) + "," +
-         "\"sha256\":{" + jstr("executable", hashes.exe) + "," + jstr("policy_onnx", hashes.policy) + "," + jstr("policy_params", hashes.params) + "," + jstr("motion_bin", hashes.motion) + "," + jstr("site_conf", hashes.site_conf) + "," + jstr("modes_conf", hashes.modes_conf) + "}," +
+         "\"sha256\":{" + jstr("executable", hashes.exe) + "," + jstr("policy_onnx", hashes.policy) + "," + jstr("policy_params", hashes.params) + "," + jstr("motion_bin", hashes.motion) + "," + jstr("config_yaml", hashes.config_yaml) + "}," +
          "\"handover\":{\"pre_takeover_state\":" + pre_state_json + ",\"take_over_state\":" + take_state_json + "}," +
          "\"t_mono\":{" + jnum("runner_start", t_start_mono) + "," + jnum("report", mono()) + "," + jnum("wall_minus_mono", wall() - mono()) + "},";
   rep += "\"fault_events\":" + fev + ",\"admission\":" + items_json(items) + "," + jnum("frames_sent", (double)sess.n_sent()) + "," + jnum("control_ticks", n_ticks) + "," + jnum("first_cmd_step_rad", first_cmd_step) + "," +

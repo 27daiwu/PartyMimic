@@ -255,6 +255,27 @@ def cmd_run(a):
         f"             follow: tmux attach -t {sess}   |   ./partymimic.sh status {a.name} --run-id {rid}   |   log: {d.dir}/logs/oneclick.stdout")
 
 
+def cmd_register(a):
+    spec = a.spec
+    dance, _, run = spec.partition("/")
+    args = ["register", dance, *(["--run-id", run] if run else [])]
+    if a.name:
+        args += ["--name", a.name]
+    for flag, on in (("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--force", a.force)):
+        if on:
+            args.append(flag)
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), *args))
+
+
+def cmd_bundle(a):
+    args = ["bundle", *a.names] + (["--out", a.out] if a.out else []) + (["--pkg-name", a.pkg_name] if a.pkg_name else []) + (["--experimental"] if a.experimental else []) + (["--allow-unadmitted"] if a.allow_unadmitted else [])
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), *args))
+
+
+def cmd_models(a):
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "models"))
+
+
 def cmd_inspect(a):
     from .native import discover
     sel = discover(a.input, a.name, a.use)
@@ -317,12 +338,17 @@ def build_parser():
     s = sub.add_parser("inspect", help="只识别输入（原始/裁剪/padded），不导入"); s.add_argument("input"); s.add_argument("--name", default=None); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto"); s.set_defaults(fn=cmd_inspect)
     s = sub.add_parser("status", help="状态与摘要"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.set_defaults(fn=cmd_status)
     sub.add_parser("stages", help="列出阶段").set_defaults(fn=cmd_stages)
+    s = sub.add_parser("register", help="登记已准入 run 的最终模型（results/_registry/<名>/）：<舞蹈>[/<run>]"); s.add_argument("spec"); s.add_argument("--name", default=None); s.add_argument("--experimental", action="store_true")
+    s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_register)
+    s = sub.add_parser("bundle", help="已登记模型 -> 一个多舞蹈部署包（name 或 name:F1+X；第一个=默认 F1+F3）；加舞蹈无需重编译"); s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None)
+    s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.set_defaults(fn=cmd_bundle)
+    sub.add_parser("models", help="列出模型注册表").set_defaults(fn=cmd_models)
     return p
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in ("run", "inspect", "status", "stages", "-h", "--help"):
+    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "-h", "--help"):
         argv = ["run", *argv]
     p = build_parser()
     a = p.parse_args(argv)

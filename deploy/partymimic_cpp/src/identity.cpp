@@ -13,129 +13,85 @@
 #include <map>
 #include <set>
 
+#include "pm/app.hpp"
+#include "pm/policy.hpp"
 #include "pm/util.hpp"
 #include "pm/version.hpp"
 
 namespace pm {
 
-const Identity& self_identity() {
-  static const Identity id = [] {
-    Identity i;
-    i.version = PM_VERSION; i.package_id = PM_PACKAGE_ID; i.framework_hash = PM_FRAMEWORK_HASH; i.deploy_cfg = PM_DEPLOY_CFG; i.policy_name = PM_POLICY_NAME;
-    i.sealed = i.package_id != "dev-unsealed";
-    return i;
-  }();
-  return id;
+namespace {
+Identity g_id;
+bool g_id_set = false;
+std::string exe_path() {
+  char b[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+  return n > 0 ? std::string(b, (size_t)n) : std::string();
 }
+}  // namespace
+
+void identity_init(const Paths& p) {
+  Identity i;
+  i.version = PM_VERSION;
+  std::string exe_hex;
+  if (!sha256_file(exe_path(), exe_hex)) exe_hex = "unknown-executable";
+  const std::string key = exe_hex + ":" + (p.cfg.file_sha256.empty() ? std::string("no-config") : p.cfg.file_sha256);
+  i.package_id = sha256_hex(key.data(), key.size()).substr(0, 16);
+  i.framework_hash = exe_hex;
+  i.deploy_cfg = p.cfg.package.empty() ? "unnamed" : p.cfg.package;
+  g_id = i; g_id_set = true;
+}
+void identity_set_dance(const std::string& name) { g_id.policy_name = name; }
+const Identity& self_identity() { return g_id; }
+const char* pm_package_id() { return g_id.package_id.c_str(); }
+const char* pm_framework_hash() { return g_id.framework_hash.c_str(); }
+const char* pm_deploy_cfg() { return g_id.deploy_cfg.c_str(); }
+const char* pm_policy_name() { return g_id.policy_name.c_str(); }
 std::string identity_line() {
   const Identity& i = self_identity();
-  return i.version + " package " + i.package_id + " framework " + i.framework_hash.substr(0, 12) + " deploy " + i.deploy_cfg + " policy " + i.policy_name;
+  return i.version + " package " + i.package_id + " exe " + i.framework_hash.substr(0, 12) + " config " + i.deploy_cfg + (i.policy_name.empty() ? std::string() : " dance " + i.policy_name);
 }
 
 std::string SealReport::summary() const {
-  if (ok) return std::string("OK (") + (sealed ? "sealed package " : "unsealed development tree, --sim only") + ")";
+  if (ok) return "OK (framework " + std::string(PM_VERSION) + ", config.yaml valid)";
   std::string s = "MISMATCH: ";
   for (size_t i = 0; i < problems.size(); i++) s += (i ? "; " : "") + problems[i];
   return s;
 }
 
-std::string read_site_package_id(const std::string& site_conf) {
-  KV kv;
-  if (!kv.load(site_conf)) return "";
-  return kv.str("package_id", "");
-}
-
-namespace {
-std::string json_str(const std::string& doc, const std::string& key) {
-  size_t k = doc.find("\"" + key + "\"");
-  if (k == std::string::npos) return "";
-  k = doc.find(':', k);
-  if (k == std::string::npos) return "";
-  k = doc.find('"', k);
-  if (k == std::string::npos) return "";
-  size_t e = doc.find('"', k + 1);
-  return e == std::string::npos ? "" : doc.substr(k + 1, e - k - 1);
-}
-bool runtime_critical(const std::string& rel, bool include_assets) {
-  static const char* exact[] = {"start.sh", "stop.sh", "ack.sh", "status.sh", "export_logs.sh", "build.sh", "config/modes.conf", "assets/fk_chain.txt", "assets/SHA256SUMS", "include/pm/version.hpp"};
-  for (const char* e : exact) if (rel == e) return true;
-  return include_assets && (rel == "assets/policy.onnx" || rel == "assets/policy_params.txt" || rel == "assets/motion.bin");
-}
-}  // namespace
-
-SealReport check_seal(const std::string& root, bool sim, bool include_assets) { return check_seal_as(self_identity(), root, sim, include_assets); }
-SealReport check_seal_as(const Identity& me, const std::string& root, bool sim, bool include_assets) {
+SealReport check_seal(const Paths& p, bool include_assets) {
   SealReport r;
-  r.sealed = me.sealed;
   auto bad = [&](const std::string& m) { r.ok = false; r.problems.push_back(m); };
-  std::string doc;
-  const bool have_file = read_file(root + "/PACKAGE_ID.json", doc);
-  if (have_file) r.package_id_file = json_str(doc, "package_id");
-  r.package_id_site = read_site_package_id(root + "/config/site.conf");
-  if (!me.sealed) {
-    if (!sim) bad("this executable is an UNSEALED development build (no package id compiled in): it refuses the real robot; use the executable built from a ./pm package zip");
-    // --sim (loopback robot, nothing can move): a development executable next to a sealed package tree (dev/exit_paths.sh PM_ROOT_OVERRIDE) is only a warning
-    if (have_file && r.package_id_file != me.package_id) r.warnings.push_back("PACKAGE_ID.json (package " + r.package_id_file + ") does not belong to this unsealed development executable");
-    return r;
+  if (!g_id_set) bad("identity not initialised");
+  if (!p.cfg.ok()) bad("config.yaml INVALID: " + p.cfg.err);
+  for (auto& w : p.cfg.warnings) r.warnings.push_back(w);
+  {  // files of an OLDER package unpacked over this directory (V1.6 authorize.sh / authz.conf, V1.8 seal files, the pre-V2.3 config/*.conf, per-package generated headers)
+    static const char* old[] = {"authorize.sh", "config/authz.conf", "src/authz.cpp", "PACKAGE.SHA256", "PACKAGE_ID.json", "config/site.conf", "config/modes.conf", "include/pm/frozen.hpp",
+                                "include/pm/selfcheck_golden.hpp", "assets/policy.onnx", "assets/policy_params.txt", "assets/motion.bin", "assets/fk_chain.txt", "assets/SHA256SUMS", "config/identity.conf"};
+    for (const char* f : old) if (file_exists(p.root + "/" + f)) bad(std::string("file ") + f + " belongs to an OLDER package (unpacked over this directory?): use a FRESH directory");
   }
-  if (!have_file) { bad("PACKAGE_ID.json missing (this executable is package " + me.package_id + ")"); return r; }
-  if (r.package_id_file != me.package_id) bad("PACKAGE_ID.json is package " + r.package_id_file + " but the executable is package " + me.package_id + " (old/new files mixed in " + root + ")");
-  const std::string fv = json_str(doc, "framework_version"), fh = json_str(doc, "framework_hash");
-  if (fv != me.version) bad("PACKAGE_ID.json framework_version " + fv + " != executable " + me.version);
-  if (fh != me.framework_hash) bad("PACKAGE_ID.json framework_hash " + fh.substr(0, 12) + " != executable " + me.framework_hash.substr(0, 12));
-  {  // site.conf may legitimately be tuned on site (oem baseline ...): its content differing from the packaged one is a WARNING, its package_id line is the binding
-    const std::string want = json_str(doc, "site_conf_sha256");
-    std::string sc;
-    if (!want.empty() && read_file(root + "/config/site.conf", sc)) {
-      std::string stripped, ln;
-      std::istringstream is(sc);
-      while (std::getline(is, ln)) if (ln.rfind("package_id", 0) != 0) stripped += ln + "\n";
-      if (sha256_hex(stripped.data(), stripped.size()) != want) r.warnings.push_back("config/site.conf was edited after packaging (content differs from the packaged one; package_id line is intact)");
-    }
-  }
-  if (r.package_id_site != me.package_id) bad("config/site.conf package_id '" + (r.package_id_site.empty() ? std::string("<none>") : r.package_id_site) + "' != executable " + me.package_id + " (config from another package)");
-  std::string man;
-  if (!read_file(root + "/PACKAGE.SHA256", man)) { bad("PACKAGE.SHA256 missing"); return r; }
-  std::istringstream in(man);
-  std::string line;
-  int checked = 0;
-  std::set<std::string> seen;
-  while (std::getline(in, line)) {
-    size_t sp = line.find("  ");
-    if (sp != 64) continue;
-    const std::string want = line.substr(0, 64), rel = line.substr(sp + 2);
-    if (!runtime_critical(rel, include_assets)) continue;
-    seen.insert(rel);
-    std::string got;
-    if (!sha256_file(root + "/" + rel, got)) { bad(rel + " is missing (listed in PACKAGE.SHA256)"); continue; }
-    checked++;
-    if (got != want) bad(rel + " differs from the package manifest (edited, or another package's file)");
-  }
-  {  // files of an OLDER package left in the directory (unzip over an existing install keeps them: authorize.sh, config/authz.conf, src/authz.cpp of V1.6 ...): anything in the code / script / config
-     // directories that PACKAGE.SHA256 does not list is a mixed install
-    std::set<std::string> listed;
-    std::istringstream in2(man);
-    std::string l2;
-    while (std::getline(in2, l2)) if (l2.size() > 66 && l2.compare(64, 2, "  ") == 0) listed.insert(l2.substr(66));
-    for (const char* dir : {"", "src", "config", "include", "include/pm"}) {
-      const std::string d = root + (*dir ? "/" : "") + dir;
-      if (DIR* dp = opendir(d.c_str())) {
-        while (dirent* e = readdir(dp)) {
-          const std::string n = e->d_name, rel = std::string(dir) + (*dir ? "/" : "") + n;
-          if (n[0] == '.' || e->d_type == DT_DIR) continue;
-          if (*dir == 0 && n.size() > 3 && n.compare(n.size() - 3, 3, ".sh") != 0) continue;  // top level: scripts only (README, CMakeLists, logs, build.* are not code of the package)
-          if (*dir == 0 && n.size() <= 3) continue;
-          if (rel == "config/site.conf" || listed.count(rel)) continue;
-          if (std::string(dir) == "include" && n != "gamepad.hpp") continue;
-          bad("file " + rel + " is not part of this package (left over from an OLDER package unpacked over this directory?)");
-        }
-        closedir(dp);
+  if (include_assets && p.cfg.ok()) {
+    for (auto& d : p.cfg.dances) {
+      struct { const std::string* path; const std::string* want; const char* what; } fs[] = {{&d.onnx, &d.sha_onnx, "onnx"}, {&d.params, &d.sha_params, "params"}, {&d.motion, &d.sha_motion, "motion"}};
+      for (auto& f : fs) {
+        std::string got;
+        if (!sha256_file(p.root + "/" + *f.path, got)) bad("dance " + d.name + ": " + *f.path + " is missing");
+        else if (got != *f.want) bad("dance " + d.name + ": " + *f.path + " sha256 " + got.substr(0, 12) + " != config.yaml " + f.want->substr(0, 12) + " (edited or replaced model file)");
       }
     }
   }
-  for (const char* must : {"start.sh", "stop.sh", "config/modes.conf", "include/pm/version.hpp"})
-    if (!seen.count(must)) bad(std::string(must) + " is not listed in PACKAGE.SHA256");
-  if (checked == 0) bad("PACKAGE.SHA256 lists no runtime file");
+  if (include_assets && p.cfg.ok() && r.ok && p.cfg.dances.size() > 1) {  // the guardian / release tool hold the robot with ONE parameter set: every dance of a config must share the robot-level numbers
+    Params ref;
+    std::string e;
+    if (!Params::load(p.root + "/" + p.cfg.dances[0].params, ref, e)) bad("dance " + p.cfg.dances[0].name + ": " + e);
+    else for (size_t k = 1; k < p.cfg.dances.size(); k++) {
+      Params q;
+      if (!Params::load(p.root + "/" + p.cfg.dances[k].params, q, e)) { bad("dance " + p.cfg.dances[k].name + ": " + e); continue; }
+      const bool same = q.names == ref.names && q.kp.isApprox(ref.kp, 0) && q.kd.isApprox(ref.kd, 0) && q.pos_lo.isApprox(ref.pos_lo, 0) && q.pos_hi.isApprox(ref.pos_hi, 0) && q.vel_lim.isApprox(ref.vel_lim, 0) &&
+                        q.effort_lim.isApprox(ref.effort_lim, 0) && q.vel_known == ref.vel_known;
+      if (!same) bad("dance " + p.cfg.dances[k].name + ": kp / kd / limits differ from dance " + p.cfg.dances[0].name + " (the guardian holds the robot with one parameter set: all dances of one config.yaml must share them)");
+    }
+  }
   return r;
 }
 

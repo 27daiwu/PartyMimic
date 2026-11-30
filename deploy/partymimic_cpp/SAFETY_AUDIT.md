@@ -5,13 +5,13 @@
 
 * **保留**：通信中断、非法数值（NaN/Inf/四元数范数）、**硬件极限**（关节位置/速度/力矩的硬件规格，本次不放宽，只允许收紧）、紧急停止。
 * **放宽**：只为"保护"而**裁剪 Policy 动作**的软件限制（目标位置内缩 margin、目标限速 0.6×、PD 力矩 0.85×），放到贴近硬件规格。
-* 所有阈值都是 `GuardConfig` / `ExitConfig` / `SessionConfig` / `Site` 字段，可由 `config/site.conf` 覆盖；**范围检查强制**（越界 = runner 拒绝启动，见 `validate()`）。硬件类阈值的允许范围上界就是硬件规格本身，无法在 site.conf 里放宽到规格之外。
-* **P4 更新**：默认改为 `run_s=3.0`（hold）、`authority=1.0`、`ramp_s=0.3`，caps `max_run_s=12`/`max_authority=1.0`（authority 的编译期上限同；**run_s 的编译期上限已在 P6 由 12 s 提高到 60 s，默认 `max_run_s` 仍为 12**，见 R1）；依据 Sim2Sim（`results/p4/P4_REPORT.md` §2）：authority 0.3 是不稳定区。**该包络从未上过真机**：任何 authority>0.3 或窗口>1.0 s 的真机运行需 `--accept-unvalidated`（start.sh 要求键入 `I-ACCEPT-UNVALIDATED`；runner 在 DDS 之前拒绝，`site.conf` 无法授予）；持续 authority∈(0.05,0.9) 拒绝（`--allow-partial-authority`）。
+* 所有阈值都是 `GuardConfig` / `ExitConfig` / `SessionConfig` / `Site` 字段，可由 `config.yaml (runtime)` 覆盖；**范围检查强制**（越界 = runner 拒绝启动，见 `validate()`）。硬件类阈值的允许范围上界就是硬件规格本身，无法在 config.yaml runtime 里放宽到规格之外。
+* **P4 更新**：默认改为 `run_s=3.0`（hold）、`authority=1.0`、`ramp_s=0.3`，caps `max_run_s=12`/`max_authority=1.0`（authority 的编译期上限同；**run_s 的编译期上限已在 P6 由 12 s 提高到 60 s，默认 `max_run_s` 仍为 12**，见 R1）；依据 Sim2Sim（`results/p4/P4_REPORT.md` §2）：authority 0.3 是不稳定区。**该包络从未上过真机**：任何 authority>0.3 或窗口>1.0 s 的真机运行需 `--accept-unvalidated`（start.sh 要求键入 `I-ACCEPT-UNVALIDATED`；runner 在 DDS 之前拒绝，`config.yaml runtime` 无法授予）；持续 authority∈(0.05,0.9) 拒绝（`--allow-partial-authority`）。
 * `assets/`（policy.onnx、motion.bin、policy_params.txt）、`src/policy.cpp` 数值路径、runner 里 `q_cmd = q_hold + authority*(q_target-q_hold)` 控制律均未改动。硬件速度/力矩规格取自冻结的 `policy_params.txt`（`vel_lim`、`effort_lim`、`pos_lo/pos_hi`）。
 
 分类缩写：**HW保护**（硬件保护）· **通信** · **数值**（非法数值）· **HW极限**（硬件极限）· **急停**（紧急停止）· **过保守**（过度保守的软件限制）· **入场**（入场准入，保护性闸门，非裁剪动作）。
 
-## 1. GuardConfig（`include/pm/guard.hpp`，`src/guard.cpp`；site.conf 同名键）
+## 1. GuardConfig（`include/pm/guard.hpp`，`src/guard.cpp`；config.yaml runtime 同名键）
 
 | # | 字段 | 位置 | 原值 | 分类 | 结论 / 新值 / 理由 |
 |---|---|---|---|---|---|
@@ -27,7 +27,7 @@
 | G10 | `pos_margin_rad` | `filter_command`：目标位置被夹到 [lo+m, hi−m] | **0.02** rad | 过保守 | **放宽 → 0.005 rad**。0.02 rad 的内缩会吞掉 Policy 在极限附近的动作（P2 记录过限位问题，真正的限位保护由 G3 兜底）；0.005 仅保留数值/编码器余量。范围 [0, 0.1]。硬限位本身不变 |
 | G11 | `target_speed_frac` | 目标 slew 限速 = 值 × 硬件速度限 × dt | **0.60** | 过保守 | **放宽 → 1.0**（= 硬件速度规格）。0.6× 会在快动作处把 Policy 目标拖慢，造成与参考不一致；超速由 G4 的测得速度门兜底。范围 [0.1, 1.0] |
 | G12 | `torque_cmd_frac` | PD 力矩 `kp·e−kd·dq` 限制在 值×硬件力矩限（通过缩小位置误差实现） | **0.85** | 过保守 | **放宽 → 1.0**（= 硬件力矩规格）。风险记录：指令贴近 100% 时测得力矩更容易越过 G6 → `TORQUE_SUSTAINED`；这是真实超载信号，保留。范围 [0.1, 1.0] |
-| G13 | `diverge_rad` / `diverge_ticks`（原 runner 内 1.5×8 硬编码） | runner：\|q−q_cmd\| 连续 N tick 超值 → `NO_RESPONSE` | 1.5 rad × 8 | HW保护（指令未被跟随） | **保留，改为 GuardConfig 字段**可由 site.conf 覆盖；CLI `--diverge-rad` 仍可覆盖；[0.3,3.0] / [2,50] |
+| G13 | `diverge_rad` / `diverge_ticks`（原 runner 内 1.5×8 硬编码） | runner：\|q−q_cmd\| 连续 N tick 超值 → `NO_RESPONSE` | 1.5 rad × 8 | HW保护（指令未被跟随） | **保留，改为 GuardConfig 字段**可由 config.yaml runtime 覆盖；CLI `--diverge-rad` 仍可覆盖；[0.3,3.0] / [2,50] |
 | G14 | `loop_overrun_factor`（原 `3×dt` 硬编码） | runner：控制步耗时 > 值×dt → `LOOP_OVERRUN` | 3.0 | 通信（控制环健康） | **保留，改为字段**；[1.5, 5] |
 | G15 | kp 不超过 yaml、负增益拒绝、dq_target=0 / tau_ff=0 强制、非有限指令拒绝 | `filter_command` | 固定 | 数值 / HW保护 | **保留**（非法数值与"Policy 不得越权写前馈/速度目标"） |
 
@@ -35,12 +35,12 @@
 
 | # | 项 | 原值 | 分类 | 结论 / 新值 / 理由 |
 |---|---|---|---|---|
-| S1 | `watchdog_s`（控制环心跳） | 0.10 s | 通信 | **保留**，site.conf 可配 [0.05, 0.5]；超时 → `WATCHDOG` → 立即 WALKRUN |
+| S1 | `watchdog_s`（控制环心跳） | 0.10 s | 通信 | **保留**，config.yaml runtime 可配 [0.05, 0.5]；超时 → `WATCHDOG` → 立即 WALKRUN |
 | S2 | lowstate 沉默（看门狗线程） | 2×`state_stale_s` = 120 ms | 通信 | **保留**（派生值） |
-| S3 | `min_state_hz`（入场：≥30 Hz PASS，15–30 Hz WARN，<15 FAIL） | 30 | 通信 | **保留**，site.conf 可配 [15, 500] |
+| S3 | `min_state_hz`（入场：≥30 Hz PASS，15–30 Hz WARN，<15 FAIL） | 30 | 通信 | **保留**，config.yaml runtime 可配 [15, 500] |
 | S4 | tick 推进（入场） | >5 个不同 tick PASS | 通信 | **保留** |
-| S5 | `quiescent_dq`（入场静止度：<0.5 PASS，<4× WARN，其余 FAIL） | 0.5 rad/s | 入场 | **保留**（站稳才接管），site.conf 可配 [0.1, 2.0]；真实机器人上 WARN 不阻断 |
-| S6 | `max_entry_tilt_rad`（入场倾角） | 0.5 rad | 入场 | **保留**（跌倒保护；接管一个已倾斜 0.5 rad 的机器人没有意义），site.conf 可配 [0.1, 0.8]；与失稳门 0.40 / 倒地门 1.0 一致 |
+| S5 | `quiescent_dq`（入场静止度：<0.5 PASS，<4× WARN，其余 FAIL） | 0.5 rad/s | 入场 | **保留**（站稳才接管），config.yaml runtime 可配 [0.1, 2.0]；真实机器人上 WARN 不阻断 |
+| S6 | `max_entry_tilt_rad`（入场倾角） | 0.5 rad | 入场 | **保留**（跌倒保护；接管一个已倾斜 0.5 rad 的机器人没有意义），config.yaml runtime 可配 [0.1, 0.8]；与失稳门 0.40 / 倒地门 1.0 一致 |
 | S7 | `entry_fsm_allowed`（0/1 恒拒绝；其余必须在列表内） | 500 505 801 802 | 入场 | **保留**；0/1 恒拒绝是硬编码安全规则 |
 | S8 | q 在硬限位内、状态在 guard 包络内、mode_machine ∈ {0,5} | — | HW极限 / 数值 | **保留** |
 | S9 | 有源竞争写者检测（`rt/user_lowcmd`、`rt/arm_sdk` 窗口内有样本）、独占 flock、急停文件 | listen 1.0 s（GO 前 0.3 s） | HW保护 / 急停 | **保留**（控制权互斥）。writer *数量*不作判据（原厂有空闲 writer） |
@@ -55,7 +55,7 @@
 
 | # | 项 | 位置 | 原值 | 分类 | 结论 / 新值 / 理由 |
 |---|---|---|---|---|---|
-| R1 | `REAL_MAX_RUN_S` | `app.hpp` / runner 硬拒绝 | 硬编码 1.0 s | 过保守（硬编码） | **改为 site.conf `max_run_s`（P4 默认 12）+ 编译期绝对上限 `ABS_MAX_RUN_S`（P4：12 s；P6：**60 s**，只是天花板——默认 `max_run_s` 仍 12，不会因此放宽任何运行；比 12 s 更长的舞蹈由 `./pm package` 在该包的 `site.conf` 写入显式 `max_run_s` 覆盖并记入 `ADMISSION.json`，仍需 `--accept-unvalidated`；`site.conf max_run_s>60`、模式表 `run_s>60`、`--sim --run-s>60` 一律拒绝）**。run_s 超过旧上限 1.0 时：runner 日志 WARNING、`ready.json.exceeds_legacy_caps=true`、admission 项 `run_caps` = WARN（含 "EXCEEDS THE LEGACY CAPS"）、run_report 同名字段、service 启动日志 WARNING | P4：超出验证包络需 `--accept-unvalidated`。
+| R1 | `REAL_MAX_RUN_S` | `app.hpp` / runner 硬拒绝 | 硬编码 1.0 s | 过保守（硬编码） | **改为 config.yaml runtime `max_run_s`（P4 默认 12）+ 编译期绝对上限 `ABS_MAX_RUN_S`（P4：12 s；P6：**60 s**，只是天花板——默认 `max_run_s` 仍 12，不会因此放宽任何运行；比 12 s 更长的舞蹈由 `./pm package` 在该包的 `config.yaml runtime` 写入显式 `max_run_s` 覆盖并记入 `ADMISSION.json`，仍需 `--accept-unvalidated`；`config.yaml runtime max_run_s>60`、模式表 `run_s>60`、`--sim --run-s>60` 一律拒绝）**。run_s 超过旧上限 1.0 时：runner 日志 WARNING、`ready.json.exceeds_legacy_caps=true`、admission 项 `run_caps` = WARN（含 "EXCEEDS THE LEGACY CAPS"）、run_report 同名字段、service 启动日志 WARNING | P4：超出验证包络需 `--accept-unvalidated`。
 | R2 | `REAL_MAX_AUTHORITY` | 同上 | 硬编码 0.3 | 过保守（硬编码） | **改为 `max_authority`（P4 默认 1.0；V1.6.1 无授权门；0.05<a<0.9 拒绝）+ `ABS_MAX_AUTHORITY=1.0`**，标注同上 |
 | R3 | `RAMP_S`（authority 0→max 的 smoothstep） | runner | 0.1 s | 过保守 / 控制律邻近 | **不动**（属控制律段，由你接手） |
 | R4 | 控制步 50 Hz、`el > run_s+1.0` 兜底 | runner | — | 通信 | 保留 |

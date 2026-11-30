@@ -3,10 +3,10 @@ Validated against real-robot traces (replay_parity.py). float16 yaw projection o
 import struct, numpy as np, onnxruntime as ort
 import os
 PM = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))  # repo root
-PKG = PM + "/deploy/partymimic_cpp"
+PKG = PM + "/deploy/partymimic_cpp/assets/ssb"  # the example dance of the dev tree (defaults only: every real run passes its own params / motion)
 N = 29
 
-def load_params(path=PKG + "/assets/policy_params.txt"):
+def load_params(path=PKG + "/policy_params.txt"):
     d = {}
     for line in open(path):
         if line.startswith("#") or not line.strip(): continue
@@ -19,7 +19,7 @@ def load_params(path=PKG + "/assets/policy_params.txt"):
     P["history"] = int(d["history_steps"][0]); P["future"] = [int(x) for x in d["future_steps"][1:]]
     return P
 
-def load_motion(path=PKG + "/assets/motion.bin"):
+def load_motion(path=PKG + "/motion.bin"):
     b = open(path, "rb").read()
     assert b[:4] == b"PMMO"
     T, J, fps = struct.unpack("<iif", b[4:16])

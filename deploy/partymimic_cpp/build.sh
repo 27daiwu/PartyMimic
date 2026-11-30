@@ -2,7 +2,7 @@
 # Build ON THE ROBOT COMPUTER (aarch64, offline, no root, never contacts the robot):  ./build.sh [--jobs N] [--ort-root DIR] [--skip-check] [--clean]
 #   compiles the C++17 deployment against what the robot already has (Unitree SDK2 + CycloneDDS in /usr/local, Eigen in /usr/include/eigen3),
 #   uses a system ONNX Runtime if one is installed, else the bundled aarch64 one (third_party/onnxruntime),
-#   then verifies the frozen artifacts, the dynamic-library dependencies and runs `partymimic selfcheck` (offline, no robot connection).
+#   then verifies config.yaml + the model files, the dynamic-library dependencies and runs `partymimic selfcheck` (offline, no robot connection).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
 JOBS="$(nproc 2>/dev/null || echo 2)"; ORT_ROOT=""; CHECK=1; CLEAN=0
@@ -21,18 +21,12 @@ cmv="$(cmake --version | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1)"
 echo "g++ $(g++ -dumpversion), cmake $cmv, glibc $(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
 if [ "$ARCH" != aarch64 ] && [ -z "$ORT_ROOT" ]; then die "this package bundles the aarch64 ONNX Runtime: run it on the G1 computer (this is $ARCH), or pass --ort-root DIR with a matching ONNX Runtime"; fi
 
-step 2 "package identity + frozen artifacts"
-if [ -f PACKAGE.SHA256 ]; then   # V1.8: the whole directory must be ONE package (an older package unpacked over this directory leaves old and new files mixed)
-  sha256sum -c --quiet PACKAGE.SHA256 || die "VERSION MISMATCH: files differ from PACKAGE.SHA256 (package $(sed -n 's/.*\"package_id\": *\"\([^\"]*\)\".*/\1/p' PACKAGE_ID.json | head -1)): old and new files are mixed. Unpack the zip into a FRESH directory."
-  extra=""; for f in *.sh src/* config/* include/pm/* include/gamepad.hpp assets/*; do [ -f "$f" ] || continue; [ "$f" = config/site.conf ] && continue; grep -q "  $f\$" PACKAGE.SHA256 || extra="$extra $f"; done
-  [ -z "$extra" ] || die "VERSION MISMATCH: files that are NOT part of this package are present:$extra (an older package was unpacked over this directory). Unpack the zip into a FRESH directory."
-  sid="$(sed -n 's/^package_id[[:space:]]*\([^[:space:]]*\).*/\1/p' config/site.conf | tail -1)"; pid="$(sed -n 's/.*\"package_id\": *\"\([^\"]*\)\".*/\1/p' PACKAGE_ID.json | head -1)"
-  [ "$sid" = "$pid" ] || die "VERSION MISMATCH: config/site.conf package_id '$sid' != PACKAGE_ID.json '$pid'"
-  echo "PACKAGE.SHA256: every file OK, no foreign file, package $pid"
-else echo "(no PACKAGE.SHA256: development tree, identity not sealed)"; fi
-( cd assets && sha256sum -c --quiet SHA256SUMS ) || die "assets do not match SHA256SUMS (corrupted unzip?)"
-echo "assets/policy.onnx, policy_params.txt, motion.bin, fk_chain.txt: sha256 OK"
-( cd config && [ -f modes.conf ] ) || die "config/modes.conf missing"
+step 2 "installation: config.yaml + model files"
+[ -f config.yaml ] || die "config.yaml missing (the package ships it next to this script)"
+# every dance's model files must match the sha256 in config.yaml (the compiled binary re-checks this at every start; this early check catches a corrupted unzip)
+NMODEL=0; for f in assets/*/policy.onnx; do [ -f "$f" ] && NMODEL=$((NMODEL+1)); done
+[ "$NMODEL" -ge 1 ] || die "no assets/<dance>/policy.onnx found"
+echo "config.yaml present, $NMODEL dance model dir(s) under assets/ (sha256 verified by './build/partymimic check' after the build)"
 
 step 3 "dependencies already on the robot"
 [ -d /usr/include/eigen3/Eigen ] || [ -d /usr/local/include/eigen3/Eigen ] || [ -d third_party/eigen3/Eigen ] || die "Eigen3 headers not found (sudo apt install -y libeigen3-dev; wbc_nx/remote_start uses /usr/include/eigen3 too)"
@@ -69,8 +63,8 @@ if ldd build/partymimic | grep -q "not found"; then
 echo "all shared libraries resolved"
 { echo "# written by build.sh: runtime library path used by start.sh"; echo "export LD_LIBRARY_PATH=\"/usr/local/lib:$ORT_ROOT/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\""; } > build/env.sh
 
-[ -f PACKAGE.SHA256 ] && { build/partymimic seal || die "the freshly built executable rejects this directory (VERSION MISMATCH above)"; }
-step 6 "self-check (offline: policy numerics, timing, FK, CRC, control logic; DDS/robot are NOT used)"
+build/partymimic check || die "the freshly built executable rejects this directory (config.yaml / model files, see above)"
+step 6 "self-check (offline: config, model hashes, timelines, ONNX inference + timing, LowCmd CRC; DDS/robot are NOT used)"
 if [ $CHECK -eq 1 ]; then build/partymimic selfcheck || die "SELFCHECK FAILED: do not run on the robot; send build.make.log and this output"; else echo "skipped (--skip-check)"; fi
 mkdir -p logs; chmod +x start.sh stop.sh ack.sh status.sh export_logs.sh build.sh 2>/dev/null || true
-echo; echo "BUILD OK (nothing was sent to any robot).  Next: ./start.sh   (nothing else: no authorisation, no confirmation; then F1+F3 -> READY -> L1+A.  Other modes: ./start.sh --list; logs: ./export_logs.sh)"
+echo; echo "BUILD OK (nothing was sent to any robot).  Next: ./start.sh   (nothing else: no authorisation, no confirmation; then the load chord of a dance (default F1+F3) -> READY -> L1+A.  Dances / modes: ./start.sh --list; logs: ./export_logs.sh)"
