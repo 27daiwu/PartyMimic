@@ -94,7 +94,9 @@ class TestRefine(unittest.TestCase):
             z = np.load(r["paths"]["padded_npz"], allow_pickle=True); z0 = np.load(src, allow_pickle=True)
             self.assertEqual(z["joint_pos"].shape[0], z0["joint_pos"].shape[0] + 100); self.assertTrue(set(z0.files) <= set(z.files)); self.assertIn("contactfix_info", z.files)
             info = json.loads(str(z["contactfix_info"])); self.assertEqual(info["source_sha256"], sha); self.assertIn("params", info)
-            export.mc().validate_motion_npz(z, tuple(str(n) for n in z["body_names"]), "x")
+            import mujoco
+            from pmpipe.motion_fk import load_g1_model
+            mg = load_g1_model(); self.assertEqual(tuple(str(n) for n in z["body_names"]), tuple(mujoco.mj_id2name(mg, mujoco.mjtObj.mjOBJ_BODY, k) for k in range(1, mg.nbody)))
             for k in ("joint_pos", "joint_vel", "body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w"): self.assertEqual(z[k].dtype, z0[k].dtype)
             zf = np.load(r["paths"]["npz"], allow_pickle=True)  # all body fields self-consistent: root lin vel = gradient of root position, joint_vel = gradient(joint_pos)
             self.assertLess(np.abs(zf["body_lin_vel_w"][:, 0] - np.gradient(zf["body_pos_w"][:, 0].astype(float), 1 / FPS, axis=0)).max(), 2e-3)

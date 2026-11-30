@@ -18,7 +18,7 @@ import shutil
 import time
 from pathlib import Path
 
-from .core import PY, REPO, S2R_PY, Logger, Run, die, now, py_env, read_csv, read_json, sh, write_json
+from .core import PY, REPO, Logger, Run, die, now, py_env, read_csv, read_json, sh, write_json
 
 SIM2SIM_BENCH = REPO / "pipeline/pmpipe/sim2sim_bench.py"
 DEPLOY_ASSETS = REPO / "pipeline/pmpipe/deploy_assets.py"
@@ -120,7 +120,7 @@ def export_model(run: Run, it: int, ecfg: dict, dcfg: dict, log) -> dict:
     parity["pass"] = bool(parity["verify_pass"] and (md and md[0] <= tol) and (info.get("policy_vs_training_max_err") or 0) <= tol * 10)
     # deploy assets from exactly this onnx + the unpadded dance (what the package will contain)
     a = run.final / f"assets/it{it:06d}"
-    r = sh([S2R_PY, DEPLOY_ASSETS, "--onnx", onnx, "--yaml", onnx.with_suffix(".yaml"), "--motion", run.motion_npz, "--out", a,
+    r = sh([DEPLOY_ASSETS, "--onnx", onnx, "--yaml", onnx.with_suffix(".yaml"), "--motion", run.motion_npz, "--out", a,
             "--provenance", f"run {run.dance.name}/{run.id} ckpt it{it} sha256 {mdl.name}; yaml+motion {run.motion_npz.name}"], capture=True)
     if r.returncode:
         die("deploy asset generation failed:\n" + r.stdout[-1500:] + r.stderr[-1500:], 3)
@@ -151,7 +151,7 @@ def sim2sim(run: Run, art: dict, ecfg: dict, log, procs: int = 16, n: int | None
         old = read_json(out)
         if old and old.get("args", {}).get("n") == nn and old.get("args", {}).get("conds") == ",".join(cc):
             return old
-    r = sh([S2R_PY, SIM2SIM_BENCH, "--padded-npz", run.motion_padded_npz, "--params", Path(art["assets"]) / "policy_params.txt",
+    r = sh([SIM2SIM_BENCH, "--padded-npz", run.motion_padded_npz, "--params", Path(art["assets"]) / "policy_params.txt",
             "--onnx", art["onnx"], "--out", out, "--n", nn, "--conds", ",".join(cc), "--padded", "--mode", "running", "--auth", "1.0", "--ramp", "0.1", "--procs", procs],
            capture=True)
     (out.with_suffix(".log")).write_text(r.stdout + r.stderr[-3000:])

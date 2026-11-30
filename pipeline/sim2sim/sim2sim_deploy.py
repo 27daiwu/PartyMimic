@@ -1,15 +1,10 @@
-"""P4 Sim2Sim harness that mimics the C++ deployment control chain (runner.cpp + guard.cpp) around the sim2real MuJoCo G1 model
-(mode_13_15, explicit PD at 200 Hz, effort clip, friction-loss/armature as in P2 Sim2Sim). Run with the sim2real venv python (3.10):
-  /home/unitree/workwpace/zjy_ws/sim2real_party_p0_patched/.venv/bin/python sim2sim_deploy.py ...
+"""Sim2Sim harness that mimics the C++ deployment control chain (runner.cpp + guard.cpp) around the repo-owned MuJoCo G1 model (g1_robot.py: mode_13_15 collision model,
+explicit PD at 200 Hz, effort clip, friction-loss / armature). Runs in the repo's main .venv; no external checkout is needed.
 The initial state can be rebuilt from a real-robot trace row (q, dq, IMU quat, gyro)."""
 import os, sys, json, math, argparse
 import numpy as np
 PM = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))  # repo root
-for k in ("ALL_PROXY","all_proxy","HTTP_PROXY","http_proxy","HTTPS_PROXY","https_proxy","NO_PROXY","no_proxy"): os.environ.pop(k, None)
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-_c = PM + "/.cache/s2r_adapter_cache/huggingface"  # offline stock-G1 MJCF cache (git-ignored)
-os.environ.setdefault("HF_HOME", _c); os.environ.setdefault("HF_HUB_CACHE", _c + "/hub")
-sys.path.insert(0, os.environ.get("PM_SIM2REAL", os.path.join(os.path.dirname(PM), "sim2real_party_p0_patched"))); sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mujoco
 from pm_stack import Stack, load_params, load_motion, quat_to_mat, N, PKG
 
@@ -17,14 +12,13 @@ _MODEL = None
 def get_model():
     global _MODEL
     if _MODEL is None:
-        from sim2real.config.robots import get_robot_cfg
-        from sim2real.sim_env.utils.mjcf import load_sim_model
-        cfg = get_robot_cfg("g1"); m = load_sim_model(cfg)
+        import g1_robot
+        m = g1_robot.load_sim_model()
         m.opt.timestep = 0.005
         eff = load_params()["effort_lim"]
         for i in range(29):
             m.actuator_ctrlrange[i] = (-eff[i], eff[i]); m.actuator_forcerange[i] = (-eff[i], eff[i])
-        _MODEL = (m, [m.joint(n).qposadr[0] for n in cfg.joint_names], [m.joint(n).dofadr[0] for n in cfg.joint_names], list(cfg.joint_names))
+        _MODEL = (m, [m.joint(n).qposadr[0] for n in g1_robot.JOINT_NAMES], [m.joint(n).dofadr[0] for n in g1_robot.JOINT_NAMES], list(g1_robot.JOINT_NAMES))
     return _MODEL
 
 def settle_height(m, d, z0=1.2):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closed-loop MuJoCo rollout with FULL physical logging (runs in the sim2real py3.10 venv; no robot connection).
+"""Closed-loop MuJoCo rollout with FULL physical logging (runs in the repo main .venv; no robot connection).
 
 Same deployment control chain as the Sim2Sim bench (pipeline/sim2sim: ONNX policy stack, authority/ramp, C++ guard semantics, 200 Hz PD,
 effort clip, optional delay) - reused unchanged - but initialised ON the reference (world frames coincide at t=0, zero velocity) and recording

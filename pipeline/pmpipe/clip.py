@@ -23,7 +23,6 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-SUPERMIMIC = REPO.parent / "unitree_rl_mjlab/extensions/supermimic"
 
 # G1 hardware (deploy policy_params): joint order == dance npz order. (lo, hi, vel_limit) ; vel 0 = unknown (waist roll/pitch)
 JOINTS = ["left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint", "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
@@ -197,8 +196,7 @@ def build_clip(M: dict, start_s: float, end_s: float, blend_in_s: float | None =
 
 def write_npz(clip: dict, path: str | Path) -> Path:
     """Same layout as `./pm prepare`: velocities with the converter's conventions (np.gradient / central SO3 derivative) and body states from the converter's own FK."""
-    sys.path.insert(0, str(SUPERMIMIC / "src"))
-    from supermimic.data.motion_convert import ResampledMotion, _so3_derivative, forward_kinematics, load_g1_model
+    from .motion_fk import ResampledMotion, forward_kinematics, load_g1_model, so3_derivative as _so3_derivative
     fps = clip["fps"]; dt = 1.0 / fps
     m = ResampledMotion(fps=fps, root_pos=clip["rp"], root_quat=clip["rq"], joint_pos=clip["jp"], root_lin_vel_w=np.gradient(clip["rp"], dt, axis=0),
                         root_ang_vel_w=_so3_derivative(clip["rq"], dt), joint_vel=np.gradient(clip["jp"], dt, axis=0))

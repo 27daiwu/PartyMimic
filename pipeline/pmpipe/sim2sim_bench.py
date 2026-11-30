@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Sim2Sim closed-loop bench for ANY dance (runs in the sim2real py3.10 venv; MuJoCo; no robot connection).
+"""Sim2Sim closed-loop bench for ANY dance (runs in the repo main .venv; MuJoCo; no robot connection).
 
 Thin wrapper over the P4 harness (pipeline/sim2sim/{sim2sim_deploy,eval_bench,pm_stack}.py = deployment control chain: authority/ramp, C++ guard
 semantics, 200 Hz PD, effort clip, delay) - reused unchanged. This wrapper only points it at
   * the run's own deploy params (policy_params.txt generated for THIS policy, so Sim2Sim uses exactly what the package will contain),
   * the dance's padded reference (what motion.bin + the 1 s lead-in replay in the C++ runner),
   * the archived real-robot WalkRun standing poses as initial states (pipeline/ref_data/walkrun_real_runs).
-usage: S2R_PY sim2sim_bench.py --padded-npz P --params policy_params.txt --onnx X --out J [eval_bench args: --n --conds --mode --auth --ramp --procs --seed]
+usage: python sim2sim_bench.py --padded-npz P --params policy_params.txt --onnx X --out J [eval_bench args: --n --conds --mode --auth --ramp --procs --seed]
 """
 import os
 import sys

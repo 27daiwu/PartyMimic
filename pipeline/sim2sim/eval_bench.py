@@ -1,5 +1,5 @@
 """P4 Sim2Sim benchmark: initial states sampled from the real WalkRun standing distribution (10 real poses: 5 ready.json + 5 first-tick rows),
-deployment control chain (authority/ramp/guard), disturbance conditions. Run with the sim2real venv python (3.10). Parallel (multiprocessing)."""
+deployment control chain (authority/ramp/guard), disturbance conditions. Run with the repo main .venv python. Parallel (multiprocessing)."""
 import os, sys, json, argparse, itertools
 sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
