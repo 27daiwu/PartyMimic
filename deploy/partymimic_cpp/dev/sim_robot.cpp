@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "gamepad.hpp"
+#include "pm/config.hpp"
 #include "pm/link.hpp"
 #include "pm/policy.hpp"
 
@@ -171,7 +172,11 @@ int main(int argc, char** argv) {
   Params p;
   std::string err;
   const char* root = getenv("PM_ROOT");
-  Params::load(std::string(root ? root : ".") + "/assets/policy_params.txt", p, err);
+  {  // robot-level numbers (default pose ...) come from the first dance of config.yaml (all dances of a config share them)
+    const std::string rt = root ? root : ".";
+    Config c = Config::load(getenv("PM_CONFIG") ? getenv("PM_CONFIG") : rt + "/config.yaml");
+    if (!c.ok() || !Params::load(rt + "/" + c.dances.front().params, p, err)) { fprintf(stderr, "sim_robot: %s %s\n", c.err.c_str(), err.c_str()); return 2; }
+  }
   unitree::robot::ChannelPublisher<LowState> pub("rt/lowstate");
   pub.InitChannel();
   // factory-like DDS writers seen on the real robot: an ACTIVE rt/lowcmd motion service plus IDLE writers on rt/arm_sdk and rt/user_lowcmd

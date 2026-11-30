@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "pm/config.hpp"
 #include "pm/guard.hpp"
 #include "pm/link.hpp"
 #include "pm/session.hpp"
@@ -31,10 +32,14 @@ constexpr double GUARDIAN_MAX_AGE_S = 1.0;
 // V1.6.1: the manual-authorisation gate (validated envelope / --accept-unvalidated / authz.conf) is GONE. The only motion limits left are the numeric caps (site.conf max_run_s / max_authority, compile-time ceilings above).
 constexpr int SIM_DOMAIN = 77;                // --sim: loopback test robot only
 
+// The model files of the dance this process works with (config.yaml `dances[]`, selected with --dance; default = the first dance).
+struct DanceFiles { std::string name, onnx, params, motion, sha_onnx, sha_params, sha_motion; double run_s = 0; };
 struct Paths {
-  std::string root, assets, config, logs;
-  static Paths resolve();  // PM_ROOT env, else <dir of the executable>/..
-  std::string asset(const std::string& n) const { return assets + "/" + n; }
+  std::string root, config_yaml, logs;
+  Config cfg;          // config.yaml, loaded by resolve(); cfg.err != "" = INVALID (every consumer refuses)
+  DanceFiles dance;    // set by select_dance()
+  static Paths resolve();  // PM_ROOT env, else <dir of the executable>/..; PM_CONFIG overrides the config.yaml path (dev / tests)
+  bool select_dance(const std::string& name, std::string& err);  // "" = the first (default) dance
 };
 
 // P4.1: ONE definition of which options are value-less flags per subcommand, used by BOTH the parser of the subcommand and the code that builds its command line
@@ -44,9 +49,9 @@ struct Paths {
 inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby"}; return s; }
 inline const std::set<std::string>& flags_runner() { static const std::set<std::string> s{"--sim", "--allow-partial-authority", "--check-only", "--torque-ff", "--no-torque-ff", "--standby"}; return s; }
 inline const std::set<std::string>& flags_guardian() { static const std::set<std::string> s{"--sim", "--allow-partial-authority"}; return s; }
-struct GuardianCmd { std::string self, iface, report, entry_fsm, expect_id; int domain = 0; bool sim = false; };
+struct GuardianCmd { std::string self, iface, report, entry_fsm, expect_id, dance; int domain = 0; bool sim = false; };
 struct RunnerCmd {
-  std::string self, iface, ref_mode, run_dir, go_file, status_file, entry_fsm, unconfirmed_hold_s, mode_name, trigger_file, announced_file, announce_wait_s, expect_id;  // trigger_file (V1.5.1): standby runner (run_dir is empty then)
+  std::string self, iface, ref_mode, run_dir, go_file, status_file, entry_fsm, unconfirmed_hold_s, mode_name, trigger_file, announced_file, announce_wait_s, expect_id, dance;  // trigger_file (V1.5.1): standby runner (run_dir is empty then)
   int domain = 0; double run_s = 1.0, authority = 1.0, ramp_s = 0.3, end_hold_s = 0.5;
   bool sim = false, allow_partial = false, check_only = false, torque_ff = false, no_torque_ff = false, standby = false;  // check_only: read-only F1+F3 check, the runner can never take control
 };
@@ -92,18 +97,12 @@ struct Site {
   // V1.6 announce_wait: after L1+A the service says 开始执行; the runner takes over only after that announcement has FINISHED + announce_wait_s (the audio service gives no completion callback:
   // finish = TtsMaker returned + estimated speaking time, capped at announce_max_s after the announcement began; see EXIT_POLICY.md / README "开始执行播报后等待")
   double announce_wait_s = 0.5, announce_max_s = 4.0, announce_s_per_char = 0.30;
-  static Site load(const std::string& path);
+  static Site from_config(const Config& c);
 };
 
 // P5.1/P5.2 test modes (config/modes.conf, one line per mode: "mode_<name> <ref_mode|check> <run_s> <evidence 0|1> <voice phrase> <description...>"). Modes are INDEPENDENT: no mode requires another.
 // ONE definition for start.sh (menu, confirmation, order check), the service (run parameters, voice, validated envelope) and selfcheck.
-struct ModeSpec {
-  std::string name, ref_mode, voice, desc;
-  double run_s = 3.0;
-  bool validated = false;   // menu hint only: field evidence exists. It is never a start condition
-  bool check_only = false;  // F1+F3 checks only, never armed
-};
-bool load_modes(const std::string& path, std::vector<ModeSpec>& out, std::string& err);
+// ModeSpec lives in pm/config.hpp (modes come from config.yaml)
 
 struct GuardianAlive {
   double t = 0;
@@ -125,9 +124,9 @@ struct GuardianAlive {
 struct WriterVerdict { int level; std::string detail; };
 WriterVerdict oem_writer_verdict(const Writers& w, const std::map<std::string, uint64_t>& traffic, double window_s, int own_user_writers, int fsm, const Site& site);
 
-// V1.8 identity gate of every process (service / runner / guardian / release): the compiled-in package id must agree with PACKAGE_ID.json, PACKAGE.SHA256, site.conf and with the id of the process that
-// started this one (--expect-id). Returns false and fills `why` ("VERSION MISMATCH: ...") otherwise. Never touches DDS.
-bool identity_gate(const Paths& p, bool sim, const std::string& expect_id, bool include_assets, std::string& why);
+// Identity gate of every process (service / runner / guardian / release): config.yaml valid, no file of an older package, (assets match config.yaml) and the id of the process that
+// started this one (--expect-id) equals ours. Returns false and fills `why` ("VERSION MISMATCH: ...") otherwise. Never touches DDS.
+bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why);
 
 // flush and _exit WITHOUT running destructors: tearing down the DDS participant / reader threads can crash or hang the exit path
 [[noreturn]] void fast_exit(int rc);
@@ -138,12 +137,13 @@ int run_guardian(int argc, char** argv, const Paths& p);
 int run_release(int argc, char** argv, const Paths& p);
 int run_selfcheck(int argc, char** argv, const Paths& p);
 int run_version(int argc, char** argv, const Paths& p);  // `partymimic version [--json]`: the compiled-in identity
-int run_seal(int argc, char** argv, const Paths& p);     // `partymimic seal [--sim]`: identity vs the files of this directory (scripts / assets / configs); rc 0 ok, 2 mismatch
+int run_check(int argc, char** argv, const Paths& p);    // `partymimic check`: config.yaml + installation + assets (sha256) of EVERY dance; rc 0 ok, 2 problem
+int run_cfg(int argc, char** argv, const Paths& p);      // `partymimic cfg modes|dances|get <key>`: read-only config.yaml queries for the shell scripts
 int run_procs(int argc, char** argv, const Paths& p);    // `partymimic procs [--sim] [--cleanup]`: list / cautiously clean up OTHER partymimic framework processes of this user
 int run_logtool(int argc, char** argv, const Paths& p);  // finalize | check | replay  (offline, never touches DDS / the robot)
 
 // P5.1 manifest: program / config / artifact hashes of one run (also used by the offline tool)
-struct ArtifactHashes { std::string exe, policy, params, motion, fk_chain, site_conf, modes_conf; bool policy_ok = false, params_ok = false, motion_ok = false; };
+struct ArtifactHashes { std::string exe, policy, params, motion, config_yaml; bool policy_ok = false, params_ok = false, motion_ok = false; };
 ArtifactHashes hash_artifacts(const Paths& p);
 std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::string& extra_members);  // extra_members: comma-separated JSON members (run parameters)
 

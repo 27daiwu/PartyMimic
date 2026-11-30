@@ -262,7 +262,7 @@ void term_child(Child& c, const std::string& why) {
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop.store(true); }
 
-struct Ev { enum K { KEYS, LOAD, GO, START2 } k; double t; uint16_t keys; uint8_t b2, b3; };
+struct Ev { enum K { KEYS, LOAD, GO, START2 } k; double t; uint16_t keys; uint8_t b2, b3; int dance = -1; };  // dance: index into config.yaml dances (LOAD)
 
 class Service {
  public:
@@ -279,22 +279,23 @@ class Service {
     allow_partial_ = a.has("--allow-partial-authority") || site.allow_partial_authority;
     torque_ff_ = a.has("--torque-ff"); no_torque_ff_ = a.has("--no-torque-ff");
     standby_disabled_ = a.has("--no-standby");  // V1.5.1: no pre-warmed runner (F1+F3 then loads model + DDS itself)
-    if (a.kv.count("--mode")) {  // P5.1: a named test mode (config/modes.conf) sets the window and the reference mode; explicit options override it (and then it is NOT the validated envelope)
-      std::string e;
-      if (!load_modes(P.config + "/modes.conf", modes_, e)) mode_err_ = e;
+    default_dance_ = P.cfg.dances.front().name; cur_dance_ = default_dance_;
+    explicit_run_s_ = a.kv.count("--run-s") != 0;
+    if (a.kv.count("--mode")) {  // a named test mode (config.yaml modes) sets the window and the reference mode; explicit options override it (and then it is NOT the validated envelope)
+      const std::string want = a.get("--mode");
+      const ModeSpec* m = P.cfg.mode(want);
+      if (!m) { mode_err_ = "unknown mode '" + want + "' (see config.yaml modes)"; }
       else {
-        const std::string want = a.get("--mode");
-        for (auto& m : modes_) if (m.name == want) { mode_ = m; have_mode_ = true; }
-        if (!have_mode_) { mode_err_ = "unknown mode '" + want + "' (see config/modes.conf)"; }
-        else {
-          mode_overrides_ = a.kv.count("--run-s") || a.kv.count("--ref-mode") || a.kv.count("--authority-max");
-          if (!a.kv.count("--run-s")) run_s_ = mode_.run_s;
-          if (!a.kv.count("--ref-mode")) ref_mode_ = mode_.ref_mode;
-          if (mode_.check_only) armed_ = false;
-        }
+        mode_ = *m; have_mode_ = true;
+        mode_overrides_ = a.kv.count("--run-s") || a.kv.count("--ref-mode") || a.kv.count("--authority-max");
+        if (!a.kv.count("--ref-mode")) ref_mode_ = mode_.ref_mode;
+        if (mode_.check_only) armed_ = false;
       }
     }
-    m_ = std::unique_ptr<Machine>(new Machine(MachineCfg{90, run_s_ + 60.0, 2.5, site.settle_stable_s, site.settle_timeout_s}, armed_));
+    run_s_ = window_for(P.cfg.dances.front());
+    run_s_max_ = 0;
+    for (auto& d : P.cfg.dances) run_s_max_ = std::max(run_s_max_, window_for(d));
+    m_ = std::unique_ptr<Machine>(new Machine(MachineCfg{90, run_s_max_ + 60.0, 2.5, site.settle_stable_s, site.settle_timeout_s}, armed_));
     self_ = P.root + "/build/partymimic";
     char b[4096];
     ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
@@ -329,7 +330,7 @@ class Service {
   void on_guardian_ended();
   void spawn_runner();
   void spawn_standby();
-  RunnerCmd runner_cmd() const;
+  RunnerCmd runner_cmd(const std::string& dance) const;
   void do_acts(const Acts& acts);
   void report_summary(int rc, bool user_abort, St was);
   void record_mode_pass();
@@ -351,11 +352,18 @@ class Service {
   double ramp_s_ = 0.3, end_hold_s_ = 0.5;
   bool allow_partial_ = false, torque_ff_ = false, no_torque_ff_ = false;
   int domain_ = 0;
-  double run_s_, authority_;
+  double run_s_ = 0, run_s_max_ = 0, authority_;
+  bool explicit_run_s_ = false;
+  std::string default_dance_, cur_dance_, standby_dance_;   // cur_dance_ = the dance of the last load chord; standby_dance_ = the dance the pre-warmed runner holds
+  // window (seconds of dance) of a dance: explicit --run-s > mode (`dance` = the dance's own window; running clips never longer than the dance) > config.yaml runtime run_s
+  double window_for(const DanceCfg& d) const {
+    if (explicit_run_s_) return a_.num("--run-s", site_.run_s);
+    if (have_mode_) return mode_.dance_window ? d.run_s : (mode_.ref_mode == "running" ? std::min(mode_.run_s, d.run_s) : mode_.run_s);
+    return site_.run_s;
+  }
   std::unique_ptr<Machine> m_;
   std::mutex sev_m_;
   bool run_active_ = false, reported_voiced_ = false;
-  std::vector<ModeSpec> modes_;
   ModeSpec mode_;
   bool have_mode_ = false, mode_overrides_ = false;
   std::string mode_err_;
@@ -376,7 +384,8 @@ class Service {
   std::atomic<double> last_tilt_{0}, last_gyro_{0};
   std::atomic<uint16_t> last_keys_{0};
   uint16_t prev_keys_ = 0;
-  std::unique_ptr<ChordDetector> chord_load_, chord_go_;
+  std::vector<std::unique_ptr<ChordDetector>> chords_load_;   // one per configured dance (config.yaml dances[].load)
+  std::unique_ptr<ChordDetector> chord_go_;
   StartDoubleClick dbl_;
   FILE* keysf_ = nullptr;
   std::string state_file_, status_file_, go_file_, trigger_file_;
@@ -426,7 +435,7 @@ void Service::latch_identity(const std::string& why, bool say_it) {
 void Service::refresh_block() {
   std::string why, voice;
   if (!identity_fatal_.empty()) { why = identity_fatal_; voice = identity_fatal_.rfind("VERSION MISMATCH", 0) == 0 ? "版本不一致" : "检查失败"; }
-  else if (binary_replaced_) { why = "VERSION MISMATCH: the executable / PACKAGE_ID.json on disk changed after this service started: this is an OLDER service running over newer files. Stop it (./stop.sh) and start the installed one"; voice = "版本不一致"; }
+  else if (binary_replaced_) { why = "VERSION MISMATCH: the executable / config.yaml on disk changed after this service started (an OLDER service over newer files, or config.yaml was edited): the identity differs from this service. Stop it (./stop.sh) and start the installed one"; voice = "版本不一致"; }
   else if (!conflict_why_.empty()) { why = conflict_why_; voice = "存在残留进程"; }
   m_->block_why = why; m_->block_voice = voice;
 }
@@ -444,10 +453,10 @@ void Service::scan_environment(double now) {
     if (!cw.empty()) { logf("CRITICAL: %s", cw.c_str()); svc_event("foreign_processes", jstr("detail", cw)); if (appeared) say_("存在残留进程", "residue"); }
     else logf("the foreign / stale framework processes are gone: F1+F3 allowed again");
   }
-  const bool rep = exe_sig() != exe_sig0_ || [&] { std::string d; return read_file(P_.root + "/PACKAGE_ID.json", d) ? json_find_string(d, "package_id") != pkgfile0_ : !pkgfile0_.empty(); }();
+  const bool rep = exe_sig() != exe_sig0_ || [&] { std::string h; return sha256_file(P_.config_yaml, h) ? h != pkgfile0_ : true; }();  // pkgfile0_ = sha256 of config.yaml at service start
   if (rep && !binary_replaced_) {
     binary_replaced_ = true;
-    logf("CRITICAL: the executable (%s) or PACKAGE_ID.json changed on disk after this service started (older service over newer files)", self_.c_str());
+    logf("CRITICAL: the executable (%s) or config.yaml changed on disk after this service started (restart the service to apply a new config.yaml)", self_.c_str());
     svc_event("binary_replaced", jstr("exe", self_));
     say_("版本不一致", "binary_replaced");
   }
@@ -479,7 +488,7 @@ void Service::on_lowstate(const LinkState& st) {  // DDS reader thread: cheap, n
   double t = st.arrival;
   std::vector<Ev> evs;
   if (k != prev_keys_) { evs.push_back({Ev::KEYS, t, k, st.wireless[2], st.wireless[3]}); prev_keys_ = k; last_keys_ = k; }
-  if (chord_load_->feed(t, k)) evs.push_back({Ev::LOAD, t, k, 0, 0});
+  for (size_t i = 0; i < chords_load_.size(); i++) if (chords_load_[i]->feed(t, k)) evs.push_back({Ev::LOAD, t, k, 0, 0, (int)i});
   if (chord_go_->feed(t, k)) evs.push_back({Ev::GO, t, k, 0, 0});
   if (dbl_.feed(t, start_pressed(k))) evs.push_back({Ev::START2, t, k, 0, 0});
   if (evs.empty()) return;
@@ -514,7 +523,7 @@ void Service::ensure_guardian() {
   guardian_report_ = P_.logs + "/guardian/guardian_" + ts + ".json";
   guardian_log_ = P_.logs + "/guardian/guardian_" + ts + ".log";
   GuardianCmd gc;
-  gc.self = self_; gc.iface = iface_; gc.domain = domain_; gc.report = guardian_report_; gc.sim = sim_; gc.expect_id = PM_PACKAGE_ID;
+  gc.self = self_; gc.iface = iface_; gc.domain = domain_; gc.report = guardian_report_; gc.sim = sim_; gc.expect_id = PM_PACKAGE_ID; gc.dance = default_dance_;
   if (a_.kv.count("--entry-fsm")) gc.entry_fsm = a_.get("--entry-fsm");
   std::vector<std::string> args = guardian_cmdline(gc);
   if (sim_ && getenv("PM_TEST_GUARDIAN_ARGS")) {  // DEV ONLY (--sim): extra raw guardian arguments, to test the failure path of the start-up
@@ -549,9 +558,10 @@ void Service::on_guardian_ended() {
   }
 }
 
-RunnerCmd Service::runner_cmd() const {
+RunnerCmd Service::runner_cmd(const std::string& dance) const {
   RunnerCmd rc;
-  rc.expect_id = PM_PACKAGE_ID; rc.self = self_; rc.iface = iface_; rc.domain = domain_; rc.run_s = run_s_; rc.ref_mode = ref_mode_; rc.authority = authority_; rc.ramp_s = ramp_s_; rc.end_hold_s = end_hold_s_;
+  rc.dance = dance;
+  rc.expect_id = PM_PACKAGE_ID; rc.self = self_; rc.iface = iface_; rc.domain = domain_; rc.run_s = window_for(*P_.cfg.find(dance)); rc.ref_mode = ref_mode_; rc.authority = authority_; rc.ramp_s = ramp_s_; rc.end_hold_s = end_hold_s_;
   rc.go_file = go_file_; rc.status_file = status_file_; rc.sim = sim_; rc.allow_partial = allow_partial_;
   if (have_mode_) rc.mode_name = mode_.name;
   rc.announced_file = announced_file_;
@@ -573,7 +583,8 @@ void Service::spawn_standby() {
   ::unlink(status_file_.c_str());
   runner_phase_.clear();
   runner_.name = "runner";
-  RunnerCmd rc = runner_cmd();
+  standby_dance_ = default_dance_;
+  RunnerCmd rc = runner_cmd(standby_dance_);
   rc.standby = true; rc.trigger_file = trigger_file_;
   std::string out = P_.logs + "/standby.out";
   struct stat sb;
@@ -592,6 +603,13 @@ void Service::spawn_runner() {
   ::unlink(announced_file_.c_str());
   go_ph_ = GoPhase();
   std::string latest = P_.logs + "/latest";
+  if (runner_.alive() && standby_proc_ && standby_dance_ != cur_dance_) {  // the load chord of ANOTHER dance than the pre-warmed one: stop the idle standby (it never held control) and start a cold runner for that dance
+    logf("load chord of dance '%s' but the pre-warmed runner holds '%s': standby runner stopped, cold runner for '%s'", cur_dance_.c_str(), standby_dance_.c_str(), cur_dance_.c_str());
+    term_child(runner_, "dance switch");
+    for (double t_end = mono() + 8.0; runner_.alive() && mono() < t_end;) { reap(runner_); sleep_s(0.02); }
+    if (runner_.alive()) { killpg(runner_.pid, SIGKILL); for (double t_end = mono() + 2.0; runner_.alive() && mono() < t_end;) { reap(runner_); sleep_s(0.02); } }  // an idle standby runner never held the lock / control
+    standby_proc_ = false; runner_phase_.clear(); ::unlink(trigger_file_.c_str());
+  }
   if (runner_.alive() && standby_proc_) {  // F1+F3 on a pre-warmed runner: only the trigger (the run directory travels in it)
     ::unlink(latest.c_str());
     if (symlink(run_dir_.c_str(), latest.c_str()) != 0) {}
@@ -604,7 +622,7 @@ void Service::spawn_runner() {
   ::unlink(status_file_.c_str());
   runner_phase_.clear();
   runner_.name = "runner";
-  RunnerCmd rc = runner_cmd();
+  RunnerCmd rc = runner_cmd(cur_dance_);
   rc.run_dir = run_dir_;
   run_active_ = true; reported_voiced_ = false; standby_proc_ = false; summary_logged_ = false; foreign_status_pids_.clear();
   svc_event("runner_spawn", jstr("run_dir", run_dir_) + "," + jstr("mode", have_mode_ ? mode_.name : "custom") + "," + jstr("via", "cold_start"));
@@ -901,8 +919,12 @@ void Service::handle_event(const Ev& ev) {
         fflush(keysf_);
       }
       break;
-    case Ev::LOAD: log_state("chord F1+F3 detected"); m_->guardian_why = guardian_why_; do_acts(m_->chord_load(now, gok)); break;
-    case Ev::GO: log_state("chord L1+A detected"); do_acts(m_->chord_go(now, gok)); break;
+    case Ev::LOAD:
+      if (ev.dance >= 0 && ev.dance < (int)P_.cfg.dances.size()) cur_dance_ = P_.cfg.dances[ev.dance].name;
+      log_state("load chord " + P_.cfg.dances[ev.dance < 0 ? 0 : ev.dance].load_text + " detected (dance " + cur_dance_ + ")");
+      svc_event("dance_selected", jstr("dance", cur_dance_));
+      m_->guardian_why = guardian_why_; do_acts(m_->chord_load(now, gok)); break;
+    case Ev::GO: log_state("go chord " + P_.cfg.go_text + " detected (dance " + cur_dance_ + ")"); do_acts(m_->chord_go(now, gok)); break;
     case Ev::START2: log_state("START double-click detected"); do_acts(m_->start_double(now)); break;
   }
 }
@@ -925,10 +947,10 @@ int Service::run() {
   { char b[32]; snprintf(b, sizeof b, "%d", (int)getpid()); write_atomic(P_.logs + "/service.pid", b); }
   log_set_file(P_.logs + "/service.log");
   log_set_tag("");
-  {  // V1.8 identity gate: executable <-> PACKAGE_ID.json <-> PACKAGE.SHA256 (scripts / assets / configs) <-> site.conf. Mismatch = refuse to start (nothing is spawned, nothing is sent).
+  {  // Identity gate: config.yaml valid, one installation, every dance's model files == config.yaml sha256. Mismatch = refuse to start (nothing is spawned, nothing is sent).
     std::string why;
     logf("identity: %s", identity_line().c_str());
-    if (!identity_gate(P_, sim_, "", true, why)) {
+    if (!identity_gate(P_, "", true, why)) {
       logf("REFUSED TO START: %s", why.c_str());
       fprintf(stderr, "service: %s\n", why.c_str());
       return 2;
@@ -950,7 +972,7 @@ int Service::run() {
       logf("cleanup done: no other framework process remains");
     }
     exe_sig0_ = exe_sig();
-    { std::string d; if (read_file(P_.root + "/PACKAGE_ID.json", d)) pkgfile0_ = json_find_string(d, "package_id"); }
+    { std::string h; if (sha256_file(P_.config_yaml, h)) pkgfile0_ = h; }
   }
   keysf_ = fopen((P_.logs + "/keys.log").c_str(), "a");
   struct sigaction sa;
@@ -964,15 +986,16 @@ int Service::run() {
   if (iface_.empty()) { fprintf(stderr, "service: --iface IFACE required\n"); return 2; }
   if (!sim_ && iface_ == "lo") { fprintf(stderr, "service: the loopback interface is only for the test robot (--sim); give the robot network interface\n"); return 2; }
   logf("service starting: target=%s iface=%s domain=%d entry_fsm=%s armed=%d run_s=%.2f ref=%s authority=%.2f", sim_ ? "sim" : "real", iface_.c_str(), domain_,
-       a_.kv.count("--entry-fsm") ? a_.get("--entry-fsm").c_str() : "site.conf", (int)armed_, run_s_, ref_mode_.c_str(), authority_);
-  if (!site_.err.empty()) logf("CONFIG ERROR in config/site.conf: %s  (every runner will REFUSE until it is fixed)", site_.err.c_str());
+       a_.kv.count("--entry-fsm") ? a_.get("--entry-fsm").c_str() : "config.yaml", (int)armed_, run_s_, ref_mode_.c_str(), authority_);
+  for (auto& d : P_.cfg.dances) logf("dance %s%s: load %s -> go %s  window %.1f s  (%s)", d.name.c_str(), d.name == default_dance_ ? " [default, pre-warmed]" : "", d.load_text.c_str(), P_.cfg.go_text.c_str(), window_for(d), d.onnx.c_str());
+  if (!site_.err.empty()) logf("CONFIG ERROR in config.yaml: %s  (every runner will REFUSE until it is fixed)", site_.err.c_str());
   for (auto& w : site_.warnings) logf("WARNING: %s", w.c_str());
   if (run_s_ > LEGACY_MAX_RUN_S + 1e-9 || authority_ > LEGACY_MAX_AUTHORITY + 1e-9)
-    logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f); allowed only if site.conf max_run_s=%.2f / max_authority=%.2f permit it (compile-time limits %.0f s / %.1f)", run_s_, authority_, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site_.max_run_s, site_.max_authority, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY);
+    logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f); allowed only if config.yaml runtime max_run_s=%.2f / max_authority=%.2f permit it (compile-time limits %.0f s / %.1f)", run_s_, authority_, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site_.max_run_s, site_.max_authority, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY);
   if (!armed_) logf("CHECK MODE (not armed): F1+F3 runs the read-only load + checks and reports READY/BLOCKED (control is never taken); L1+A does nothing.");
 
-  chord_load_.reset(new ChordDetector(COMBO_LOAD));
-  chord_go_.reset(new ChordDetector(COMBO_GO));
+  for (auto& d : P_.cfg.dances) chords_load_.emplace_back(new ChordDetector(d.load_keys));
+  chord_go_.reset(new ChordDetector(P_.cfg.go_keys));
   LinkOpts lo;
   lo.rpc = false;          // this process never calls the sport service: it cannot switch control
   lo.observe_cmd = false;  // and never creates a command writer
@@ -1032,11 +1055,13 @@ int Service::run() {
 
 }  // namespace
 
-int run_service(int argc, char** argv, const Paths& P) {
+int run_service(int argc, char** argv, const Paths& P0) {
+  Paths P = P0;
   Args a;
   std::string err;
   if (!a.parse(argc, argv, flags_service(), err)) { fprintf(stderr, "service: %s\n", err.c_str()); return 2; }
-  Site site = Site::load(P.config + "/site.conf");
+  if (!P.select_dance("", err)) { fprintf(stderr, "service: %s\n", err.c_str()); log_set_file(P.logs + "/service.log"); ::mkdir(P.logs.c_str(), 0775); logf("REFUSED TO START: %s", err.c_str()); return 2; }
+  Site site = Site::from_config(P.cfg);
   Service s(a, P, site);
   return s.run();
 }

@@ -2,7 +2,7 @@
 # One-key export of ALL test logs into ONE archive:  ./export_logs.sh [OUT_DIR] [--light]        (never connects to the robot; safe to run while the service is idle)
 #   result: <OUT_DIR>/partymimic_logs_<host>_<time>.tar.gz  (+ .sha256)   default OUT_DIR = ./export
 #   contains: logs/runs/* (every test run: trace.csv, obs.bin, state_stream.bin, events.jsonl, safety_clips.csv, exit_frames.csv, manifest.json, run_report.json, anomaly_summary.*),
-#             logs/guardian/* (take-over logs), service.log, service_events.jsonl, keys.log, mode_pass.jsonl, state.json, a copy of config/ and assets/SHA256SUMS, INDEX.txt (one line per run) and system info
+#             logs/guardian/* (take-over logs), service.log, service_events.jsonl, keys.log, mode_pass.jsonl, state.json, a copy of config.yaml, INDEX.txt (one line per run) and system info
 #   --light  leaves out the big binary streams (obs.bin, state_stream.bin) for a quick look; the default keeps EVERYTHING (needed for replay / Sim2Sim initial states)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
@@ -30,8 +30,8 @@ fi
 mkdir -p "$D/logs"
 if [ $LIGHT -eq 1 ]; then ( cd "$LOGS" && tar --exclude='obs.bin' --exclude='state_stream.bin' --exclude='latest' -cf - . ) | ( cd "$D/logs" && tar -xf - )
 else ( cd "$LOGS" && tar --exclude='latest' -cf - . ) | ( cd "$D/logs" && tar -xf - ); fi
-mkdir -p "$D/config" && cp -p config/* "$D/config/" 2>/dev/null; cp -p assets/SHA256SUMS "$D/config/assets_SHA256SUMS" 2>/dev/null
-{ echo "exported $(date -Is) by $(whoami)@$(hostname)  light=$LIGHT"; uname -a; df -h . | tail -1; echo; [ -x "$BIN" ] && sha256sum "$BIN"; sha256sum assets/policy.onnx assets/policy_params.txt assets/motion.bin 2>/dev/null; ls "$LOGS"/runs 2>/dev/null | wc -l | sed 's/$/ runs/'; } > "$D/SYSTEM.txt"
+mkdir -p "$D/config" && cp -p config.yaml "$D/config/" 2>/dev/null
+{ echo "exported $(date -Is) by $(whoami)@$(hostname)  light=$LIGHT"; uname -a; df -h . | tail -1; echo; [ -x "$BIN" ] && sha256sum "$BIN"; sha256sum config.yaml assets/*/policy.onnx assets/*/policy_params.txt assets/*/motion.bin 2>/dev/null; ls "$LOGS"/runs 2>/dev/null | wc -l | sed 's/$/ runs/'; } > "$D/SYSTEM.txt"
 ( cd "$D" && find . -type f ! -name MANIFEST.sha256 | sort | xargs sha256sum > MANIFEST.sha256 )
 tar -C "$ST" -czf "$OUT/$NAME.tar.gz" "$NAME" && ( cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256" )
 rm -rf "$ST"

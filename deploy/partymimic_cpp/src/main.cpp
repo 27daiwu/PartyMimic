@@ -10,7 +10,6 @@
 #include <climits>
 #include <sys/utsname.h>
 
-#include "pm/frozen.hpp"
 #include "pm/identity.hpp"
 #include "pm/version.hpp"
 #include <cstdio>
@@ -30,10 +29,20 @@ Paths Paths::resolve() {
     std::string dir = exe.substr(0, exe.find_last_of('/'));
     p.root = dir.substr(0, dir.find_last_of('/'));
   }
-  p.assets = p.root + "/assets";
-  p.config = p.root + "/config";
+  p.config_yaml = getenv("PM_CONFIG") ? getenv("PM_CONFIG") : p.root + "/config.yaml";
   p.logs = getenv("PM_LOGS") ? getenv("PM_LOGS") : p.root + "/logs";
+  p.cfg = Config::load(p.config_yaml);
   return p;
+}
+
+bool Paths::select_dance(const std::string& name, std::string& err) {
+  if (!cfg.ok()) { err = cfg.err; return false; }
+  const DanceCfg* d = name.empty() ? &cfg.dances.front() : cfg.find(name);
+  if (!d) { err = "unknown dance '" + name + "' (config.yaml dances: " + [&] { std::string s; for (auto& x : cfg.dances) s += (s.empty() ? "" : ", ") + x.name; return s; }() + ")"; return false; }
+  dance.name = d->name; dance.onnx = root + "/" + d->onnx; dance.params = root + "/" + d->params; dance.motion = root + "/" + d->motion;
+  dance.sha_onnx = d->sha_onnx; dance.sha_params = d->sha_params; dance.sha_motion = d->sha_motion; dance.run_s = d->run_s;
+  identity_set_dance(d->name);
+  return true;
 }
 
 bool Args::parse(int argc, char** argv, const std::set<std::string>& flag_names, std::string& err) {
@@ -51,7 +60,8 @@ std::vector<std::string> guardian_cmdline(const GuardianCmd& c) {
   std::vector<std::string> a = {c.self, "guardian", "--iface", c.iface, "--domain", std::to_string(c.domain), "--report", c.report, "--max-run-s", "604800"};
   if (c.sim) a.push_back("--sim");
   if (!c.entry_fsm.empty()) { a.push_back("--entry-fsm"); a.push_back(c.entry_fsm); }
-  if (!c.expect_id.empty()) { a.push_back("--expect-id"); a.push_back(c.expect_id); }  // V1.8: the child refuses to run if it is another build than the service that starts it
+  if (!c.expect_id.empty()) { a.push_back("--expect-id"); a.push_back(c.expect_id); }  // the child refuses to run if it is another build / config than the service that starts it
+  if (!c.dance.empty()) { a.push_back("--dance"); a.push_back(c.dance); }
   return a;
 }
 std::vector<std::string> runner_cmdline(const RunnerCmd& c) {
@@ -71,6 +81,7 @@ std::vector<std::string> runner_cmdline(const RunnerCmd& c) {
   if (!c.unconfirmed_hold_s.empty()) { a.push_back("--unconfirmed-hold-s"); a.push_back(c.unconfirmed_hold_s); }
   if (c.sim) a.push_back("--sim");
   if (!c.expect_id.empty()) { a.push_back("--expect-id"); a.push_back(c.expect_id); }
+  if (!c.dance.empty()) { a.push_back("--dance"); a.push_back(c.dance); }
   return a;
 }
 
@@ -82,10 +93,10 @@ void Site::apply_to(SessionConfig& s) const {
   s.min_state_hz = min_state_hz;
 }
 
-Site Site::load(const std::string& path) {
+Site Site::from_config(const Config& cfg) {
   Site s;
-  KV kv;
-  if (!kv.load(path)) return s;
+  const KV& kv = cfg.runtime;
+  if (!cfg.ok()) { s.err = cfg.err; return s; }
   auto e = kv.ints("entry_fsm_allowed");
   if (!e.empty()) s.entry_allowed = e;
   s.oem_confirmed = kv.num("oem_lowcmd_confirmed", 0) != 0;
@@ -167,30 +178,30 @@ Site Site::load(const std::string& path) {
   for (auto& kvp : kv.m) {
     bool k = false;
     for (const char* n : known) k = k || kvp.first == n;
-    if (!k) s.warnings.push_back("unknown site.conf key '" + kvp.first + "' ignored");
+    if (!k) s.warnings.push_back("unknown config.yaml runtime key '" + kvp.first + "' ignored");
   }
   // range checks (enforced, not advisory)
   auto bad = [&](const std::string& m) { if (s.err.empty()) s.err = m; };
   std::string er;
-  if (!validate(s.guard, er)) bad("site.conf: " + er);
-  if (!validate(s.exit, er)) bad("site.conf: " + er);
-  if (!(s.max_run_s > 0 && s.max_run_s <= ABS_MAX_RUN_S)) bad("site.conf: max_run_s must be in (0, " + std::to_string(ABS_MAX_RUN_S) + "]");
-  if (!(s.ramp_s >= 0 && s.ramp_s <= 2.0)) bad("site.conf: ramp_s must be in [0, 2] s");
-  if (!(s.end_hold_s >= 0 && s.end_hold_s <= 5.0)) bad("site.conf: end_hold_s must be in [0, 5] s");
-  if (!(s.max_authority > 0 && s.max_authority <= ABS_MAX_AUTHORITY)) bad("site.conf: max_authority must be in (0, " + std::to_string(ABS_MAX_AUTHORITY) + "]");
-  if (!(s.watchdog_s >= 0.05 && s.watchdog_s <= 0.5)) bad("site.conf: watchdog_s must be in [0.05, 0.5]");
-  if (!(s.max_entry_tilt_rad >= 0.1 && s.max_entry_tilt_rad <= 0.8)) bad("site.conf: max_entry_tilt_rad must be in [0.1, 0.8]");
-  if (!(s.quiescent_dq >= 0.1 && s.quiescent_dq <= 2.0)) bad("site.conf: quiescent_dq must be in [0.1, 2.0]");
-  if (!(s.min_state_hz >= 15 && s.min_state_hz <= 500)) bad("site.conf: min_state_hz must be in [15, 500]");
-  if (!(s.lead_in_s >= 0 && s.lead_in_s <= 3)) bad("site.conf: lead_in_s must be in [0, 3] s");
-  if (!(s.settle_stable_s >= 0.3 && s.settle_stable_s <= 10)) bad("site.conf: settle_stable_s must be in [0.3, 10] s");
-  if (!(s.settle_timeout_s >= 3 && s.settle_timeout_s <= 120)) bad("site.conf: settle_timeout_s must be in [3, 120] s");
-  if (!(s.log_preroll_s >= 0 && s.log_preroll_s <= 10)) bad("site.conf: log_preroll_s must be in [0, 10] s");
-  if (!(s.log_post_exit_s >= 0 && s.log_post_exit_s <= 15)) bad("site.conf: log_post_exit_s must be in [0, 15] s");
-  if (!(s.log_min_free_mb >= 0 && s.log_min_free_mb <= 100000)) bad("site.conf: log_min_free_mb must be in [0, 100000]");
-  if (!(s.announce_wait_s >= 0 && s.announce_wait_s <= 5)) bad("site.conf: announce_wait_s must be in [0, 5] s");
-  if (!(s.announce_max_s >= 1 && s.announce_max_s <= 10)) bad("site.conf: announce_max_s must be in [1, 10] s");
-  if (!(s.announce_s_per_char >= 0.1 && s.announce_s_per_char <= 1.0)) bad("site.conf: announce_s_per_char must be in [0.1, 1.0] s");
+  if (!validate(s.guard, er)) bad("config.yaml runtime: " + er);
+  if (!validate(s.exit, er)) bad("config.yaml runtime: " + er);
+  if (!(s.max_run_s > 0 && s.max_run_s <= ABS_MAX_RUN_S)) bad("config.yaml runtime: max_run_s must be in (0, " + std::to_string(ABS_MAX_RUN_S) + "]");
+  if (!(s.ramp_s >= 0 && s.ramp_s <= 2.0)) bad("config.yaml runtime: ramp_s must be in [0, 2] s");
+  if (!(s.end_hold_s >= 0 && s.end_hold_s <= 5.0)) bad("config.yaml runtime: end_hold_s must be in [0, 5] s");
+  if (!(s.max_authority > 0 && s.max_authority <= ABS_MAX_AUTHORITY)) bad("config.yaml runtime: max_authority must be in (0, " + std::to_string(ABS_MAX_AUTHORITY) + "]");
+  if (!(s.watchdog_s >= 0.05 && s.watchdog_s <= 0.5)) bad("config.yaml runtime: watchdog_s must be in [0.05, 0.5]");
+  if (!(s.max_entry_tilt_rad >= 0.1 && s.max_entry_tilt_rad <= 0.8)) bad("config.yaml runtime: max_entry_tilt_rad must be in [0.1, 0.8]");
+  if (!(s.quiescent_dq >= 0.1 && s.quiescent_dq <= 2.0)) bad("config.yaml runtime: quiescent_dq must be in [0.1, 2.0]");
+  if (!(s.min_state_hz >= 15 && s.min_state_hz <= 500)) bad("config.yaml runtime: min_state_hz must be in [15, 500]");
+  if (!(s.lead_in_s >= 0 && s.lead_in_s <= 3)) bad("config.yaml runtime: lead_in_s must be in [0, 3] s");
+  if (!(s.settle_stable_s >= 0.3 && s.settle_stable_s <= 10)) bad("config.yaml runtime: settle_stable_s must be in [0.3, 10] s");
+  if (!(s.settle_timeout_s >= 3 && s.settle_timeout_s <= 120)) bad("config.yaml runtime: settle_timeout_s must be in [3, 120] s");
+  if (!(s.log_preroll_s >= 0 && s.log_preroll_s <= 10)) bad("config.yaml runtime: log_preroll_s must be in [0, 10] s");
+  if (!(s.log_post_exit_s >= 0 && s.log_post_exit_s <= 15)) bad("config.yaml runtime: log_post_exit_s must be in [0, 15] s");
+  if (!(s.log_min_free_mb >= 0 && s.log_min_free_mb <= 100000)) bad("config.yaml runtime: log_min_free_mb must be in [0, 100000]");
+  if (!(s.announce_wait_s >= 0 && s.announce_wait_s <= 5)) bad("config.yaml runtime: announce_wait_s must be in [0, 5] s");
+  if (!(s.announce_max_s >= 1 && s.announce_max_s <= 10)) bad("config.yaml runtime: announce_max_s must be in [1, 10] s");
+  if (!(s.announce_s_per_char >= 0.1 && s.announce_s_per_char <= 1.0)) bad("config.yaml runtime: announce_s_per_char must be in [0.1, 1.0] s");
   return s;
 }
 
@@ -213,42 +224,6 @@ void GuardianAlive::write(const std::string& path, const GuardianAlive& g) {
   write_atomic(path, b);  // atomic: readers never see a half-written file
 }
 
-bool load_modes(const std::string& path, std::vector<ModeSpec>& out, std::string& err) {
-  KV kv;
-  out.clear();
-  if (!kv.load(path)) { err = "cannot read " + path; return false; }
-  std::vector<std::string> order;
-  {  // KV is a map: keep the file order for the menu
-    std::string doc;
-    read_file(path, doc);
-    size_t p = 0;
-    while (p < doc.size()) {
-      size_t e = doc.find('\n', p);
-      std::string line = doc.substr(p, e == std::string::npos ? std::string::npos : e - p);
-      p = e == std::string::npos ? doc.size() : e + 1;
-      if (line.rfind("mode_", 0) == 0) { std::string k = line.substr(0, line.find_first_of(" \t")); order.push_back(k); }
-    }
-  }
-  for (auto& k : order) {
-    auto& v = kv.m[k];
-    if (v.size() < 5) { err = k + ": need <ref_mode> <run_s> <evidence 0|1> <voice> <description>"; return false; }
-    ModeSpec m;
-    m.name = k.substr(5);
-    m.ref_mode = v[0];
-    try { m.run_s = std::stod(v[1]); } catch (...) { err = k + ": bad run_s"; return false; }
-    m.validated = v[2] == "1";
-    m.voice = v[3];
-    for (size_t i = 4; i < v.size(); i++) m.desc += (i > 4 ? " " : "") + v[i];
-    m.check_only = m.ref_mode == "check";
-    if (m.check_only) m.ref_mode = "paused";
-    if (m.ref_mode != "paused" && m.ref_mode != "running") { err = k + ": ref_mode must be paused|running|check"; return false; }
-    if (!(m.run_s > 0 && m.run_s <= ABS_MAX_RUN_S)) { err = k + ": run_s out of (0, " + std::to_string((int)ABS_MAX_RUN_S) + "]"; return false; }
-    out.push_back(m);
-  }
-  if (out.empty()) { err = "no mode_* lines in " + path; return false; }
-  return true;
-}
-
 ArtifactHashes hash_artifacts(const Paths& p) {
   ArtifactHashes h;
   std::string x;
@@ -256,9 +231,8 @@ ArtifactHashes hash_artifacts(const Paths& p) {
   char b[4096];
   ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
   h.exe = n > 0 ? hf(std::string(b, (size_t)n)) : "UNKNOWN";
-  h.policy = hf(p.asset("policy.onnx")); h.params = hf(p.asset("policy_params.txt")); h.motion = hf(p.asset("motion.bin")); h.fk_chain = hf(p.asset("fk_chain.txt"));
-  h.site_conf = hf(p.config + "/site.conf"); h.modes_conf = hf(p.config + "/modes.conf");
-  h.policy_ok = h.policy == FROZEN_SHA256_POLICY; h.params_ok = h.params == FROZEN_SHA256_POLICY_PARAMS; h.motion_ok = h.motion == FROZEN_SHA256_MOTION;
+  h.policy = hf(p.dance.onnx); h.params = hf(p.dance.params); h.motion = hf(p.dance.motion); h.config_yaml = hf(p.config_yaml);
+  h.policy_ok = h.policy == p.dance.sha_onnx; h.params_ok = h.params == p.dance.sha_params; h.motion_ok = h.motion == p.dance.sha_motion;  // expected values = config.yaml `sha256:` of the dance
   return h;
 }
 std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::string& extra) {
@@ -266,22 +240,28 @@ std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::st
   uname(&u);
   char host[128] = {0};
   gethostname(host, sizeof host - 1);
-  std::string s = "{" + jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jstr("framework_hash", PM_FRAMEWORK_HASH) + "," + jstr("deploy_cfg", PM_DEPLOY_CFG) + "," + jstr("build_stamp", PM_BUILD_STAMP) + "," + jstr("policy_name", PM_POLICY_NAME) + "," + jnum("runner_pid", (double)getpid()) + "," +
+  std::string s = "{" + jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jstr("framework_hash", PM_FRAMEWORK_HASH) + "," + jstr("deploy_cfg", PM_DEPLOY_CFG) + "," + jstr("dance", p.dance.name) + "," +
                   jstr("root", p.root) + "," + jstr("host", host) + "," + jstr("machine", u.machine) + "," + jstr("kernel", u.release) + "," + jnum("wall_at_write", wall()) + "," + jnum("mono_at_write", mono()) + "," +
-                  "\"sha256\":{" + jstr("executable", h.exe) + "," + jstr("policy_onnx", h.policy) + "," + jstr("policy_params", h.params) + "," + jstr("motion_bin", h.motion) + "," + jstr("fk_chain", h.fk_chain) + "," +
-                  jstr("site_conf", h.site_conf) + "," + jstr("modes_conf", h.modes_conf) + "}," +
-                  "\"frozen_expected\":{" + jstr("policy_onnx", FROZEN_SHA256_POLICY) + "," + jstr("policy_params", FROZEN_SHA256_POLICY_PARAMS) + "," + jstr("motion_bin", FROZEN_SHA256_MOTION) + "," + jstr("p2_baseline_policy_onnx", P2_BASELINE_SHA256_POLICY) + "}," +
+                  "\"sha256\":{" + jstr("executable", h.exe) + "," + jstr("policy_onnx", h.policy) + "," + jstr("policy_params", h.params) + "," + jstr("motion_bin", h.motion) + "," + jstr("config_yaml", h.config_yaml) + "}," +
+                  "\"expected\":{" + jstr("policy_onnx", p.dance.sha_onnx) + "," + jstr("policy_params", p.dance.sha_params) + "," + jstr("motion_bin", p.dance.sha_motion) + "}," +
                   jbool("policy_frozen_ok", h.policy_ok) + "," + jbool("params_frozen_ok", h.params_ok) + "," + jbool("motion_frozen_ok", h.motion_ok);
   if (!extra.empty()) s += "," + extra;
   return s + "}";
 }
 
-bool identity_gate(const Paths& p, bool sim, const std::string& expect_id, bool include_assets, std::string& why) {
-  SealReport r = check_seal(p.root, sim, include_assets);
-  if (!expect_id.empty() && expect_id != self_identity().package_id) { r.ok = false; r.problems.push_back("started by a process of package " + expect_id + " but this executable is package " + self_identity().package_id + " (older/newer service or script with a different build)"); }
+// installation check + the runtime-section range checks (the same checks every runner / guardian applies: a bad value is refused HERE, before anything starts)
+static SealReport full_check(const Paths& p, bool include_assets) {
+  SealReport r = check_seal(p, include_assets);
+  if (p.cfg.ok()) { Site s = Site::from_config(p.cfg); if (!s.err.empty()) { r.ok = false; r.problems.push_back(s.err); } }
+  return r;
+}
+
+bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why) {
+  SealReport r = full_check(p, include_assets);
+  if (!expect_id.empty() && expect_id != self_identity().package_id) { r.ok = false; r.problems.push_back("started by a process with identity " + expect_id + " but this process is " + self_identity().package_id + " (the executable or config.yaml changed after the service started: stop and start the service)"); }
   for (auto& w : r.warnings) logf("identity WARNING: %s", w.c_str());
   if (r.ok) return true;
-  why = "VERSION MISMATCH: " + r.summary().substr(10) + "  [executable: " + identity_line() + "]";
+  why = "VERSION MISMATCH: " + r.summary().substr(10) + "  [" + identity_line() + "]";
   return false;
 }
 
@@ -289,18 +269,42 @@ int run_version(int argc, char** argv, const Paths&) {
   const Identity& i = self_identity();
   bool json = false;
   for (int k = 0; k < argc; k++) if (!strcmp(argv[k], "--json")) json = true;
-  if (json) printf("{%s,%s,%s,%s,%s,%s}\n", jstr("version", i.version).c_str(), jstr("package_id", i.package_id).c_str(), jstr("framework_hash", i.framework_hash).c_str(), jstr("deploy_cfg", i.deploy_cfg).c_str(), jstr("policy_name", i.policy_name).c_str(), jbool("sealed", i.sealed).c_str());
+  if (json) printf("{%s,%s,%s,%s}\n", jstr("version", i.version).c_str(), jstr("package_id", i.package_id).c_str(), jstr("executable_sha256", i.framework_hash).c_str(), jstr("config", i.deploy_cfg).c_str());
   else printf("%s\n", identity_line().c_str());
   return 0;
 }
 
-int run_seal(int argc, char** argv, const Paths& p) {
-  bool sim = false;
-  for (int k = 0; k < argc; k++) if (!strcmp(argv[k], "--sim")) sim = true;
-  SealReport r = check_seal(p.root, sim, true);
+int run_check(int argc, char** argv, const Paths& p) {
+  SealReport r = full_check(p, true);
   printf("%s | %s\n", identity_line().c_str(), r.summary().c_str());
   for (auto& w : r.warnings) printf("WARNING: %s\n", w.c_str());
+  if (r.ok) {
+    for (auto& d : p.cfg.dances) printf("  dance %-16s load %-12s window %.1f s  onnx/params/motion sha256 OK\n", d.name.c_str(), d.load_text.c_str(), d.run_s);
+    printf("  go: %s   (fixed: START x2 hand back, L2+B emergency PASSIVE)\n", p.cfg.go_text.c_str());
+  }
   return r.ok ? 0 : 2;
+}
+
+// read-only config.yaml queries for the shell scripts (start.sh / status.sh): the scripts never parse YAML themselves
+int run_cfg(int argc, char** argv, const Paths& p) {
+  if (!p.cfg.ok()) { fprintf(stderr, "%s\n", p.cfg.err.c_str()); return 2; }
+  const std::string what = argc > 0 ? argv[0] : "";
+  if (what == "modes") {  // name ref run_s evidence voice description   (run_s: seconds; `dance` = the dance's own window)
+    for (auto& m : p.cfg.modes) {
+      char rs[32];
+      if (m.dance_window) snprintf(rs, sizeof rs, "dance"); else snprintf(rs, sizeof rs, "%g", m.run_s);
+      printf("%s %s %s %d %s %s\n", m.name.c_str(), m.check_only ? "check" : m.ref_mode.c_str(), rs, m.validated ? 1 : 0, m.voice.c_str(), m.desc.c_str());
+    }
+    return 0;
+  }
+  if (what == "dances") { for (auto& d : p.cfg.dances) printf("%s %s %g\n", d.name.c_str(), d.load_text.c_str(), d.run_s); return 0; }
+  if (what == "get" && argc > 1) {  // runtime value (first token), "" when unset
+    const std::string k = argv[1];
+    if (p.cfg.runtime.has(k) && !p.cfg.runtime.m.at(k).empty()) printf("%s\n", p.cfg.runtime.m.at(k)[0].c_str());
+    return 0;
+  }
+  fprintf(stderr, "usage: partymimic cfg modes | dances | get <runtime key>\n");
+  return 2;
 }
 
 int run_procs(int argc, char** argv, const Paths& p) {
@@ -353,10 +357,11 @@ std::string json_find_string(const std::string& doc, const std::string& key) {
 int main(int argc, char** argv) {
   using namespace pm;
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
-    printf("usage: partymimic service|runner|guardian|release|selfcheck|version|seal|procs [options]   (normally started by ./start.sh)\n");
+    printf("usage: partymimic service|runner|guardian|release|selfcheck|check|cfg|version|procs|logtool [options]   (normally started by ./start.sh)\n");
     return argc < 2 ? 2 : 0;
   }
   Paths p = Paths::resolve();
+  identity_init(p);
   std::string cmd = argv[1];
   int rc;
   if (cmd == "service") rc = run_service(argc - 2, argv + 2, p);
@@ -366,7 +371,8 @@ int main(int argc, char** argv) {
   else if (cmd == "selfcheck") rc = run_selfcheck(argc - 2, argv + 2, p);
   else if (cmd == "logtool") rc = run_logtool(argc - 2, argv + 2, p);
   else if (cmd == "version") rc = run_version(argc - 2, argv + 2, p);
-  else if (cmd == "seal") rc = run_seal(argc - 2, argv + 2, p);
+  else if (cmd == "check") rc = run_check(argc - 2, argv + 2, p);
+  else if (cmd == "cfg") rc = run_cfg(argc - 2, argv + 2, p);
   else if (cmd == "procs") rc = run_procs(argc - 2, argv + 2, p);
   else { fprintf(stderr, "unknown command %s\n", cmd.c_str()); return 2; }
   fflush(stdout);
