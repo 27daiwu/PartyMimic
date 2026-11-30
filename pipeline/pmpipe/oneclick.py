@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .core import REPO, RESULTS, Dance, Logger, die, load_cfg, now, read_json, say, shell_quote, tmux_has, tmux_window, tmux_windows, write_json
 from .package import FORMAL_DEPLOY_CFG, FORMAL_TRAIN_CFG
+from .postprocess import config as PPC  # light module (no heavy imports)
 
 STAGES = ["import", "train", "select", "export", "sim2sim", "package", "report"]
 PM = str(REPO / "pm")
@@ -50,14 +51,17 @@ def stage_list(a) -> list[str]:
 def resolve_run_id(a, tcfg: dict) -> tuple[str, bool]:
     """(run id, deviates). A run that deviates from the validated default recipe never takes the default run's name, so a formal run of the same dance is never polluted."""
     iters = a.iters or tcfg["iterations"]
-    dev = bool(a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"])
+    pp = PPC.plan_from_args(a)  # V2.4: opt-in post-processed reference => EXPERIMENTAL run with its own name
+    dev = bool(pp is not None or a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"])
     if a.run_id:
         return a.run_id, dev
     if a.smoke:
         return "smoke", True
     if not dev:
         return tcfg["name"], False
-    parts = ["exp"] + ([] if tcfg["name"] == FORMAL_TRAIN_CFG else [tcfg["name"]]) + ([f"i{iters}"] if iters != tcfg["iterations"] else []) + (["init"] if a.init_from else []) + (["nogate"] if a.no_gate else []) + ([f"e{a.num_envs}"] if a.num_envs and a.num_envs != tcfg["num_envs"] else [])
+    if pp is not None and not (a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"]):
+        return f"exp_{PPC.run_suffix(pp)}", True
+    parts = ["exp"] + ([PPC.run_suffix(pp)] if pp is not None else []) + ([] if tcfg["name"] == FORMAL_TRAIN_CFG else [tcfg["name"]]) + ([f"i{iters}"] if iters != tcfg["iterations"] else []) + (["init"] if a.init_from else []) + (["nogate"] if a.no_gate else []) + ([f"e{a.num_envs}"] if a.num_envs and a.num_envs != tcfg["num_envs"] else [])
     return "_".join(parts), True
 
 
@@ -132,6 +136,10 @@ def run_stages(a):
         st.set("import", variant=meta.get("variant"), qa=meta["qa_verdict"], steps=meta.get("steps"), npz_sha256=meta.get("npz_sha256"))
     elif not (d.npz.exists() and d.padded_npz.exists()):
         die(f"dance '{d.name}' has no imported motion files yet: run the 'import' stage first (input needed)")
+    pp = PPC.plan_from_args(a)
+    if pp is not None and "train" in stages:  # V2.4: create the post-processed reference + bind the run to it (before the run exists; the original motion files are untouched)
+        from .postprocess import runhook
+        runhook.attach(d, rid, tcfg["name"], pp, log=lambda *x: say(*x))
     if a.init_from and ("train" in stages):
         seed_init(d, rid, tcfg, a.init_from)
     if a.resume and not (d.index()["runs"].get(rid)):
@@ -208,6 +216,8 @@ def summary(d: Dance, rid: str) -> str:
          f"training  : it {run.iteration()}  gate {'PASS' if run.done('gate_pass') else ('-' if not run.manifest() else 'n/a')}  train_cfg {run.manifest().get('train_cfg')}"]
     if adm:
         L.append(f"selection : final it{(adm.get('final') or {}).get('iteration')}   admission(offline): {adm.get('real_robot_admission')}   Sim2Sim {'PASS' if (adm.get('sim2sim') or {}).get('passed') else 'FAIL/none'}")
+    if run.meta.get("postprocess"):
+        L.append(f"reference : POST-PROCESSED ({run.meta['postprocess'].get('profile')}: {'+'.join(run.meta['postprocess'].get('steps') or [])}; {str(run.meta['postprocess'].get('status')).upper()}) -> EXPERIMENTAL run; no training-benefit claim")
     if dep:
         g = (info.get("package_grade") or "?").upper()
         L.append(f"package   : [{g}] {dep.get('zip')}\n            sha256 {dep.get('sha256')}  selfcheck={dep.get('selfcheck')}" + (f"\n            experimental because: {'; '.join(info.get('grade_reasons') or [])}" if g == "EXPERIMENTAL" else ""))
@@ -241,6 +251,12 @@ def cmd_run(a):
     for flag, v in (("--iters", a.iters), ("--gpu", a.gpu if a.gpu != "auto" else None), ("--num-envs", a.num_envs), ("--init-from", a.init_from)):
         if v is not None:
             argv += [flag, str(v)]
+    if a.postprocess is not None:
+        argv += ["--postprocess", a.postprocess]
+    if a.pp_steps:
+        argv += ["--pp-steps", a.pp_steps]
+    if (a.postprocess is not None or a.pp_steps) and a.pp_root_mode != "xyz":
+        argv += ["--pp-root-mode", a.pp_root_mode]
     for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent),
                      ("--no-quality", a.no_quality), ("--no-video", a.no_video), ("--no-validate", a.no_validate)):
         if on:
@@ -332,6 +348,7 @@ def build_parser():
         s.add_argument("--smoke", action="store_true", help="冒烟（100 轮，只验流程；实验包）")
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
         s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
+        PPC.add_flags(s)  # V2.4: --postprocess [PROFILE] / --pp-steps / --pp-root-mode (opt-in, default OFF; EXPERIMENTAL run)
         s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--no-quality", action="store_true", help="report 阶段跳过质量报告"); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
         s.set_defaults(fn=cmd_run)
     add_run_opts(sub.add_parser("run", help="运行流水线（默认子命令：./partymimic.sh <输入> 等价于 run <输入>）"))

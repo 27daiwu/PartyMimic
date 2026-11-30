@@ -78,7 +78,7 @@ def main():
     tb_pos = run.state / "tb_train_pos.txt"
     last_tb = int(tb_pos.read_text()) if tb_pos.exists() else 0
     base_dst = run.eval / "ckpt_000000.json"
-    motion_dir = str(a.motion_dir or run.dance.padded_dir)
+    motion_dir = str(a.motion_dir or run.motion_padded_dir)  # = the dance's own padded clip unless the run is bound to another motion (fine-tune / --postprocess)
     log("evald start", run=str(run.train), every=every, also=sorted(also), reps=reps, seed=seed)
     while True:
         try:

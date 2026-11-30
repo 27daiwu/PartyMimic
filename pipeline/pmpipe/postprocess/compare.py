@@ -1,0 +1,186 @@
+"""postprocess.compare - the mandatory before/after comparison and the invariants of a post-processed motion.
+
+Reuses refprep.metrics.ref_metrics (floating / penetration / slip / root-feet consistency / velocity / ankle margin / deviation), contact_refine.api.candidate_metrics (frozen slip / ground /
+joint / dynamics / flight metrics + QA gate inputs) and contact_refine identification (phase agreement).  Output: one JSON-able dict with a flat `rows` table + `invariants`.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from ..contact_refine import api as CRA, geometry as Gm, metrics as MT, qa as QA
+from ..contact_refine.config import Params
+from ..refprep.common import joint_limits, load_vel_lim
+from ..refprep.metrics import ref_metrics
+from . import contact as CT
+
+EDGE_SHIFT_MAX = 6  # frames (0.12 s): hard limit on the worst PAIRED touch-down / lift-off edge.  A foot that hovers at the 12 mm stance threshold with ~1 mm change flips an edge by up to 4 frames (shuo_ai_ni, 0.8 mm), so the bound is 6 frames.
+EDGE_SHIFT_P95_MAX = 2  # frames: the bulk of the edges must not move at all (median is 0 in every validation clip)
+FLICKER_FRAC = 0.04  # unpaired edges (a stance run appears / vanishes because a foot sits at the 12 mm threshold) tolerated as a fraction of all edges
+SUPPORT_AGREE_MIN = 0.95  # share of the ORIGINAL support frames that must still be support (lztq `slip` loses a whole 13-frame run: 92 %)
+APEX_TOL_MM = 20.0
+KEYS_EXTRA = ("postprocess_info",)
+
+
+def _f(x, n=3):
+    return None if x is None else round(float(x), n)
+
+
+def airborne_check(R0: dict, A0: dict, M1: dict, A1: dict, wins: list[dict]) -> list[dict]:
+    """per protected window: apex-rise change, root-height shape change (vs a rigid shift), still unsupported, take-off / landing frames unchanged."""
+    out = []; com0, com1 = A0["F"]["com"], A1["F"]["com"]; st1 = A1["ident"]["stance"]
+    for w in wins:
+        a, b = w["start"], w["end"]; lo, hi = max(a - 2, 0), min(b + 2, len(com0))
+        apex0 = com0[a:b, 2].max() - com0[max(a - 1, 0), 2]; apex1 = com1[a:b, 2].max() - com1[max(a - 1, 0), 2]
+        dz = M1["root_p"][lo:hi, 2] - R0["root_p"][lo:hi, 2]; lin = np.linspace(dz[0], dz[-1], len(dz))
+        dxy = np.linalg.norm((M1["root_p"][lo:hi, :2] - R0["root_p"][lo:hi, :2]) - np.linspace((M1["root_p"][lo, :2] - R0["root_p"][lo, :2]), (M1["root_p"][hi - 1, :2] - R0["root_p"][hi - 1, :2]), hi - lo), axis=1)
+        r = dict(start=a, end=b, kind=w["kind"], apex_rise_mm=[float(apex0 * 1000), float(apex1 * 1000)], apex_change_mm=float(abs(apex1 - apex0) * 1000), root_z_shape_change_mm=float(np.abs(dz - lin).max() * 1000),
+                 root_xy_shape_change_mm=float(dxy.max() * 1000), unsupported_frac_after=float((~st1[a:b].any(1)).mean()))
+        r["preserved"] = bool(r["apex_change_mm"] <= APEX_TOL_MM and r["root_z_shape_change_mm"] <= APEX_TOL_MM and r["unsupported_frac_after"] >= 0.9)
+        out.append(r)
+    return out
+
+
+def own_floor_slip(A0: dict, A1: dict, fps: float) -> tuple[dict, dict]:
+    """contact-point slip (V1.4 definition, contact_refine.metrics.slip_series) of both versions on the SAME stance mask (stance frames identified on the original), each judged against ITS OWN calibrated
+    floor (original: its ground curve; processed: its own re-estimated curve, ~0 after a ground step).  contact_refine's `compare` assumes the processed motion already sits on z=0, which is not true for
+    profiles that do not touch the root height."""
+    st = A0["ident"]["stance"]; T = len(st); dist = np.zeros((T, 2), int)
+    for f in (0, 1):
+        for a, b in Gm.runs(st[:, f]):
+            dist[a:b, f] = np.minimum(np.arange(a, b) - a, b - 1 - np.arange(a, b))
+    out = {}; series = {}
+    for key, A in (("before", A0), ("after", A1)):
+        F = A["F"]; s, o = MT.slip_series(F["sole"], F["radius"], A["g"], fps, 0.010, mask=st); si, oi = MT.slip_series(F["sole"], F["radius"], A["g"], fps, 0.010, mask=st & (dist >= 3))
+        out[key] = dict(all=MT._stats(s[o]), interior=MT._stats(si[oi])); series["slip" + ("0" if key == "before" else "1")] = s; series["o" + ("0" if key == "before" else "1")] = o
+    return out, series
+
+
+def own_floor_height(A0: dict, A1: dict) -> dict:
+    st = A0["ident"]["stance"]; return dict(before=MT.ground_stats(A0["F"]["sole"], A0["F"]["radius"], A0["g"], st), after=MT.ground_stats(A1["F"]["sole"], A1["F"]["radius"], A1["g"], st))
+
+
+def rhythm_lag(q0, q1, max_lag=10) -> dict:
+    """cross-correlation lag (frames) of the whole-body joint-speed profile before / after: 0 = the dance's timing is unchanged."""
+    s0 = np.linalg.norm(np.gradient(q0, axis=0), axis=1); s1 = np.linalg.norm(np.gradient(q1, axis=0), axis=1); s0 = s0 - s0.mean(); s1 = s1 - s1.mean()
+    lags = list(range(-max_lag, max_lag + 1)); c = [float((s0[max(0, -l):len(s0) - max(0, l)] * s1[max(0, l):len(s1) - max(0, -l)]).sum()) for l in lags]
+    return dict(lag_frames=int(lags[int(np.argmax(c))]), corr_at_0=float(c[max_lag] / (np.linalg.norm(s0) * np.linalg.norm(s1) + 1e-12)))
+
+
+def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, air, rhythm, plan) -> list[dict]:
+    z0 = np.load(src, allow_pickle=True); z1 = np.load(out, allow_pickle=True); lo, hi = joint_limits(); rows = []
+
+    def add(name, ok, detail, hard=True):
+        rows.append(dict(name=name, passed=bool(ok), detail=detail, hard=hard))
+    add("source_not_modified", src_sha_before == src_sha_after and str(src) != str(out), f"sha256 {src_sha_before[:12]} before == after; output is a different file")
+    add("frames_unchanged", z1["joint_pos"].shape == z0["joint_pos"].shape and all(z1[k].shape == z0[k].shape for k in z0.files if k in z1.files), f"{len(z0['joint_pos'])} frames")
+    add("fps_unchanged_50hz", np.array_equal(z0["fps"], z1["fps"]) and abs(float(np.ravel(z1["fps"])[0]) - 50.0) < 1e-9, f"fps {float(np.ravel(z1['fps'])[0])}")
+    add("duration_unchanged", len(z0["joint_pos"]) / float(np.ravel(z0["fps"])[0]) == len(z1["joint_pos"]) / float(np.ravel(z1["fps"])[0]), f"{len(z1['joint_pos']) / float(np.ravel(z1['fps'])[0]):.2f} s")
+    add("native_keys_and_dtypes", all(k in z1.files and z1[k].dtype == z0[k].dtype for k in z0.files) and set(z1.files) - set(z0.files) <= set(KEYS_EXTRA), f"keys {sorted(z0.files)} (+ {sorted(set(z1.files) - set(z0.files))})")
+    add("names_unchanged", np.array_equal(z0["joint_names"], z1["joint_names"]) and np.array_equal(z0["body_names"], z1["body_names"]), "joint_names / body_names identical")
+    r = [str(n) for n in z0["body_names"]].index("pelvis"); dq = float(np.abs(z1["body_quat_w"][:, r].astype(float) - z0["body_quat_w"][:, r].astype(float)).max())
+    add("root_orientation_unchanged", dq < 1e-5, f"max |dq| = {dq:.2e}")
+    ww = np.minimum(z1["joint_pos"] - lo[None], hi[None] - z1["joint_pos"]); w0 = np.minimum(z0["joint_pos"] - lo[None], hi[None] - z0["joint_pos"])
+    add("joint_limits_respected", float(ww.min()) >= min(float(w0.min()), 0.0) - 1e-6, f"min margin {float(w0.min()):.4f} -> {float(ww.min()):.4f} rad (never worse than the source)")
+    add("finite", all(np.isfinite(z1[k]).all() for k in ("joint_pos", "joint_vel", "body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w")), "all state arrays finite")
+    if out_padded is not None:
+        zp = np.load(out_padded, allow_pickle=True)
+        add("padded_twin", len(zp["joint_pos"]) == len(z1["joint_pos"]) + 100 and np.array_equal(zp["joint_pos"][50:-50], z1["joint_pos"]) and np.array_equal(zp["fps"], z1["fps"]), f"{len(zp['joint_pos'])} = {len(z1['joint_pos'])} + 2x50 lead-in/out, body identical")
+    add("rhythm_unchanged", rhythm["lag_frames"] == 0, f"joint-speed profile cross-correlation lag {rhythm['lag_frames']} frames (corr {rhythm['corr_at_0']:.4f})")
+    moves_feet = any(s in plan.steps for s in ("slip", "root", "ground"))
+    ed = agreement["edge_shift_frames"]; rec, prec = min(agreement["support_recall"]), min(agreement["support_precision"])
+    ok = (ed["max_abs"] <= EDGE_SHIFT_MAX and ed["p95_abs"] <= EDGE_SHIFT_P95_MAX and rec >= SUPPORT_AGREE_MIN
+          and (moves_feet or (prec >= SUPPORT_AGREE_MIN and agreement["edges_unpaired_before"] <= max(4, FLICKER_FRAC * agreement["edges_before"]) and agreement["edges_unpaired_after"] <= max(4, FLICKER_FRAC * agreement["edges_after"]))))
+    add("contact_timing_unchanged", ok,
+        f"original contacts survive: {rec * 100:.1f} % of the original support frames are still support (min L/R), paired touch-down / lift-off shift median {ed['median_abs']:.0f} p95 {ed['p95_abs']:.0f} max {ed['max_abs']} frames, original edges without partner {agreement['edges_unpaired_before']}/{agreement['edges_before']}; "
+        f"support precision {prec * 100:.1f} %, new edges without partner {agreement['edges_unpaired_after']}/{agreement['edges_after']}" + ("" if not moves_feet else " (feet are planted on purpose by this profile: new support frames are tolerated, vanished / shifted original ones are not)"))
+    add("flight_airborne_preserved", agreement["windows_all_matched"] and all(a["preserved"] for a in air), "; ".join(f"{a['start']}-{a['end']} {a['kind']}: apex d{a['apex_change_mm']:.1f} mm, shape d{a['root_z_shape_change_mm']:.1f} mm" for a in air) or "no flight / airborne window in this clip (vacuous)")
+    return rows
+
+
+def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=None, qa_gate=True, log=print) -> dict:
+    """R = steps.process(...) result.  Compares the source file with the written output."""
+    vlim = load_vel_lim(params); p = Params(); M0 = Gm.load_motion(src); M1 = Gm.load_motion(out)
+    mb, ma = ref_metrics(src, vlim), ref_metrics(out, vlim, src=src)
+    A0, wins0 = R["A0"], R["wins0"]; A1 = CT.analyze(M1, p); wins1 = CT.windows(A1, p)
+    cm, A1z, _ = CRA.candidate_metrics(M0, A0, M1["root_p"], M1["q"], p, src); cm.pop("_series")
+    sl, series = own_floor_slip(A0, A1, M0["fps"]); cm["slip_own_floor"] = sl; cm["height_own_floor"] = own_floor_height(A0, A1)
+    # contact TIMING is judged against the floor the ORIGINAL defined, carried along with the root-height change (g1 = g0 + dz): a re-estimated floor (A1) differs from it by millimetres
+    # and a foot that grazes the 12 mm stance threshold then flips by several frames, which says something about the estimator, not about the dance.  The re-estimated variant is reported too.
+    A1c = CT.analyze(M1, p, g=A0["g"] + (M1["root_p"][:, 2] - M0["root_p"][:, 2])); wins1c = CT.windows(A1c, p)
+    ag = CT.agreement(A0, A1c, wins0, wins1c); ag["reestimated_floor"] = {k: v for k, v in CT.agreement(A0, A1, wins0, wins1).items() if k in ("support_frame_agreement", "edge_shift_frames", "edges_unmatched", "edges_after")}
+    air = airborne_check(M0, A0, M1, A1c, wins0); rh = rhythm_lag(M0["q"], M1["q"])
+    inv = invariants(src, out, out_padded, sha_before, sha_after, ag, air, rh, plan)
+    verdict = None
+    if "slip" in plan.steps and qa_gate:
+        # gate = the frozen V1.6 contact_refine QA on the STOCK refinement of this dance (same code / params the history judged: diy PASS, ythn / kun FAIL).  The combined output is judged too (informational):
+        # its `upper_body_delta` gate necessarily fails when the velocity step touches the arms, so it cannot be the blocking verdict.
+        from ..contact_refine import pipeline as PL
+        Rs = PL.refine(M0, p, log=lambda *a: None); cs, _, _ = CRA.candidate_metrics(M0, A0, Rs["root_p"], Rs["q"], p, src); cs.pop("_series")
+        verdict = QA.evaluate(cs, dict(source=str(src), note="frozen contact_refine QA gate on the stock contact_refine of this dance (= `./pm contact-refine` + `contact-qa`); blocks installing a `slip` profile"))
+        verdict["combined_output_verdict"] = QA.evaluate(cm, dict(note="same gates on the actual combined output (informational)"))["verdict"]; verdict["combined_output_failed"] = QA.evaluate(cm)["failed"]
+    rows = table(mb, ma, cm, ag, air, rh)
+    ph0, ph1 = CT.phase_array(A0, wins0), CT.phase_array(A1c, wins1c)
+    return dict(ref_before=mb, ref_after=ma, contact_refine_metrics=cm, agreement=ag, airborne=air, rhythm=rh, invariants=inv, qa_gate=verdict, rows=rows, windows_before=wins0, windows_after=wins1c,
+                contact_summary=dict(before=CT.summary(A0, wins0, M0["fps"]), after=CT.summary(A1c, wins1c, M1["fps"])), _arrays=dict(A0=A0, A1=A1, A1c=A1c, A1z=A1z, series=series, ph0=ph0, ph1=ph1, M0=M0, M1=M1))
+
+
+def table(mb, ma, cm, ag, air, rh) -> list[dict]:
+    rows = []
+
+    def r(group, name, unit, b, a, note=""):
+        rows.append(dict(group=group, metric=name, unit=unit, before=_f(b, 3) if not isinstance(b, (list, str)) else b, after=_f(a, 3) if not isinstance(a, (list, str)) else a, note=note))
+    gb, ga = mb["ground_contact"], ma["ground_contact"]; g0, g1 = cm["ground"]["original_vs_z0"], cm["ground"]
+    r("floating / penetration", "static-stance clearance (first 40 frames, lowest sole pt over z=0)", "mm", gb["static_stance_clearance_mm"], ga["static_stance_clearance_mm"], "floating = positive")
+    r("floating / penetration", "stance-foot height over z=0, median", "mm", g0["stance_height_p50_mm"], g1["stance_height_p50_mm"], "stance mask of the original")
+    r("floating / penetration", "stance-foot |height| over z=0, p95", "mm", g0["stance_abs_height_p95_mm"], g1["stance_abs_height_p95_mm"])
+    r("floating / penetration", "lowest sole point over the whole clip", "mm", gb["min_clearance_mm"], ga["min_clearance_mm"], "negative = penetration")
+    r("floating / penetration", "max sole penetration (any sample)", "mm", g0["penetration_max_mm"], g1["penetration_max_mm"])
+    r("floating / penetration", "frames with BOTH feet >10 mm over z=0 (hover, includes real swing)", "%", g0["hover_frac_both_feet_gt10mm"] * 100, g1["hover_frac_both_feet_gt10mm"] * 100)
+    sl = cm["slip_own_floor"]; ho = cm["height_own_floor"]
+    r("floating / penetration", "stance-foot |height| over the clip's OWN calibrated floor, p95", "mm", ho["before"]["stance_abs_height_p95_mm"], ho["after"]["stance_abs_height_p95_mm"], "ground-curve referenced (drift removed)")
+    r("foot slip", "contact-point slip on stance frames, mean", "m/s", sl["before"]["all"]["mean"], sl["after"]["all"]["mean"], "V1.4 definition, same stance mask, own floor each")
+    r("foot slip", "contact-point slip on stance frames, p95", "m/s", sl["before"]["all"]["p95"], sl["after"]["all"]["p95"])
+    r("foot slip", "interior stance frames (>=3 from run ends), p95", "m/s", sl["before"]["interior"]["p95"], sl["after"]["interior"]["p95"])
+    r("foot slip", "slip (refprep own mask), mean / p95", "m/s", f"{gb['contact_point_slip_mean_mps']:.3f} / {gb['contact_point_slip_p95_mps']:.3f}", f"{ga['contact_point_slip_mean_mps']:.3f} / {ga['contact_point_slip_p95_mps']:.3f}")
+    co = cm["root"]["consistency"]
+    r("root-foot consistency", "root vs foot-implied root XY, mean", "m", co["mismatch_mean_m"][0], co["mismatch_mean_m"][1], "dead-reckoning from planted feet")
+    r("root-foot consistency", "root vs foot-implied root XY, max", "m", co["mismatch_max_m"][0], co["mismatch_max_m"][1])
+    r("root-foot consistency", "root net XY travel", "m", gb["root_net_travel_m"], ga["root_net_travel_m"], "larger = root now follows the feet's implied path")
+    vb, va = mb["velocity"], ma["velocity"]
+    r("joint velocity vs hardware", "peak |speed| / hardware limit (conservative)", "x", vb["max_ratio_conservative"], va["max_ratio_conservative"], "central & forward difference")
+    r("joint velocity vs hardware", "frames > 0.9x limit", "frames", vb["frames_over_0p9"], va["frames_over_0p9"])
+    r("joint velocity vs hardware", "frames > 1.0x limit", "frames", vb["frames_over_hw"], va["frames_over_hw"])
+    r("joint velocity vs hardware", "shoulder peak speed (max of 6 joints)", "rad/s", max(vb["shoulder_max_speed_rad_s"].values()), max(va["shoulder_max_speed_rad_s"].values()))
+    r("joint velocity vs hardware", "upper-body speed p95", "rad/s", vb["upper_body_speed_p95_rad_s"], va["upper_body_speed_p95_rad_s"])
+    r("joint velocity vs hardware", "leg joint |vel| max", "rad/s", cm["dynamics"]["leg_jv_max"][0], cm["dynamics"]["leg_jv_max"][1])
+    for j in ("left_ankle_roll_joint", "right_ankle_roll_joint"):
+        r("ankle margin", f"{j.split('_')[0]} ankle-roll min margin to the limit", "rad", mb["ankle"][j]["min_margin"], ma["ankle"][j]["min_margin"])
+        r("ankle margin", f"{j.split('_')[0]} ankle-roll frames with margin < 0.05 / at limit", "frames", f"{mb['ankle'][j]['frames_lt_0p05']} / {mb['ankle'][j]['frames_at_limit']}", f"{ma['ankle'][j]['frames_lt_0p05']} / {ma['ankle'][j]['frames_at_limit']}")
+    d = ma["deviation_vs_source"]; jj = cm["joints"]
+    r("max change vs source", "joint angle, any joint", "deg", 0.0, max(d["joint_max_deg"].values(), default=0.0))
+    r("max change vs source", "joint angle: legs w/o ankle / ankles / upper body", "deg", "0 / 0 / 0", f"{jj['leg_noankle_max_deg']:.2f} / {jj['ankle_max_deg']:.2f} / {jj['upper_max_deg']:.2f}")
+    r("max change vs source", "joint RMS change (all joints, all frames)", "deg", 0.0, d["joint_rms_deg_all"])
+    r("max change vs source", "frames with any joint changed", "frames", 0, d["joint_changed_frames"])
+    r("max change vs source", "root translation XYZ max |delta|", "m", "0 / 0 / 0", " / ".join(f"{x:.3f}" for x in d["root_delta_max_m"]))
+    r("max change vs source", "end-effector (pelvis-relative) position change, max over 6 links", "mm", 0.0, max(v["max"] for v in d["end_effector_pelvis_rel_dev_mm"].values()))
+    r("max change vs source", "root orientation max |dq|", "-", 0.0, d["root_quat_max_abs_diff"])
+    e = ag["edge_shift_frames"]
+    r("contact-phase agreement", "support-frame agreement L / R", "%", "100 / 100", f"{ag['support_frame_agreement'][0] * 100:.1f} / {ag['support_frame_agreement'][1] * 100:.1f}", "floor carried with the root shift; re-estimated floor: " + " / ".join(f"{x * 100:.1f}" for x in ag["reestimated_floor"]["support_frame_agreement"]))
+    r("contact-phase agreement", "touch-down / lift-off edges (before / after)", "n", ag["edges_before"], ag["edges_after"])
+    r("contact-phase agreement", "edge timing shift median / p95 / max", "frames", "0 / 0 / 0", f"{e['median_abs']:.0f} / {e['p95_abs']:.0f} / {e['max_abs']}", f"unpaired {ag['edges_unmatched']}; re-estimated floor: max {ag['reestimated_floor']['edge_shift_frames']['max_abs']}, unpaired {ag['reestimated_floor']['edges_unmatched']}")
+    r("flight preserved", "validated FLIGHT frames", "frames", ag["flight_frames"][0], ag["flight_frames"][1])
+    r("flight preserved", "protected flight / airborne windows still matched", "n", len(ag["windows_before"]), sum(x["matched"] for x in ag["windows_matched"]))
+    for a in air:
+        r("flight preserved", f"window {a['start']}-{a['end']} ({a['kind']}): apex rise / apex change / root-z shape change", "mm", f"{a['apex_rise_mm'][0]:.0f}", f"{a['apex_rise_mm'][1]:.0f} (d {a['apex_change_mm']:.1f} / shape {a['root_z_shape_change_mm']:.1f})")
+    r("dance rhythm", "joint-speed profile lag", "frames", 0, rh["lag_frames"])
+    dy = cm["dynamics"]
+    r("dynamics", "leg joint acceleration p99.9 ratio / root acceleration p99.5 ratio", "x", "1 / 1", f"{dy['joint_acc_p999_ratio']:.3f} / {cm['dynamics']['root_acc_p995_ratio']:.3f}")
+    r("dynamics", "kinematic-ZMP margin median change", "mm", 0.0, dy["zmp_margin_median_delta_mm"], "context: ZMP is mostly outside the support polygon in these dances (motion difficulty unchanged)")
+    return rows
+
+
+def markdown_table(rows) -> str:
+    L = ["| group | metric | unit | before | after | note |", "|---|---|---|---|---|---|"]
+    for x in rows:
+        L.append(f"| {x['group']} | {x['metric']} | {x['unit']} | {x['before']} | {x['after']} | {x['note']} |")
+    return "\n".join(L)
