@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pickle
+from pathlib import Path
 import shutil
 import sys
 
@@ -136,8 +137,17 @@ def qa(dance: Dance, src_pkl, src_sha: str, trimmed: int, glitch_ev: list) -> di
     return out
 
 
-def prepare(dance: Dance, source: str | None = None, trim: str = "auto", force: bool = False, log=None) -> dict:
+def prepare(dance: Dance, source: str | None = None, trim: str = "auto", force: bool = False, log=None, use: str = "auto") -> dict:
     log = log or Logger(dance.dir / "logs" / "prepare.log")
+    # V2.1 native input: an .npz file / Video2Robot project dir is adopted as is (no resample / trim / re-pad, see native.py); an already imported dance needs no source any more
+    if source and (str(source).endswith(".npz") or Path(source).is_dir()):
+        from .native import import_native
+        return import_native(dance, source, use=use, force=force, log=log)
+    _prev = read_json(dance.metrics / "prepare.json")
+    if not source and _prev and _prev.get("origin") == "native" and not force:
+        if dance.npz.exists() and dance.padded_npz.exists() and sha256(dance.npz) == _prev.get("npz_sha256"):
+            return _prev
+        die(f"native motion files of '{dance.name}' are missing or changed ({dance.npz}); re-import with `./pm prepare {dance.name} --source <project or npz> --force`")
     src = dance.source_pkl(source)
     if not src.exists():
         avail = sorted(p.name for p in dance.src_dir.glob("*.pkl")) if dance.src_dir.exists() else []

@@ -35,7 +35,7 @@ def _deploy_cfg(a, run: Run | None = None) -> dict:
     if name:
         return load_cfg("deploy", name)
     m = run.manifest() if run else {}
-    return load_cfg("deploy", m.get("deploy_cfg") or "cpp_g1_v2")
+    return load_cfg("deploy", m.get("deploy_cfg") or "cpp_g1_v3_2")
 
 
 def smoke_eval_cfg(e: dict) -> dict:
@@ -104,7 +104,7 @@ def tb_port_free(p: int) -> bool:
 def cmd_prepare(a):
     from .prepare import prepare
     d = _dance(a)
-    m = prepare(d, a.source, a.trim, a.force)
+    m = prepare(d, a.source, a.trim, a.force, use=getattr(a, 'use', 'auto'))
     print(f"[pm] prepare OK: {d.npz}  (QA {m.get('qa_verdict')})\n     padded training clip: {d.padded_npz}")
 
 
@@ -408,7 +408,10 @@ def cmd_package(a):
     run = d.run(getattr(a, "run_id", None))
     # V1.8: packaging defaults to the V1.8 deploy config cpp_g1_v3_2 (V1.6.1 behaviour + package identity / admission / residue guards) (no authorisation gate, READY without timeout, auto-IDLE) regardless of the config the run was TRAINED with (v1/v2 in older run manifests); --deploy-cfg overrides
     dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v3_2")
-    out = package(run, dcfg, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None, compare_to=getattr(a, "compare_to", None))
+    from .package import grade_package
+    grade, why = grade_package(run, dcfg, force_experimental=getattr(a, "experimental", False))
+    out = package(run, dcfg, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None, compare_to=getattr(a, "compare_to", None), grade=grade, grade_reasons=why)
+    print(f"[pm] package grade: {grade.upper()}" + ("  (" + "; ".join(why) + ")" if why else ""))
     print(f"[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
 
 
@@ -622,6 +625,8 @@ def cmd_run(a):
         if not train_procs(run.train) and not _supervisor_alive(run, d) and not (sess and "train" in tmux_windows(sess)) and not run.done("train_done"):
             die("training is neither running nor finished (supervisor window gone). Re-run `./pm resume` / `./pm run`", 10)
     log("training done", it=run.iteration())
+    if getattr(a, "stop_after", None) == "train":
+        return
     # legacy (pre-pipeline) orchestrator may still be running its own post chain on the same results: wait for it, never run two at once
     sess = live_session(run)
     if run.meta.get("layout") == "flat" and sess and "pipeline" in tmux_windows(sess) and not (os.environ.get("TMUX_PANE") and False):
@@ -636,17 +641,21 @@ def cmd_run(a):
             sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env={"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})
             run.mark("eval_done")
     log("evaluation done")
+    if getattr(a, "stop_after", None) == "eval":
+        return
     from .post import select_and_validate
     dcfg = _deploy_cfg(a, run)
     adm = select_and_validate(run, ecfg, dcfg, Logger(run.logs / "post.log"), procs=a.procs)
     log("admission", status=adm["real_robot_admission"], final=adm.get("final", {}).get("iteration"))
-    from .package import package
+    from .package import grade_package, package
     from .analyze import analyze_training
     pk = None
+    grade, why = grade_package(run, dcfg, force_experimental=getattr(a, "experimental", False))
+    log(f"package grade: {grade}", reasons=why)
     if getattr(a, "no_package", False):
         log("V1.8: --no-package: packaging skipped on request (run `./pm package` separately once the deploy config is ready)", admission=adm["real_robot_admission"])
     elif adm["real_robot_admission"] == "PASS" or a.smoke:
-        pk = package(run, dcfg, allow_unadmitted=a.smoke and adm["real_robot_admission"] != "PASS")
+        pk = package(run, dcfg, allow_unadmitted=a.smoke and adm["real_robot_admission"] != "PASS", grade=grade, grade_reasons=why)
     else:
         log("NOT packaging: admission not PASS (Sim2Sim/parity/eval). Inspect reports/SELECTION_REPORT.md")
     analyze_training(run)
@@ -778,7 +787,7 @@ def build_parser():
         s.set_defaults(fn=fn)
         return s
     s = add("prepare", cmd_prepare, "pkl -> 50Hz npz/csv + QA + padded 训练片段")
-    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true")
+    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）；V2.1：也可给原生 .npz 或 Video2Robot 项目目录（不再重采样/裁剪/padding）"); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="原生输入：auto=有裁剪版用裁剪版"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true")
     s = add("preview", cmd_preview, "动作 QA 摘要 + 预览图（--video 额外渲染 mp4）"); s.add_argument("--video", action="store_true")
 
     def train_opts(s, train=True):
@@ -796,7 +805,7 @@ def build_parser():
     s = add("export", cmd_export, "导出选定 checkpoint 的 ONNX + 一致性校验 + 部署资产"); s.add_argument("--it", type=int, default=None); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录)")
     s.add_argument("--procs", type=int, default=16); s.add_argument("--n", type=int, default=None, help="Sim2Sim 采样初态数（默认取评估配置 sim2sim.n=14）；每工况总初态 = n + 10 个真机站姿"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
-    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（V1.8.0）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true")
+    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（V1.8.0）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
     s = add("analyze", cmd_analyze, "训练评估分析；--logs 分析真机/Sim2Real 日志（目录或 export_logs 的 tar.gz）"); s.add_argument("--logs", default=None); s.add_argument("--onnx", default=None); s.add_argument("--mode", default="all")
     s = add("snapshot", cmd_snapshot, "保存复现训练所需的一切（git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + 时间线 + REPRODUCE.md）；--verify 在临时目录重建并校验")
     s.add_argument("--verify", action="store_true"); s.add_argument("--force", action="store_true"); s.add_argument("--keep", action="store_true", help="--verify: 保留临时重建目录")
@@ -815,6 +824,8 @@ def build_parser():
     s = add("run", cmd_run, "一键离线全流程：prepare→train→eval→筛选→export→sim2sim→package→analyze")
     train_opts(s); s.add_argument("--train-cfg", default="robust_d_v1"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None); s.add_argument("--source", default=None)
     s.add_argument("--smoke", action="store_true", help="冒烟模式：100 轮、极小评估预算，只验证流程"); s.add_argument("--no-gate", action="store_true"); s.add_argument("--procs", type=int, default=16)
+    s.add_argument("--stop-after", choices=["train", "eval"], default=None, help="V2.1：训练完成（含闸门）/ 周期评估完成后停止，不做筛选以后的步骤（./partymimic.sh 分阶段使用）")
+    s.add_argument("--experimental", action="store_true", help="V2.1：强制按实验包打包")
     s.add_argument("--no-package", action="store_true", help="V1.8：跑完 选模/ONNX/Sim2Sim/准入/分析/质量报告 后不自动打包（之后手动 ./pm package；默认行为不变）")
     s = add("contact-refine", cmd_contact_refine, "V1.6 B1：接触识别 + 地面标定 + 支撑脚钉住 + 根XYZ/腿IK 修正 + 预登记数据QA门（只写新文件 results/<舞蹈>/motions/<舞蹈>_contactfix{,_padded}/、results/<舞蹈>/v16/B_contact/）")
     s.add_argument("--analyze-only", action="store_true", help="只诊断原始数据，不修正"); s.add_argument("--force", action="store_true"); s.add_argument("--src", default=None, help="换用其它 50Hz npz（默认 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）")

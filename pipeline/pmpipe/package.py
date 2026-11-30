@@ -429,7 +429,7 @@ def timeline_check(dance_frames: int, fps: float, run_s: float, lead_in_s: float
     return out
 
 
-def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: bool | None = None, log=None, compare_to: str | Path | None = None) -> dict:
+def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: bool | None = None, log=None, compare_to: str | Path | None = None, grade: str = "formal", grade_reasons=()) -> dict:
     log = log or Logger(run.logs / "package.log")
     adm = run.admission()
     ok = adm.get("real_robot_admission") == "PASS"
@@ -445,7 +445,7 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     dance = run.dance.name
     clipmeta = run.meta.get("clip")          # V1.9 A: a run that plays a CLIP of the dance (pmpipe.clippack); texts name the clip, the hashes/assets are the clip's own
     label = (clipmeta or {}).get("label", dance)
-    tag = f"{dance}_{run.id}_it{it:06d}_{dcfg['name']}" + ("" if ok else "_UNADMITTED")
+    tag = f"{dance}_{run.id}_it{it:06d}_{dcfg['name']}" + ("" if ok else "_UNADMITTED") + ("" if grade == "formal" else "_EXPERIMENTAL")
     pname = f"{dcfg.get('package_prefix', 'partymimic_cpp')}_{tag}"
     base = run.deploy / pname
     stage = base / "partymimic_cpp"
@@ -500,7 +500,7 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
         assert sha256(stage / "assets" / n) in frozen, f"{n}: hash not compiled into frozen.hpp"
     tc = dcfg.get("timeline") or {}
     tl = timeline_check(len(z["joint_pos"]), float(z["fps"][0]), caps["dance_window_s"], _site_default("lead_in_s"), _site_default("end_hold_s"), float(tc.get("min_failsafe_margin_s", 0.5)))
-    info = dict(clip=clipmeta, package=pname, package_id=pkg_id, framework_hash=fw_hash, framework_version=SEAL.framework_version(stage), v18_rules=v18, run_timeline=tl, v16_rules=v16, dance=dance, run=run.id, iteration=it, built=now(), admitted_offline=ok, unadmitted_override=bool(allow_unadmitted and not ok),
+    info = dict(package_grade=grade, grade_reasons=list(grade_reasons), clip=clipmeta, package=pname, package_id=pkg_id, framework_hash=fw_hash, framework_version=SEAL.framework_version(stage), v18_rules=v18, run_timeline=tl, v16_rules=v16, dance=dance, run=run.id, iteration=it, built=now(), admitted_offline=ok, unadmitted_override=bool(allow_unadmitted and not ok),
                 deploy_config=dict(name=dcfg["name"], sha256=dcfg["_sha256"]), framework=str(dcfg.get("framework", "deploy/partymimic_cpp")),
                 model=dict(checkpoint=fin["checkpoint"], onnx_sha256=sha256(stage / "assets/policy.onnx"), params_sha256=sha256(stage / "assets/policy_params.txt"), motion_sha256=sha256(stage / "assets/motion.bin")),
                 dance_seconds=dur, run_caps=caps, sim2sim=adm.get("sim2sim"), onnx_parity=adm.get("onnx_parity"), eval_gate=adm.get("eval_gate"), cpp_dev_selfcheck=rep,
@@ -554,12 +554,14 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
             clipmeta.get("risk_note") or "**离线结论，未上机**：Sim2Sim 15 工况×24 初态全部通过只代表离线门槛；已知风险：足底穿透 nominal 约 5–6 mm（>5 mm 门槛）、踝 Roll 闭环余量约 0.06 rad、MuJoCo≠真机。", ""]))
     if not ok:
         (stage / "UNADMITTED_DO_NOT_DEPLOY.txt").write_text("Offline admission (Sim2Sim / ONNX parity / eval gate) did NOT pass. Do not put this package on a robot.\n")
+    if grade != "formal":  # V2.1: experimental packages are marked by name and by a file inside the (sealed) package
+        (stage / "EXPERIMENTAL_NOT_A_RELEASE.txt").write_text("EXPERIMENTAL package (not the validated default recipe): " + "; ".join(grade_reasons) + "\nNot a release package: do not use it on a robot without reviewing these deviations.\n")
     SEAL.write_manifest(stage, pkg_id, fw_hash, dcfg["name"], dcfg["_sha256"], f"{dance}_it{it}", assets_sha, extra=dict(dance=dance, run=run.id, iteration=it, built=now()))
     # zip (explicit file list = whitelist + generated; denylist scan)
     zpath = run.deploy / f"{pname}.zip"
     files = sorted(p for p in stage.rglob("*") if p.is_file())
     badre = re.compile(bad, re.I)
-    allowed_extra = {"ADMISSION.json", "PACKAGE_INFO.md", "QUICKSTART.md", "UNADMITTED_DO_NOT_DEPLOY.txt", "PACKAGE_ID.json", "PACKAGE.SHA256"}
+    allowed_extra = {"ADMISSION.json", "PACKAGE_INFO.md", "QUICKSTART.md", "UNADMITTED_DO_NOT_DEPLOY.txt", "PACKAGE_ID.json", "PACKAGE.SHA256", "EXPERIMENTAL_NOT_A_RELEASE.txt"}
     for p in files:
         rel = str(p.relative_to(stage))
         if rel.startswith("assets/") and rel.endswith(".onnx"):
@@ -596,3 +598,40 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     write_json(run.deploy / "latest.json", dict(out, info=info))
     log("package built", **out)
     return out
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- V2.1 package grade
+FORMAL_TRAIN_CFG = "robust_d_v1"
+FORMAL_DEPLOY_CFG = "cpp_g1_v3_2"
+
+
+def grade_package(run: Run, dcfg: dict, force_experimental: bool = False) -> tuple[str, list[str]]:
+    """('formal'|'experimental', reasons). A FORMAL package is the validated default recipe, end to end: robust_d_v1 (unmodified), the full default iteration count, the
+    configured num_envs, no smoke run, the run's own motion (no reused / fine-tuned / clip model), the default deploy config, and an offline admission PASS.
+    Anything else is EXPERIMENTAL (marked in the file name `..._EXPERIMENTAL.zip` and by EXPERIMENTAL_NOT_A_RELEASE.txt inside the sealed package). Neither is a real-robot result."""
+    from .core import load_cfg
+    why: list[str] = []
+    m = run.manifest()
+    if force_experimental:
+        why.append("requested with --experimental")
+    if m.get("smoke") or run.id == "smoke":
+        why.append("smoke run (100 iterations)")
+    if m.get("train_cfg") != FORMAL_TRAIN_CFG:
+        why.append(f"train config is '{m.get('train_cfg')}', not the validated {FORMAL_TRAIN_CFG}")
+    else:
+        cur = load_cfg("train", FORMAL_TRAIN_CFG)
+        fz = m.get("train_cfg_frozen")
+        if not fz or sha256(Path(fz)) != cur["_sha256"]:
+            why.append(f"frozen train config differs from the current {FORMAL_TRAIN_CFG}.yaml")
+        if run.iteration() != cur["iterations"]:
+            why.append(f"trained {run.iteration()} iterations != the default {cur['iterations']}")
+        if not run.done("gate_pass") and not run.meta.get("adopted"):
+            why.append("2000-iteration short-run gate not passed (skipped with --no-gate, failed, or not recorded)")
+        ne = (m.get("gpu") or {}).get("num_envs")
+        if ne and ne != cur["num_envs"]:
+            why.append(f"num_envs {ne} != the recipe's {cur['num_envs']} (GPU memory shortfall)")
+    if run.meta.get("clip") or run.meta.get("motion_dir") or run.meta.get("init_from"):
+        why.append("model reused / fine-tuned / clip package: not trained on this motion's default recipe from the pretrained start")
+    if dcfg["name"] != FORMAL_DEPLOY_CFG:
+        why.append(f"deploy config '{dcfg['name']}' != {FORMAL_DEPLOY_CFG}")
+    return ("experimental" if why else "formal"), why

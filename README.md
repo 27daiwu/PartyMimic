@@ -298,17 +298,50 @@ Widening the kernels from 0.35 to 0.6 keeps the five-set mean within noise and r
 and other unseen perturbations ([page: Sim2real](docs/index.html#sim2real)). The shipped checkpoints use the
 project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 
-## Pipeline V2.0：舞蹈参考 → 训练 → Sim2Sim → C++ Sim2Real 部署包（`./pm`）
+## Pipeline V2.1：原生 NPZ → 训练 → Sim2Sim → C++ 部署包（`./partymimic.sh`）
 
-在上面方法代码之上的工程流水线：`robot_motion.pkl` → 数据转换/QA → robust_d 训练 → 自动评估筛选 → ONNX → Sim2Sim → C++ 部署包 → 日志分析。
-**全程离线，不会连接真机。** 代码在 `pipeline/pmpipe/`，Sim2Sim 控制链在 `pipeline/sim2sim/`，C++ 部署框架在 `deploy/partymimic_cpp/`。
-V2.0 只做工程清理：算法、训练参数、控制律、部署逻辑均未改（Sim2Sim 对 V1.9 A1 包的 15 工况 × 24 初态结果与清理前逐位一致）。
+在方法代码之上的工程流水线。**全程离线，不会连接真机**；控制律、保护机制、遥控器操作（F1+F3 / L1+A / 双击 START / L2+B）均未改。
+代码在 `pipeline/pmpipe/`（`oneclick.py` = 一键入口，其余为 `./pm` 的各阶段实现），Sim2Sim 控制链在 `pipeline/sim2sim/`，C++ 部署框架在 `deploy/partymimic_cpp/`。
 
+### 一键使用
 ```bash
-./pm doctor                      # 环境自检（venv / GPU / tmux / C++ 框架 / 数据集）
-./pm run <舞蹈名> --iters 40000   # 一键：prepare → train(含 2000 轮闸门) → 评估筛选 → export → sim2sim → package → analyze
-./pm --help
+./partymimic.sh kun                         # 正式流程：robust_d_v1、40000 轮；tmux 后台运行（tmux attach -t pm1c-kun）
+./partymimic.sh status kun                  # 摘要 + 训练状态
+./partymimic.sh inspect <输入>              # 只看会识别到哪些文件，不导入
+./partymimic.sh <输入> --iters 6000         # 自定义轮数（→ 实验包，自动用独立 run 名 exp_i6000，不污染正式 run）
+./partymimic.sh kun --from sim2sim          # 分阶段：--from/--to/--only/--stages a,b；阶段 = import train select export sim2sim package report
+./partymimic.sh kun --init-from checkpoints/g1_mlp.pt   # 模型复用（热启动）：.pt 或 <舞蹈>/<run>@<迭代>（→ 实验包）
+./partymimic.sh kun --smoke                 # 冒烟（100 轮，只验流程，实验包）
+./partymimic.sh kun --no-gate               # 跳过 2000 轮短程闸门（长/难动作闸门可能过严；闸门失败时默认停训并提示此选项；→ 实验包）
 ```
+输入 = 数据集根目录（`/home/unitree/motion_datasets/video`，`PM_DATASETS` 可改）下的舞蹈名 | Video2Robot 项目目录 | `partymimic/` 目录 | `.npz` 文件。
+**断点续训/复用**：每个阶段都是幂等的——重复执行同一命令时，已完成的阶段（导入、训练、评估、硬复评、导出、Sim2Sim）直接复用结果，训练从 `last.pt` 续训；`--iters` 调大即延长训练；`./pm stop <名>` 优雅停止。
+
+### 原生 NPZ 输入（Video2Robot `./video2robot.sh <视频>` 的输出）
+```
+<项目>/partymimic/<n>/<n>.npz            原始 50 Hz 片段          <n>_crop/<n>_crop.npz           裁剪版（./video2robot.sh crop）
+<项目>/partymimic/<n>_padded/<n>_padded.npz   前后各 1 s 保持的训练片段   <n>_crop_padded/…               裁剪版 padded
+```
+- 有裁剪版时自动用裁剪版（`--use raw` 强制原始版）。**不会重复裁剪、重采样、padding**：padded 与原始片段逐位一致（尺寸 T+100、保持帧=首/末帧、保持段速度为零、中段完全相同）才直接采用；缺失或不一致时用流水线自己的 padded 方案重生成；只有 padded 文件时按 1 s 切掉保持段；非 50 Hz 直接拒绝（需回到 Video2Robot 重新导出）。
+- 导入 = 字节级复制到 `results/<名>/motions/` + 运动学 QA（`metrics/qa_kinematic.json`，FAIL 阻断训练）；输入未变（sha256）则不重复导入。原始文件不被修改。`robot_motion.pkl` 旧入口（`./pm prepare` / `./pm run`）仍可用。
+
+### 阶段与对应命令
+| 阶段 | 内容 | 对应 `./pm` |
+|---|---|---|
+| import | 原生 NPZ 识别 + QA | `prepare --source <npz/项目目录> [--use raw\|crop]` |
+| train | 默认 `robust_d_v1`；2000 轮短程闸门（失败即停）→ 全程训练 → 周期评估（tmux：train/eval/tensorboard） | `run --stop-after eval` |
+| select | 硬复评（独立种子、超分布工况）+ 平衡优先选模 | `eval --select` |
+| export | ONNX + 与 PyTorch 一致性校验 + 部署资产 | `export` |
+| sim2sim | 部署链闭环（15 工况 × 24 初态）→ 离线准入 | `sim2sim` |
+| package | C++ 部署包（准入 PASS 才出包） | `package` |
+| report | 训练分析 + 动作质量/闭环回放报告 | `analyze`、`quality` |
+
+### 正式包 vs 实验包
+`pm package` 按事实判定（不看 run 名）。**正式包** = 同时满足：训练配置为未修改的 `robust_d_v1`、训练轮数 = 配置默认值（40000）、num_envs = 配置值（显存不足被自动降档则不算）、非 smoke、非复用/微调/片段模型、部署配置 `cpp_g1_v3_2`、离线准入 PASS。其余一律**实验包**：文件名带 `_EXPERIMENTAL`，包内含 `EXPERIMENTAL_NOT_A_RELEASE.txt`（列出偏离项，纳入包 ID 封装校验），`ADMISSION`/`PACKAGE_INFO` 记录 `package_grade`。准入未通过不出包（`--allow-unadmitted` 仅供离线检查：名带 `_UNADMITTED`，含 `UNADMITTED_DO_NOT_DEPLOY.txt`，同时为实验包）。**两种包都只是离线结论，上机前不存在“已验证”**。
+
+验证记录（2026-11-30，kun，Video2Robot 原生 NPZ，36.9 s）：导入 → QA WARN（关节速度峰值 1.03× 硬件限速、时长 > 12 s）；默认流程在 2000 轮闸门处按设计停训（该长动作 nominal 尚未存活）；`--no-gate` 完整训练 40000 轮 → 选模 it38000 → Sim2Sim 15 工况 × 24 初态全部通过 → 离线准入 PASS → 实验包 `partymimic_cpp_kun_exp_nogate_it038000_cpp_g1_v3_2_EXPERIMENTAL.zip`（`max_run_s 36.9` 写入该包 `site.conf`，C++ selfcheck 通过）。已知：评估器足底穿透 30 mm 以上（>5 mm 门槛，历史既有问题）；未上机。
+
+## Pipeline 细节（`./pm`，V2.0 起）
 
 ### 命令
 | 阶段 | 命令 |

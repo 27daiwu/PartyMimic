@@ -1,0 +1,121 @@
+"""V2.1 tests: native NPZ detection (raw / crop / padded, no re-pad), run naming, package grading, stage selection. CPU only, no GPU / no robot."""
+import argparse
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "pipeline")); sys.path.insert(0, str(REPO / "src"))
+FIX = REPO / "pipeline/tests/fixtures/shuo_ai_ni_padded/shuo_ai_ni_padded.npz"
+
+
+def _save(path: Path, z: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **z)
+
+
+class TestNative(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from pmpipe import native
+        cls.N = native
+        cls.pad = native._load(FIX)
+        cls.unp = native.unpad(cls.pad)
+
+    def test_padded_detection_and_roundtrip(self):
+        N = self.N
+        self.assertTrue(N.looks_padded(self.pad))
+        self.assertFalse(N.looks_padded(self.unp))
+        self.assertEqual(len(self.unp["joint_pos"]) + 100, len(self.pad["joint_pos"]))
+        self.assertEqual(N.padded_consistency(self.unp, self.pad), [])           # padded twin adopted as is: nothing is padded twice
+        bad = {k: v.copy() for k, v in self.pad.items()}; bad["joint_pos"][10] += 1.0
+        self.assertTrue(N.padded_consistency(self.unp, bad))                     # an inconsistent twin is detected (then regenerated)
+
+    def test_discovery_layouts_and_crop_preference(self):
+        N = self.N
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "proj" / "partymimic"
+            _save(root / "proj" / "proj.npz", self.unp); _save(root / "proj_padded" / "proj_padded.npz", self.pad)
+            s = N.discover(str(Path(t) / "proj"))
+            self.assertEqual((s["name"], s["variant"]), ("proj", "raw")); self.assertIsNotNone(s["padded"])
+            _save(root / "proj_crop" / "proj_crop.npz", self.unp); _save(root / "proj_crop_padded" / "proj_crop_padded.npz", self.pad)
+            s = N.discover(str(Path(t) / "proj"))
+            self.assertEqual((s["name"], s["variant"]), ("proj", "crop"))        # the user's crop wins, no second crop
+            self.assertEqual(N.discover(str(Path(t) / "proj"), use="raw")["variant"], "raw")
+            s = N.discover(str(root / "proj_padded" / "proj_padded.npz"))        # a padded file alone resolves to its unpadded sibling
+            self.assertEqual(s["name"], "proj"); self.assertTrue(str(s["npz"]).endswith("proj/proj.npz"))
+            with self.assertRaises(SystemExit):
+                N.discover(str(Path(t) / "nothing_here"))
+
+    def test_non_50hz_refused_not_resampled(self):
+        from pmpipe.core import Dance
+        N = self.N
+        with tempfile.TemporaryDirectory() as t:
+            z = dict(self.unp); z["fps"] = np.array([30.0], np.float32)
+            f = Path(t) / "p" / "partymimic" / "p" / "p.npz"; _save(f, z)
+            d = Dance("unit_test_30hz")
+            try:
+                with self.assertRaises(SystemExit):
+                    N.import_native(d, str(Path(t) / "p"))
+            finally:
+                import shutil; shutil.rmtree(d.dir, ignore_errors=True)
+
+
+class TestOneclickRules(unittest.TestCase):
+    def _a(self, **kw):
+        d = dict(iters=None, smoke=False, no_gate=False, init_from=None, run_id=None, num_envs=None, stages=None, only=None, from_stage=None, to_stage=None)
+        d.update(kw)
+        return argparse.Namespace(**d)
+
+    def test_run_ids_keep_the_default_run_clean(self):
+        from pmpipe import oneclick as O
+        from pmpipe.core import load_cfg
+        t = load_cfg("train", "robust_d_v1")
+        self.assertEqual(O.resolve_run_id(self._a(), t), ("robust_d_v1", False))
+        self.assertEqual(O.resolve_run_id(self._a(iters=6000), t), ("exp_i6000", True))
+        self.assertEqual(O.resolve_run_id(self._a(smoke=True), t), ("smoke", True))
+        self.assertEqual(O.resolve_run_id(self._a(init_from="x.pt"), t), ("exp_init", True))
+        self.assertEqual(O.resolve_run_id(self._a(no_gate=True), t), ("exp_nogate", True))
+        self.assertEqual(O.resolve_run_id(self._a(run_id="mine", iters=5), t), ("mine", True))
+
+    def test_stage_selection(self):
+        from pmpipe import oneclick as O
+        self.assertEqual(O.stage_list(self._a()), O.STAGES)
+        self.assertEqual(O.stage_list(self._a(from_stage="sim2sim")), ["sim2sim", "package", "report"])
+        self.assertEqual(O.stage_list(self._a(stages="package,import")), ["import", "package"])
+        self.assertEqual(O.stage_list(self._a(only="train")), ["train"])
+        with self.assertRaises(SystemExit):
+            O.stage_list(self._a(stages="bogus"))
+
+    def test_package_grade(self):
+        from types import SimpleNamespace
+        from pmpipe import package as P
+        from pmpipe.core import load_cfg, sha256
+        cfg = load_cfg("train", "robust_d_v1"); dcfg = load_cfg("deploy", "cpp_g1_v3_2")
+        def run(**m):
+            man = dict(train_cfg="robust_d_v1", train_cfg_frozen=cfg["_path"], gpu=dict(num_envs=cfg["num_envs"]), smoke=False); man.update(m.pop("man", {}))
+            gate = m.pop("gate", True)
+            return SimpleNamespace(id="robust_d_v1", manifest=lambda: man, iteration=lambda: m.pop("it", cfg["iterations"]), meta=m, done=lambda n: gate and n == "gate_pass")
+        self.assertEqual(P.grade_package(run(), dcfg), ("formal", []))
+        for r, why in ((run(it=6000), "iterations"), (run(man=dict(smoke=True)), "smoke"), (run(man=dict(train_cfg="other")), "train config"), (run(man=dict(gpu=dict(num_envs=512))), "num_envs"),
+                       (run(gate=False), "gate"), (run(init_from="x.pt"), "reused"), (run(clip={"label": "c"}), "reused")):
+            g, reasons = P.grade_package(r, dcfg)
+            self.assertEqual(g, "experimental", why); self.assertTrue(any(why in x for x in reasons), (why, reasons))
+        self.assertEqual(P.grade_package(run(), dcfg, force_experimental=True)[0], "experimental")
+        self.assertEqual(P.grade_package(run(), load_cfg("deploy", "cpp_g1_v3_1"))[0], "experimental")
+
+    def test_launcher_and_cli_wiring(self):
+        from pmpipe import cli, oneclick as O
+        p = O.build_parser()
+        a = p.parse_args(["run", "kun", "--iters", "100", "--from", "select", "--experimental"])
+        self.assertEqual((a.iters, a.from_stage, a.experimental), (100, "select", True))
+        cli.build_parser().parse_args(["run", "d", "--stop-after", "eval", "--experimental"])
+        cli.build_parser().parse_args(["prepare", "d", "--source", "x.npz", "--use", "crop"])
+        self.assertTrue((REPO / "partymimic.sh").stat().st_mode & 0o111)
+
+
+if __name__ == "__main__":
+    unittest.main()

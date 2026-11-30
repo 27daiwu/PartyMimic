@@ -1,0 +1,332 @@
+"""PartyMimic V2.1 one-click pipeline (`./partymimic.sh`): native Video2Robot NPZ -> C++ deployment package.
+
+A thin orchestrator over the existing `./pm` commands (no new algorithm, no change of training recipe / control law / protections / remote-control operation):
+
+  import   native NPZ detection (raw / crop / padded, no re-crop / resample / re-pad) + kinematic QA            (pmpipe.native, `pm prepare`)
+  train    robust_d_v1: 2000-iteration short-run gate -> full training -> periodic evaluation                      (`pm run --stop-after eval`)
+  select   hard re-evaluation + balance-first checkpoint selection                                              (`pm eval --select`)
+  export   ONNX + PyTorch parity + deploy assets                                                                  (`pm export`)
+  sim2sim  deployment-chain Sim2Sim (15 conditions x 24 initial states) -> offline admission                      (`pm sim2sim`)
+  package  C++ deployment zip; FORMAL only for the validated default recipe, otherwise EXPERIMENTAL              (`pm package`)
+  report   training analysis + quality report                                                                     (`pm analyze`, `pm quality`)
+
+Never connects to a robot. All products live in results/<name>/ (git-ignored).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .core import REPO, RESULTS, Dance, Logger, die, load_cfg, now, read_json, say, shell_quote, tmux_has, tmux_window, tmux_windows, write_json
+from .package import FORMAL_DEPLOY_CFG, FORMAL_TRAIN_CFG
+
+STAGES = ["import", "train", "select", "export", "sim2sim", "package", "report"]
+PM = str(REPO / "pm")
+PM_ENV = f"export PYTHONPATH={REPO / 'pipeline'}:{REPO / 'src'}" + "".join(f" {k}={shell_quote(os.environ[k])}" for k in ("PM_RESULTS", "PM_DATASETS") if k in os.environ)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- helpers
+def stage_list(a) -> list[str]:
+    if a.only:
+        return [a.only]
+    if a.stages:
+        want = [s.strip() for s in a.stages.split(",") if s.strip()]
+        bad = [s for s in want if s not in STAGES]
+        if bad:
+            die(f"unknown stage(s) {bad}; stages: {', '.join(STAGES)}")
+        return [s for s in STAGES if s in want]
+    i, j = STAGES.index(a.from_stage or STAGES[0]), STAGES.index(a.to_stage or STAGES[-1])
+    if i > j:
+        die(f"--from {a.from_stage} comes after --to {a.to_stage}")
+    return STAGES[i:j + 1]
+
+
+def resolve_run_id(a, tcfg: dict) -> tuple[str, bool]:
+    """(run id, deviates). A run that deviates from the validated default recipe never takes the default run's name, so a formal run of the same dance is never polluted."""
+    iters = a.iters or tcfg["iterations"]
+    dev = bool(a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"])
+    if a.run_id:
+        return a.run_id, dev
+    if a.smoke:
+        return "smoke", True
+    if not dev:
+        return tcfg["name"], False
+    parts = ["exp"] + ([] if tcfg["name"] == FORMAL_TRAIN_CFG else [tcfg["name"]]) + ([f"i{iters}"] if iters != tcfg["iterations"] else []) + (["init"] if a.init_from else []) + (["nogate"] if a.no_gate else []) + ([f"e{a.num_envs}"] if a.num_envs and a.num_envs != tcfg["num_envs"] else [])
+    return "_".join(parts), True
+
+
+def resolve_init(spec: str) -> Path:
+    """`--init-from`: a .pt file, or <dance>/<run>@<iteration> (weights checkpoint of an earlier run under results/)."""
+    p = Path(spec).expanduser()
+    if p.is_file():
+        return p
+    if "@" in spec and "/" in spec:
+        head, it = spec.rsplit("@", 1)
+        dance, run = head.split("/", 1)
+        q = Dance(dance).run(run).ckpt(int(it))
+        if q.exists():
+            return q
+    die(f"--init-from: '{spec}' is neither a checkpoint file nor <dance>/<run>@<iteration> of an existing run")
+
+
+def seed_init(d: Dance, rid: str, tcfg: dict, init_from: str):
+    """Create the run and pre-seed its init.pt with a reused model (train picks init.pt up as is; widened-xi checkpoints of robust_d_v1 runs are compatible)."""
+    src = resolve_init(init_from)
+    run = d.run(rid, train_cfg=tcfg["name"], create=True)
+    run.mk()
+    idx = d.index()
+    idx["runs"][rid]["init_from"] = str(src)
+    idx["runs"][rid]["init_from_sha256"] = __import__("hashlib").sha256(src.read_bytes()).hexdigest()
+    d.save_index(idx)
+    if run.init_pt.exists():
+        say(f"[partymimic] run '{rid}' already has an init checkpoint: --init-from ignored (run continues)")
+        return
+    run.init_pt.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, run.init_pt)
+    say(f"[partymimic] warm start: {src} -> {run.init_pt}  (run '{rid}' will be EXPERIMENTAL)")
+
+
+def call_pm(log: Logger, *args) -> int:
+    cmd = [PM, *map(str, args)]
+    log("$ " + " ".join(cmd))
+    return subprocess.call(cmd, cwd=str(REPO))
+
+
+def need(log, rc: int, what: str, ok=(0,)):
+    if rc not in ok:
+        die(f"stage '{what}' failed (rc={rc}); fix and re-run the same command: finished stages are not repeated", rc or 1)
+
+
+class State:
+    """results/<name>/pm/oneclick.json: what each stage did last (status display only; every stage is idempotent by itself)."""
+
+    def __init__(self, d: Dance, rid: str):
+        self.p = d.pm / f"oneclick_{rid}.json"
+        self.d = read_json(self.p, {}) or {}
+
+    def set(self, stage: str, **kw):
+        self.d[stage] = dict(kw, time=now())
+        write_json(self.p, self.d)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- stages
+def run_stages(a):
+    d = Dance(a.name)
+    tcfg = load_cfg("train", a.train_cfg)
+    rid, dev = resolve_run_id(a, tcfg)
+    stages = stage_list(a)
+    log = Logger(d.dir / "logs" / "oneclick.log")
+    st = State(d, rid)
+    log(f"=== partymimic one-click: dance={d.name} run={rid} stages={','.join(stages)} deviates_from_default={dev} ===")
+    common = ["--run-id", rid]
+    if "import" in stages:
+        from .native import import_native
+        meta = import_native(d, a.input, use=a.use, force=a.force_import)
+        say(f"[partymimic] import: {meta['source']} ({meta.get('variant')}), QA {meta['qa_verdict']}; " + "; ".join(meta.get("steps") or []))
+        st.set("import", variant=meta.get("variant"), qa=meta["qa_verdict"], steps=meta.get("steps"), npz_sha256=meta.get("npz_sha256"))
+    elif not (d.npz.exists() and d.padded_npz.exists()):
+        die(f"dance '{d.name}' has no imported motion files yet: run the 'import' stage first (input needed)")
+    if a.init_from and ("train" in stages):
+        seed_init(d, rid, tcfg, a.init_from)
+    if a.resume and not (d.index()["runs"].get(rid)):
+        die(f"--resume: run '{rid}' of '{d.name}' does not exist")
+    tr = [*common, "--train-cfg", tcfg["name"], "--deploy-cfg", FORMAL_DEPLOY_CFG]
+    if "train" in stages:
+        args = ["run", d.name, *tr, "--foreground", "--stop-after", "eval", "--no-package"]
+        for flag, v in (("--iters", a.iters), ("--gpu", a.gpu if a.gpu != "auto" else None), ("--num-envs", a.num_envs)):
+            if v is not None:
+                args += [flag, v]
+        args += (["--smoke"] if a.smoke else []) + (["--allow-concurrent"] if a.allow_concurrent else []) + (["--no-gate"] if a.no_gate else [])
+        rc = call_pm(log, *args)
+        if rc == 9:
+            die(f"the 2000-iteration short-run gate FAILED (see {d.run(rid).reports / 'SHORT_RUN_GATE.md'}): training was stopped on purpose. Hard / long motions may need more than 2000 iterations to survive the nominal case;"
+                f" to train anyway re-run with --no-gate (the package is then EXPERIMENTAL: gate not passed)", 9)
+        need(log, rc, "train")
+        run = d.run(rid)
+        st.set("train", iterations=run.iteration(), gate_pass=run.done("gate_pass"), train_done=run.done("train_done"))
+        from .core import tmux_kill_window
+        for w in ("eval", "tensorboard", "monitor", "train", "pipeline"):  # training + periodic evaluation are finished: free the idle tmux windows
+            if run.session and w in tmux_windows(run.session):
+                tmux_kill_window(run.session, w)
+    if "select" in stages:
+        need(log, call_pm(log, "eval", d.name, *common, "--select"), "select")
+        sel = read_json(d.run(rid).final / "final_selection.json", {})
+        st.set("select", primary=sel.get("primary"), order=sel.get("order"))
+    if "export" in stages:
+        need(log, call_pm(log, "export", d.name, *common, "--deploy-cfg", FORMAL_DEPLOY_CFG), "export")
+        st.set("export", ok=True)
+    adm_ok = None
+    if "sim2sim" in stages:
+        rc = call_pm(log, "sim2sim", d.name, *common, "--deploy-cfg", FORMAL_DEPLOY_CFG, "--procs", a.procs)
+        adm = d.run(rid).admission()
+        adm_ok = adm.get("real_robot_admission") == "PASS"
+        st.set("sim2sim", admission=adm.get("real_robot_admission"), final=(adm.get("final") or {}).get("iteration"))
+        if rc not in (0, 1):
+            die(f"stage 'sim2sim' failed (rc={rc})", rc)
+        if not adm_ok:
+            say(f"[partymimic] offline admission is {adm.get('real_robot_admission')}: no formal or experimental package unless --allow-unadmitted (UNADMITTED, inspection only). See {d.run(rid).reports / 'SELECTION_REPORT.md'}")
+            if not a.allow_unadmitted and "package" in stages:
+                stages = [s for s in stages if s != "package"]
+    if "package" in stages:
+        args = ["package", d.name, *common, "--deploy-cfg", FORMAL_DEPLOY_CFG]
+        args += (["--experimental"] if (a.experimental or a.allow_unadmitted) else []) + (["--allow-unadmitted"] if a.allow_unadmitted else [])
+        need(log, call_pm(log, *args), "package")
+        dep = read_json(d.run(rid).deploy / "latest.json", {})
+        st.set("package", zip=dep.get("zip"), grade=(dep.get("info") or {}).get("package_grade"), sha256=dep.get("sha256"))
+    if "report" in stages:
+        need(log, call_pm(log, "analyze", d.name, *common), "report")
+        if not a.no_quality:
+            rc = call_pm(log, "quality", d.name, *common, *(["--no-video"] if a.no_video else []))
+            if rc:
+                say("[partymimic] WARNING: quality report failed (admission / package are unaffected)")
+        st.set("report", ok=True)
+    print(summary(d, rid))
+
+
+def summary(d: Dance, rid: str) -> str:
+    if rid not in d.index()["runs"]:
+        m = read_json(d.metrics / "prepare.json", {})
+        return f"==== partymimic: {d.name} ====\ninput     : {m.get('source')}  [{m.get('variant', m.get('origin', 'pkl'))}]  QA {m.get('qa_verdict')}\n            {'; '.join(m.get('steps') or [])}\nno run '{rid}' yet"
+    run = d.run(rid)
+    adm = run.admission()
+    m = read_json(d.metrics / "prepare.json", {})
+    dep = read_json(run.deploy / "latest.json", {})
+    info = dep.get("info") or {}
+    L = [f"==== partymimic: {d.name} / {rid} ====",
+         f"input     : {m.get('source')}  [{m.get('variant', m.get('origin', 'pkl'))}{', cropped' if m.get('cropped') else ''}]  QA {m.get('qa_verdict')}",
+         f"            {'; '.join(m.get('steps') or [])}",
+         f"training  : it {run.iteration()}  gate {'PASS' if run.done('gate_pass') else ('-' if not run.manifest() else 'n/a')}  train_cfg {run.manifest().get('train_cfg')}"]
+    if adm:
+        L.append(f"selection : final it{(adm.get('final') or {}).get('iteration')}   admission(offline): {adm.get('real_robot_admission')}   Sim2Sim {'PASS' if (adm.get('sim2sim') or {}).get('passed') else 'FAIL/none'}")
+    if dep:
+        g = (info.get("package_grade") or "?").upper()
+        L.append(f"package   : [{g}] {dep.get('zip')}\n            sha256 {dep.get('sha256')}  selfcheck={dep.get('selfcheck')}" + (f"\n            experimental because: {'; '.join(info.get('grade_reasons') or [])}" if g == "EXPERIMENTAL" else ""))
+    else:
+        L.append("package   : -")
+    L.append("note      : offline result only (Sim2Sim / selfcheck); no real-robot conclusion. The pipeline never connects to the robot.")
+    return "\n".join(L)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- commands
+def cmd_run(a):
+    from .native import discover
+    sel = discover(a.input, a.name, a.use)
+    a.name = sel["name"]
+    d = Dance(a.name)  # validates the name
+    tcfg = load_cfg("train", a.train_cfg)
+    rid, dev = resolve_run_id(a, tcfg)
+    stages = stage_list(a)
+    if a.foreground or "train" not in stages and set(stages) <= {"import", "select", "export", "package", "report"}:
+        return run_stages(a)
+    # detach: the (cheap, fail-fast) import runs here, everything else in tmux session pm1c-<name>-<run>
+    if "import" in stages:
+        from .native import import_native
+        meta = import_native(d, a.input, use=a.use, force=a.force_import)
+        say(f"[partymimic] import OK: {meta['source']}  ({meta.get('variant')}), QA {meta['qa_verdict']}")
+        for s in meta.get("steps") or []:
+            say("             -", s)
+        State(d, rid).set("import", variant=meta.get("variant"), qa=meta["qa_verdict"], steps=meta.get("steps"), npz_sha256=meta.get("npz_sha256"))
+        stages = [s for s in stages if s != "import"]
+    argv = ["run", a.input, "--name", a.name, "--use", a.use, "--train-cfg", a.train_cfg, "--run-id", rid, "--stages", ",".join(stages), "--procs", str(a.procs), "--foreground"]
+    for flag, v in (("--iters", a.iters), ("--gpu", a.gpu if a.gpu != "auto" else None), ("--num-envs", a.num_envs), ("--init-from", a.init_from)):
+        if v is not None:
+            argv += [flag, str(v)]
+    for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent),
+                     ("--no-quality", a.no_quality), ("--no-video", a.no_video)):
+        if on:
+            argv.append(flag)
+    sess = f"pm1c-{a.name}" + ("" if rid == tcfg["name"] else f"-{rid}")
+    if "partymimic" in tmux_windows(sess):
+        say(f"[partymimic] already running in tmux session {sess}: `tmux attach -t {sess}`")
+        return
+    (d.dir / "logs").mkdir(parents=True, exist_ok=True)
+    res = tmux_window(sess, "partymimic", f"{PM_ENV}; {REPO / 'partymimic.sh'} {' '.join(shell_quote(x) for x in argv)} 2>&1 | tee -a {d.dir}/logs/oneclick.stdout")
+    say(f"[partymimic] pipeline started in tmux session '{sess}' ({res}); run '{rid}'{' (EXPERIMENTAL: deviates from the validated default recipe)' if dev else ''}\n"
+        f"             follow: tmux attach -t {sess}   |   ./partymimic.sh status {a.name} --run-id {rid}   |   log: {d.dir}/logs/oneclick.stdout")
+
+
+def cmd_inspect(a):
+    from .native import discover
+    sel = discover(a.input, a.name, a.use)
+    print(json.dumps(dict(name=sel["name"], selected=sel["variant"], npz=str(sel["npz"]), padded=str(sel["padded"]), found=sel["found"]), indent=1, ensure_ascii=False))
+
+
+def cmd_status(a):
+    d = Dance(a.name)
+    if not d.dir.exists():
+        die(f"no results for '{a.name}' ({d.dir})")
+    idx = d.index()
+    rid = a.run_id or idx.get("default_run")
+    if not rid:
+        print(f"{d.name}: imported={'yes' if d.npz.exists() else 'no'}; no run yet")
+        return
+    st = read_json(d.pm / f"oneclick_{rid}.json", {}) or {}
+    print(summary(d, rid))
+    print("stages    : " + "  ".join(f"{s}{'✓' if s in st else '·'}" for s in STAGES))
+    from .cli import status_text
+    print(status_text(d.run(rid)))
+    if len(idx["runs"]) > 1:
+        print("runs:", ", ".join(idx["runs"]))
+
+
+def cmd_stages(a):
+    print("\n".join(f"{i + 1}. {s}" for i, s in enumerate(STAGES)))
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="partymimic.sh", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description="PartyMimic V2.1 一键流水线：Video2Robot 原生 NPZ → QA → 训练 → 选模 → ONNX → Sim2Sim → C++ 部署包（离线，不连接真机）",
+                                epilog="例:\n  ./partymimic.sh kun                              # 正式流程（robust_d_v1, 40000 轮），tmux 后台\n"
+                                       "  ./partymimic.sh /path/to/project --iters 6000     # 自定义轮数 → 实验包\n"
+                                       "  ./partymimic.sh kun --from sim2sim                # 分阶段（已有训练结果）\n  ./partymimic.sh status kun\n阶段: " + " → ".join(STAGES))
+    sub = p.add_subparsers(dest="cmd")
+
+    def add_run_opts(s):
+        s.add_argument("input", help="舞蹈名（数据集根目录下）| Video2Robot 项目目录 | partymimic/ 目录 | .npz 文件")
+        s.add_argument("--name", default=None, help="舞蹈名（默认=项目目录名）")
+        s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="有裁剪版时：auto=用裁剪版；raw=强制原始版")
+        s.add_argument("--force-import", action="store_true", help="重新导入原生 NPZ（默认：输入未变则跳过）")
+        s.add_argument("--train-cfg", default=FORMAL_TRAIN_CFG, help=f"训练配置（默认已验证的 {FORMAL_TRAIN_CFG}；其它 → 实验包）")
+        s.add_argument("--iters", type=int, default=None, help="总训练轮数（默认取配置 40000；其它值 → 实验包）")
+        s.add_argument("--run-id", default=None, help="run 名（默认：正式配方=robust_d_v1；偏离默认的自动命名 exp_*，不污染正式 run）")
+        s.add_argument("--resume", action="store_true", help="必须续训已有 run（不加时，已有 run 也会自动从 last.pt 续训）")
+        s.add_argument("--init-from", default=None, metavar="CKPT", help="模型复用（热启动）：.pt 文件或 <舞蹈>/<run>@<迭代>；→ 实验包")
+        g = s.add_mutually_exclusive_group()
+        g.add_argument("--stages", default=None, help="逗号分隔的阶段子集")
+        g.add_argument("--only", choices=STAGES, default=None)
+        s.add_argument("--from", dest="from_stage", choices=STAGES, default=None); s.add_argument("--to", dest="to_stage", choices=STAGES, default=None)
+        s.add_argument("--experimental", action="store_true", help="强制标记为实验包")
+        s.add_argument("--allow-unadmitted", action="store_true", help="准入未通过也出包（仅供离线检查，实验包 + UNADMITTED）")
+        s.add_argument("--no-gate", action="store_true", help="跳过 2000 轮短程闸门，直接训练全程（长/难动作的闸门可能过严；→ 实验包：闸门未通过）")
+        s.add_argument("--smoke", action="store_true", help="冒烟（100 轮，只验流程；实验包）")
+        s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
+        s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
+        s.add_argument("--no-quality", action="store_true", help="report 阶段跳过质量报告"); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
+        s.set_defaults(fn=cmd_run)
+    add_run_opts(sub.add_parser("run", help="运行流水线（默认子命令：./partymimic.sh <输入> 等价于 run <输入>）"))
+    s = sub.add_parser("inspect", help="只识别输入（原始/裁剪/padded），不导入"); s.add_argument("input"); s.add_argument("--name", default=None); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto"); s.set_defaults(fn=cmd_inspect)
+    s = sub.add_parser("status", help="状态与摘要"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.set_defaults(fn=cmd_status)
+    sub.add_parser("stages", help="列出阶段").set_defaults(fn=cmd_stages)
+    return p
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in ("run", "inspect", "status", "stages", "-h", "--help"):
+        argv = ["run", *argv]
+    p = build_parser()
+    a = p.parse_args(argv)
+    if not getattr(a, "fn", None):
+        p.print_help()
+        return
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
