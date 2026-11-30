@@ -22,6 +22,27 @@ with videos, the data-diversity analysis, the recipe ablation, the SuperMimic fu
 
 ![Mean held-out error against training compute](docs/static/hero.png)
 
+## 快速启动：Video2Robot 动作 → 训练 → Sim2Sim → C++ 部署包
+
+离线一键流水线（不连接真机）。`./partymimic.sh <Video2Robot 动作目录>` 自动识别原始 / 裁剪 / padded 数据，依次完成 导入+QA → 训练（默认 `robust_d_v1`、40000 轮、自适应闸门）→ 选模 → ONNX → Sim2Sim → 打包 → 独立验证；默认 tmux 后台运行、自动续训、全程无人工交互。
+
+```bash
+./partymimic.sh /home/unitree/motion_datasets/video/kun     # 启动（也可只写舞蹈名 kun；动作目录 = 含 partymimic/ 的项目目录或 partymimic/ 本身）
+./partymimic.sh status kun                                  # 查看进度（摘要、训练轮次、评估、准入、包路径）
+tmux attach -t pm1c-kun                                     # 进入后台会话（Ctrl-b d 退出，不影响运行）
+./partymimic.sh logs kun -f                                 # 跟随流水线日志；--which train|train_csv|post|package 看训练/选模/打包日志
+./partymimic.sh stop kun                                    # 暂停（保留 last.pt）
+./partymimic.sh kun                                         # 恢复：重新执行同一条命令，自动从 last.pt 续训，已完成阶段不重做
+./partymimic.sh kun --iters 60000                           # 指定训练轮数（≠40000 → 实验包，独立 run 名 exp_i60000）
+./partymimic.sh validate kun                                # 单独跑详细评估（统一指标，独立工况，CPU，不影响准入）
+./partymimic.sh postprocess kun --profile conservative      # 单独动作后处理（可选；只写新文件，默认训练不使用）
+./partymimic.sh kun --postprocess conservative              # 用后处理参考训练（→ 实验 run，包为 EXPERIMENTAL）
+./partymimic.sh repack kun                                  # 不重训不重评，重新打包最终模型
+./partymimic.sh kun --from sim2sim                          # 分阶段（--from/--to/--only/--stages）：import train select export sim2sim package report
+./partymimic.sh register kun && ./partymimic.sh bundle shuo_ai_ni diy kun   # 多舞蹈包：先登记已准入模型，再合并（新增舞蹈只改 config.yaml + assets，不重编译）
+```
+产物都在 `results/<舞蹈>/`（git 忽略）：部署包 `results/<舞蹈>/runs/<run>/deploy/*.zip`（正式包 / `_EXPERIMENTAL` 实验包，见下）、选模与 Sim2Sim 报告 `reports/SELECTION_REPORT.md`、独立验证 `reports/UNIFIED_EVAL.md`。训练约 1.5 小时（RTX 4090，36.9 s 舞蹈）。**离线结论不等于真机结论。**
+
 ## Results on held-out motions
 
 Body position error (mm, lower is better), scored by the
@@ -298,7 +319,7 @@ Widening the kernels from 0.35 to 0.6 keeps the five-set mean within noise and r
 and other unseen perturbations ([page: Sim2real](docs/index.html#sim2real)). The shipped checkpoints use the
 project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 
-## Pipeline V2.3：原生 NPZ → 训练 → Sim2Sim → C++ 部署包（`./partymimic.sh`）
+## Pipeline V2.4：原生 NPZ → 训练 → Sim2Sim → C++ 部署包（`./partymimic.sh`）
 
 在方法代码之上的工程流水线。**全程离线，不会连接真机**；控制律、保护机制、遥控器操作（F1+F3 / L1+A / 双击 START / L2+B）均未改。
 代码在 `pipeline/pmpipe/`（`oneclick.py` = 一键入口，其余为 `./pm` 的各阶段实现），Sim2Sim 控制链在 `pipeline/sim2sim/`，C++ 部署框架在 `deploy/partymimic_cpp/`。
@@ -312,10 +333,11 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 ./partymimic.sh kun --from sim2sim          # 分阶段：--from/--to/--only/--stages a,b；阶段 = import train select export sim2sim package report
 ./partymimic.sh kun --init-from checkpoints/g1_mlp.pt   # 模型复用（热启动）：.pt 或 <舞蹈>/<run>@<迭代>（→ 实验包）
 ./partymimic.sh kun --smoke                 # 冒烟（100 轮，只验流程，实验包）
+./partymimic.sh kun --no-validate           # report 阶段不跑统一独立验证；--quality 另出动作质量/四宫格回放报告（默认不做，与 validate 重叠）
 ./partymimic.sh kun --no-gate               # 跳过短程闸门（闸门失败时默认停训并提示此选项；→ 实验包）
 ```
 输入 = 数据集根目录（`/home/unitree/motion_datasets/video`，`PM_DATASETS` 可改）下的舞蹈名 | Video2Robot 项目目录 | `partymimic/` 目录 | `.npz` 文件。
-**断点续训/复用**：每个阶段都是幂等的——重复执行同一命令时，已完成的阶段（导入、训练、评估、硬复评、导出、Sim2Sim）直接复用结果，训练从 `last.pt` 续训；`--iters` 调大即延长训练；`./pm stop <名>` 优雅停止。
+**断点续训/复用**：每个阶段都是幂等的——重复执行同一命令时，已完成的阶段（导入、训练、评估、硬复评、导出、Sim2Sim）直接复用结果，训练从 `last.pt` 续训；`--iters` 调大即延长训练；`./partymimic.sh stop <名>` 优雅停止。
 
 ### 原生 NPZ 输入（Video2Robot `./video2robot.sh <视频>` 的输出）
 ```

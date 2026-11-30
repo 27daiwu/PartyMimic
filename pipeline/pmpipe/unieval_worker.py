@@ -1,7 +1,7 @@
-"""Worker of `pmpipe.unieval` (runs in the sim2real py3.10 venv, CPU only): closed-loop rollouts of the unified independent validation, one process pool.
+"""Worker of `pmpipe.unieval` (runs in the main .venv, CPU only): closed-loop rollouts of the unified independent validation, one process pool.
 
-usage (called by `./pm validate`, not by hand): S2R_PY unieval_worker.py --jobs jobs.json --out runs.json [--procs 16]
-The ONLY sim2real-dependent function is fresh_sim_model() (Sim2Sim moves to the main venv in V2.3: swap it there).
+usage (called by `./pm validate`, not by hand): python unieval_worker.py --jobs jobs.json --out runs.json [--procs 16]
+fresh_sim_model() builds the repo-owned G1 model (pipeline/sim2sim/g1_robot.py); nothing outside the repository is used.
 Same deployment control chain as the admission Sim2Sim (pipeline/sim2sim: ONNX stack, authority ramp, C++ guard semantics, 200 Hz PD, effort clip, delay) - reused unchanged.
 """
 import os

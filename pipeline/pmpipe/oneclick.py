@@ -189,7 +189,7 @@ def run_stages(a):
         st.set("package", zip=dep.get("zip"), grade=(dep.get("info") or {}).get("package_grade"), sha256=dep.get("sha256"))
     if "report" in stages:
         need(log, call_pm(log, "analyze", d.name, *common), "report")
-        if not a.no_quality:
+        if a.quality:   # V2.4: the closed-loop quality report overlaps `validate` (same CPU rollouts, more files): opt-in
             rc = call_pm(log, "quality", d.name, *common, *(["--no-video"] if a.no_video else []))
             if rc:
                 say("[partymimic] WARNING: quality report failed (admission / package are unaffected)")
@@ -258,7 +258,7 @@ def cmd_run(a):
     if (a.postprocess is not None or a.pp_steps) and a.pp_root_mode != "xyz":
         argv += ["--pp-root-mode", a.pp_root_mode]
     for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent),
-                     ("--no-quality", a.no_quality), ("--no-video", a.no_video), ("--no-validate", a.no_validate)):
+                     ("--quality", a.quality), ("--no-video", a.no_video), ("--no-validate", a.no_validate)):
         if on:
             argv.append(flag)
     sess = f"pm1c-{a.name}" + ("" if rid == tcfg["name"] else f"-{rid}")
@@ -286,6 +286,64 @@ def cmd_register(a):
 def cmd_bundle(a):
     args = ["bundle", *a.names] + (["--out", a.out] if a.out else []) + (["--pkg-name", a.pkg_name] if a.pkg_name else []) + (["--experimental"] if a.experimental else []) + (["--allow-unadmitted"] if a.allow_unadmitted else [])
     sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), *args))
+
+
+def _resolve_rid(a) -> tuple[Dance, str]:
+    d = Dance(a.name)
+    if not d.dir.exists():
+        die(f"no results for '{a.name}' ({d.dir})")
+    rid = a.run_id or d.index().get("default_run")
+    if not rid:
+        die(f"dance '{a.name}' has no run yet")
+    return d, rid
+
+
+def _sessions(name: str, rid: str) -> list[str]:
+    from .core import tmux
+    out = tmux("list-sessions", "-F", "#S").stdout.split()
+    tcfg = load_cfg("train", FORMAL_TRAIN_CFG)
+    one = f"pm1c-{name}" + ("" if rid == tcfg["name"] else f"-{rid}")
+    return [x for x in out if x in (one, f"pm-{name}" + ("" if rid == tcfg["name"] else f"-{rid}"))]
+
+
+def cmd_stop(a):
+    """Pause: stop the one-click session + trainer (last.pt is the resume point; re-run the same ./partymimic.sh command to resume)."""
+    from .core import tmux
+    d, rid = _resolve_rid(a)
+    for x in _sessions(d.name, rid):
+        if x.startswith("pm1c-"):
+            tmux("kill-session", "-t", x)
+    rc = call_pm(Logger(d.dir / "logs" / "oneclick.log"), "stop", d.name, "--run-id", rid)
+    for x in _sessions(d.name, rid):
+        tmux("kill-session", "-t", x)
+    say(f"[partymimic] stopped {d.name}/{rid}. Resume: re-run the same command (e.g. ./partymimic.sh {d.name}); training continues from last.pt (saved every 1000 iterations).")
+    sys.exit(rc)
+
+
+def cmd_logs(a):
+    d, rid = _resolve_rid(a)
+    f = {"pipeline": d.dir / "logs" / "oneclick.stdout", "train": d.run(rid).logs / "supervisor.log", "train_csv": d.run(rid).train / "train_log.csv",
+         "post": d.run(rid).logs / "post.log", "package": d.run(rid).logs / "package.log"}[a.which]
+    if not f.exists():
+        die(f"{f} does not exist yet")
+    os.execvp("tail", ["tail", *(["-f"] if a.follow else []), "-n", str(a.lines), str(f)])
+
+
+def cmd_validate(a):
+    d, rid = _resolve_rid(a)
+    args = ["validate", d.name, "--run-id", rid, "--procs", str(a.procs)] + (["--strict"] if a.strict else []) + (["--conds", a.conds] if a.conds else []) + (["--it", str(a.it)] if a.it else [])
+    sys.exit(call_pm(Logger(d.dir / "logs" / "oneclick.log"), *args))
+
+
+def cmd_postprocess(a):
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "postprocess", *a.rest))
+
+
+def cmd_repack(a):
+    """Re-package the final model of a run (no retraining / re-evaluation). Formal / experimental grade is re-derived from the run."""
+    d, rid = _resolve_rid(a)
+    args = ["package", d.name, "--run-id", rid, "--deploy-cfg", FORMAL_DEPLOY_CFG] + (["--experimental"] if a.experimental else [])
+    sys.exit(call_pm(Logger(d.dir / "logs" / "oneclick.log"), *args))
 
 
 def cmd_models(a):
@@ -322,7 +380,7 @@ def cmd_stages(a):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="partymimic.sh", formatter_class=argparse.RawDescriptionHelpFormatter,
-                                description="PartyMimic V2.1 一键流水线：Video2Robot 原生 NPZ → QA → 训练 → 选模 → ONNX → Sim2Sim → C++ 部署包（离线，不连接真机）",
+                                description="PartyMimic V2.4 一键流水线：Video2Robot 原生 NPZ → QA → 训练 → 选模 → ONNX → Sim2Sim → C++ 部署包（离线，不连接真机）",
                                 epilog="例:\n  ./partymimic.sh kun                              # 正式流程（robust_d_v1, 40000 轮），tmux 后台\n"
                                        "  ./partymimic.sh /path/to/project --iters 6000     # 自定义轮数 → 实验包\n"
                                        "  ./partymimic.sh kun --from sim2sim                # 分阶段（已有训练结果）\n  ./partymimic.sh status kun\n阶段: " + " → ".join(STAGES))
@@ -349,7 +407,7 @@ def build_parser():
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
         s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
         PPC.add_flags(s)  # V2.4: --postprocess [PROFILE] / --pp-steps / --pp-root-mode (opt-in, default OFF; EXPERIMENTAL run)
-        s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--no-quality", action="store_true", help="report 阶段跳过质量报告"); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
+        s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--quality", action="store_true", help="report 阶段另外生成动作质量/四宫格回放报告（./pm quality；与 validate 的闭环有重叠，默认不做）"); s.add_argument("--no-quality", action="store_true", help=argparse.SUPPRESS); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
         s.set_defaults(fn=cmd_run)
     add_run_opts(sub.add_parser("run", help="运行流水线（默认子命令：./partymimic.sh <输入> 等价于 run <输入>）"))
     s = sub.add_parser("inspect", help="只识别输入（原始/裁剪/padded），不导入"); s.add_argument("input"); s.add_argument("--name", default=None); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto"); s.set_defaults(fn=cmd_inspect)
@@ -360,13 +418,22 @@ def build_parser():
     s = sub.add_parser("bundle", help="已登记模型 -> 一个多舞蹈部署包（name 或 name:F1+X；第一个=默认 F1+F3）；加舞蹈无需重编译"); s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None)
     s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.set_defaults(fn=cmd_bundle)
     sub.add_parser("models", help="列出模型注册表").set_defaults(fn=cmd_models)
+    s = sub.add_parser("stop", help="暂停（停训并保留 last.pt；恢复 = 重新执行原命令）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.set_defaults(fn=cmd_stop)
+    s = sub.add_parser("logs", help="查看日志（默认流水线日志；-f 跟随）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("--which", choices=["pipeline", "train", "train_csv", "post", "package"], default="pipeline"); s.add_argument("-n", "--lines", type=int, default=40); s.set_defaults(fn=cmd_logs)
+    s = sub.add_parser("validate", help="独立详细评估（统一指标，独立工况，CPU；不影响准入）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.add_argument("--procs", type=int, default=16)
+    s.add_argument("--strict", action="store_true"); s.add_argument("--conds", default=None); s.add_argument("--it", type=int, default=None); s.set_defaults(fn=cmd_validate)
+    s = sub.add_parser("postprocess", help="独立动作后处理（可选，默认不影响训练；参数同 ./pm postprocess）", add_help=False); s.add_argument("rest", nargs=argparse.REMAINDER); s.set_defaults(fn=cmd_postprocess)
+    s = sub.add_parser("repack", help="重新打包已有 run 的最终模型（不重训、不重评）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.add_argument("--experimental", action="store_true"); s.set_defaults(fn=cmd_repack)
     return p
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "-h", "--help"):
+    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "stop", "logs", "validate", "postprocess", "repack", "-h", "--help"):
         argv = ["run", *argv]
+    if argv and argv[0] == "postprocess":   # pass everything (incl. leading options) straight to `./pm postprocess`
+        sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "postprocess", *argv[1:]))
     p = build_parser()
     a = p.parse_args(argv)
     if not getattr(a, "fn", None):

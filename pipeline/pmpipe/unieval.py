@@ -1,7 +1,7 @@
 """V2.2 unified, independent closed-loop validation (`./pm validate <dance>`): fidelity / stability / foot penetration / foot slip / root drift / torque saturation / guard
 share in ONE report, on a condition + start + seed set that differs from the admission Sim2Sim (configs/eval/unified_v1.yaml).
 
-REPORT-ONLY by default: it never changes pm/admission.json and is not a packaging gate (see README "统一验证"). Rollouts run in the sim2real py3.10 venv (CPU) through
+REPORT-ONLY by default: it never changes pm/admission.json and is not a packaging gate (see README "统一验证"). Rollouts run in the main .venv (CPU) through
 `unieval_worker.py`; everything in THIS module is numpy-only (aggregation, pass/fail, report), so it is unit-testable without MuJoCo / data.
 
 Metric definitions (also printed in the report):
@@ -218,7 +218,7 @@ def gpu_crosscheck(run, it: int, by_c: dict, env: list[str]) -> dict | None:
     cpu = lambda c: by_c[c]["pen_clear_max_mm"]["worst"] if by_c.get(c) and by_c[c].get("pen_clear_max_mm") else None
     out = dict(gpu_nominal_foot_pen_max_mm=(d.get("conditions", {}).get("nominal") or {}).get("foot_pen_max_mm"), gpu_hard_scores_pen_max_mm=(d.get("scores") or {}).get("pen_max_mm"),
                cpu_nominal_pen_max_mm=cpu("nominal"), cpu_envelope_pen_max_mm=max([x for x in (cpu(c) for c in env) if x is not None] or [None]) if env else None,
-               note="GPU = mjlab-warp evaluator (geometric capsule clearance, soft contact of its own MJCF); CPU = stock sim2real MJCF in MuJoCo. Same definition, different contact model: expect a constant factor, not equality")
+               note="GPU = mjlab-warp evaluator (geometric capsule clearance, soft contact of its own MJCF); CPU = the repo-owned G1 MJCF (assets/g1) in MuJoCo. Same definition, different contact model: expect a constant factor, not equality")
     if out["gpu_nominal_foot_pen_max_mm"] and out["cpu_nominal_pen_max_mm"]:
         out["gpu_over_cpu_nominal"] = round(out["gpu_nominal_foot_pen_max_mm"] / out["cpu_nominal_pen_max_mm"], 2)
     return out
@@ -229,7 +229,7 @@ def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: st
     Never touches pm/admission.json. Needs `./pm sim2sim` (or at least `./pm export`) to have produced final/assets/it<N>."""
     import subprocess
     import sys
-    from .core import REPO, S2R_PY, Logger, die, load_cfg, now, sha256, write_json
+    from .core import REPO, PY, Logger, die, load_cfg, now, sha256, write_json
     log = log or Logger(run.logs / "unified.log")
     cfg = load_cfg("eval", cfg_name)
     fin = run.admission().get("final") or {}
@@ -249,7 +249,7 @@ def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: st
     jf.write_text(json.dumps(jobs, default=float))
     log(f"unified validation: {len(jobs)} runs ({len(cs)} conditions), it{it}, procs {procs}")
     env = {**__import__("os").environ, "PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}
-    r = subprocess.run([S2R_PY, str(REPO / "pipeline/pmpipe/unieval_worker.py"), "--jobs", str(jf), "--out", str(rf), "--procs", str(procs)], env=env, capture_output=True, text=True)
+    r = subprocess.run([PY, str(REPO / "pipeline/pmpipe/unieval_worker.py"), "--jobs", str(jf), "--out", str(rf), "--procs", str(procs)], env=env, capture_output=True, text=True)
     (out / "worker.log").write_text(r.stdout + r.stderr[-4000:])
     if r.returncode or not rf.exists():
         die(f"unified validation worker failed (rc={r.returncode}); see {out / 'worker.log'}", 3)
