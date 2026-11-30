@@ -114,7 +114,7 @@ def resolve(profile: str | None = None, steps: str | None = None, **over) -> Pla
 
 
 def default_tag(plan: Plan) -> str:
-    base = plan.profile if plan.profile != "custom" else "-".join(plan.steps)
+    base = plan.profile if plan.profile != "custom" else "steps-" + "-".join(plan.steps)  # never collides with a profile name
     if "root" in plan.steps and "slip" not in plan.steps and plan.root_mode != "xyz":
         base += f"-{plan.root_mode}"  # root xy / repair / pin-ik must not collide with root xyz
     return base
