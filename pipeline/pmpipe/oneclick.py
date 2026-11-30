@@ -3,7 +3,7 @@
 A thin orchestrator over the existing `./pm` commands (no new algorithm, no change of training recipe / control law / protections / remote-control operation):
 
   import   native NPZ detection (raw / crop / padded, no re-crop / resample / re-pad) + kinematic QA            (pmpipe.native, `pm prepare`)
-  train    robust_d_v1: 2000-iteration short-run gate -> full training -> periodic evaluation                      (`pm run --stop-after eval`)
+  train    robust_d_v1: adaptive short-run gate (graded survival + error trend) -> full training -> periodic evaluation                      (`pm run --stop-after eval`)
   select   hard re-evaluation + balance-first checkpoint selection                                              (`pm eval --select`)
   export   ONNX + PyTorch parity + deploy assets                                                                  (`pm export`)
   sim2sim  deployment-chain Sim2Sim (15 conditions x 24 initial states) -> offline admission                      (`pm sim2sim`)
@@ -145,7 +145,7 @@ def run_stages(a):
         args += (["--smoke"] if a.smoke else []) + (["--allow-concurrent"] if a.allow_concurrent else []) + (["--no-gate"] if a.no_gate else [])
         rc = call_pm(log, *args)
         if rc == 9:
-            die(f"the 2000-iteration short-run gate FAILED (see {d.run(rid).reports / 'SHORT_RUN_GATE.md'}): training was stopped on purpose. Hard / long motions may need more than 2000 iterations to survive the nominal case;"
+            die(f"the adaptive short-run gate FAILED (see {d.run(rid).reports / 'SHORT_RUN_GATE.md'}): training was stopped on purpose. Hard / long motions may need more than 2000 iterations to survive the nominal case;"
                 f" to train anyway re-run with --no-gate (the package is then EXPERIMENTAL: gate not passed)", 9)
         need(log, rc, "train")
         run = d.run(rid)
@@ -185,6 +185,10 @@ def run_stages(a):
             rc = call_pm(log, "quality", d.name, *common, *(["--no-video"] if a.no_video else []))
             if rc:
                 say("[partymimic] WARNING: quality report failed (admission / package are unaffected)")
+        if not a.no_validate:   # V2.2: report-only unified independent validation (CPU); a failure only warns, admission / package are unaffected
+            rc = call_pm(log, "validate", d.name, *common, "--procs", a.procs)
+            if rc:
+                say("[partymimic] WARNING: unified validation failed (admission / package are unaffected)")
         st.set("report", ok=True)
     print(summary(d, rid))
 
@@ -238,7 +242,7 @@ def cmd_run(a):
         if v is not None:
             argv += [flag, str(v)]
     for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent),
-                     ("--no-quality", a.no_quality), ("--no-video", a.no_video)):
+                     ("--no-quality", a.no_quality), ("--no-video", a.no_video), ("--no-validate", a.no_validate)):
         if on:
             argv.append(flag)
     sess = f"pm1c-{a.name}" + ("" if rid == tcfg["name"] else f"-{rid}")
@@ -303,11 +307,11 @@ def build_parser():
         s.add_argument("--from", dest="from_stage", choices=STAGES, default=None); s.add_argument("--to", dest="to_stage", choices=STAGES, default=None)
         s.add_argument("--experimental", action="store_true", help="强制标记为实验包")
         s.add_argument("--allow-unadmitted", action="store_true", help="准入未通过也出包（仅供离线检查，实验包 + UNADMITTED）")
-        s.add_argument("--no-gate", action="store_true", help="跳过 2000 轮短程闸门，直接训练全程（长/难动作的闸门可能过严；→ 实验包：闸门未通过）")
+        s.add_argument("--no-gate", action="store_true", help="跳过短程闸门，直接训练全程（→ 实验包：闸门未通过）")
         s.add_argument("--smoke", action="store_true", help="冒烟（100 轮，只验流程；实验包）")
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
         s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
-        s.add_argument("--no-quality", action="store_true", help="report 阶段跳过质量报告"); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
+        s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--no-quality", action="store_true", help="report 阶段跳过质量报告"); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
         s.set_defaults(fn=cmd_run)
     add_run_opts(sub.add_parser("run", help="运行流水线（默认子命令：./partymimic.sh <输入> 等价于 run <输入>）"))
     s = sub.add_parser("inspect", help="只识别输入（原始/裁剪/padded），不导入"); s.add_argument("input"); s.add_argument("--name", default=None); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto"); s.set_defaults(fn=cmd_inspect)

@@ -424,6 +424,21 @@ def cmd_quality(a):
     print(f"[pm] quality report: {out['report']}\n     quad replay video: {out['video']}\n     models: {out['models']}")
 
 
+def cmd_validate(a):
+    """V2.2: unified independent validation of the final model (report only; never changes the admission): reports/UNIFIED_EVAL.md."""
+    from . import unieval
+    d = _dance(a)
+    run = d.run(getattr(a, "run_id", None))
+    if a.it and not (run.final / f"assets/it{a.it:06d}/policy.onnx").exists():
+        from .post import export_model
+        export_model(run, a.it, _eval_cfg(a, run), _deploy_cfg(a, run), Logger(run.logs / "post.log"))
+    res = unieval.validate(run, cfg_name=a.cfg, it=a.it, conds=a.conds, n_ref=a.n_ref, n_real=a.n_real, procs=a.procs, traces=a.traces)
+    v = res.get("verdict") or {}
+    print(f"[pm] unified validation: {run.reports / 'UNIFIED_EVAL.md'}\n     {res['by_group']['all']['n']} runs; existing survival gates (independent set): "
+          f"{'PASS' if v.get('existing_gates_pass') else 'FAIL'}; 5 mm penetration guard: {'PASS' if v.get('penetration_guard_pass') else 'FAIL'}; (report only: admission unchanged)")
+    sys.exit(1 if (getattr(a, "strict", False) and not v.get("existing_gates_pass")) else 0)
+
+
 def cmd_replay(a):
     """quad-panel replay video only (rollouts are produced if missing)."""
     from .post import export_model
@@ -590,27 +605,44 @@ def cmd_run(a):
     pre = _find_run(a)  # existing run (if any) decides whether a gate is still pending
     gate_pending = not (a.no_gate or a.smoke or target0 <= gate_it or (pre is not None and pre.done("gate_pass")))
     if gate_pending:
-        log("V1.5 staged training: stage 1 trains to the gate iteration only", gate_it=gate_it, full_target=target0)
+        # ---- V2.2 adaptive gate: observation points = the periodic-evaluation iterations (default 2000 grid, no eval-config change). A point that does not pass is NOT a fail by
+        # itself: while the graded signals (survived fraction of the dance, tracking error on the alive frames) are improving the run is extended by one more `every` iterations,
+        # up to a cap that grows with the dance length. Numeric / reward-hack failures, collapse, or no improving trend (patience) still stop the run. See gate_decide().
+        every = int(ecfg0.get("periodic", {}).get("every", 2000))
+        dance_s = _dance_seconds(d)
+        cap_it = min(gate_cap_iterations(dance_s, every), target0)
+        points = [it for it in range(gate_it, cap_it + 1, every)] or [gate_it]
+        log("V2.2 adaptive short-run gate", points=points, cap_it=cap_it, dance_s=round(dance_s, 1), full_target=target0)
         a_train.marker = "gate_stage_done"
-        it_pre = pre.iteration() if pre is not None else 0
-        if it_pre >= gate_it and (pre.train / f"ckpt_{gate_it:06d}.pt").exists():
-            run = pre  # stage 1 was already done earlier (e.g. an interrupted pipeline): go straight to the gate
-            run.mk(); run.mark("gate_stage_done") if not run.done("gate_stage_done") else None
-        else:
-            run = start_training(a_train, gate_it, resume=it_pre > 0)
-            run.mark("gate_stage_started")
-            _wait_stage(run, d, "gate_stage_done", log)
-        # stage-1 trainer is finished: free its tmux window (a lingering window would make stage 2 think training is "already running")
-        s1 = live_session(run)
-        if s1 and "train" in tmux_windows(s1):
-            tmux_kill_window(s1, "train")
-        ok, why = _gate_on_checkpoint(run, d, gate_it, log)
-        (run.reports / "SHORT_RUN_GATE.md").write_text(why)
-        if not ok:
-            run.mark("gate_fail"); log("short-run gate FAIL -> training NOT continued (stays at it%d). see reports/SHORT_RUN_GATE.md" % gate_it)
+        run, prev, table, verdict = pre, [], [], "CONTINUE"
+        for it in points:
+            it_pre = run.iteration() if run is not None else 0
+            if run is not None and it_pre >= it and (run.train / f"ckpt_{it:06d}.pt").exists():
+                run.mk()  # this stage was already trained earlier (interrupted pipeline): only the decision is recomputed
+            else:
+                if run is not None and run.marker("gate_stage_done").exists():
+                    run.marker("gate_stage_done").unlink()
+                run = start_training(a_train, it, resume=it_pre > 0)
+                run.mark("gate_stage_started")
+                _wait_stage(run, d, "gate_stage_done", log)
+            # the stage trainer is finished: free its tmux window (a lingering window would make the next stage think training is "already running")
+            s1 = live_session(run)
+            if s1 and "train" in tmux_windows(s1):
+                tmux_kill_window(s1, "train")
+            verdict, why, m, ev = _gate_on_checkpoint(run, d, it, cap_it, prev, log)
+            table.append((it, verdict, why, m))
+            (run.reports / "SHORT_RUN_GATE.md").write_text(format_gate_report(table, cap_it, dance_s))
+            log(f"gate it{it}: {verdict}", reasons=why)
+            if verdict != "CONTINUE":
+                break
+            prev.append((it, ev, bool((m.get("progress") or {}).get("ok"))))
+        if verdict != "PASS":
+            if verdict == "CONTINUE":  # the cap was reached without a decision (cannot happen with gate_decide's cap rule; kept as a safety net)
+                verdict = "FAIL"
+            run.mark("gate_fail"); log("short-run gate FAIL -> training NOT continued (stays at it%d). see reports/SHORT_RUN_GATE.md" % run.iteration())
             cmd_stop(argparse.Namespace(dance=a.dance, run_id=run.id))
-            die(f"short-run gate failed at it{gate_it}: no further iterations are spent before the cause is understood", 9)
-        run.mark("gate_pass"); log("short-run gate PASS -> auto-continue to full target", gate_it=gate_it, target=target0)
+            die(f"short-run gate failed at it{table[-1][0]}: no further iterations are spent before the cause is understood", 9)
+        run.mark("gate_pass"); log("short-run gate PASS -> auto-continue to full target", gate_it=table[-1][0], target=target0)
         a_train.marker = None
         run = start_training(a_train, target0, resume=True)
     else:
@@ -704,9 +736,10 @@ def _wait_stage(run: Run, d: Dance, marker: str, log, poll: int = 20):
     log("stage 1 finished", it=run.iteration())
 
 
-def _gate_on_checkpoint(run: Run, d: Dance, gate_it: int, log, timeout_s: int = 3 * 3600) -> tuple[bool, str]:
-    """Wait for the (daemon's) evaluation of ckpt_<gate_it> + baseline, then apply short_gate(). Missing evaluation => run it here; never default to PASS."""
-    need = [run.eval / "ckpt_000000.json", run.eval / f"ckpt_{gate_it:06d}.json"]
+def _gate_on_checkpoint(run: Run, d: Dance, it: int, cap_it: int, prev: list, log, timeout_s: int = 3 * 3600) -> tuple[str, list, dict, dict]:
+    """Wait for the (daemon's) evaluation of ckpt_<it> + baseline, then apply gate_decide(). Missing evaluation => run it here; never default to PASS.
+    Returns (verdict PASS|CONTINUE|FAIL, reasons, metrics, evaluation json)."""
+    need = [run.eval / "ckpt_000000.json", run.eval / f"ckpt_{it:06d}.json"]
     t0 = time.time()
     while not all(p.exists() for p in need):
         sess = live_session(run)
@@ -714,12 +747,126 @@ def _gate_on_checkpoint(run: Run, d: Dance, gate_it: int, log, timeout_s: int = 
             log("eval daemon not running: evaluating the gate checkpoint here")
             sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env={"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})
             if not all(p.exists() for p in need):
-                return False, f"# 短程闸门 it{gate_it}: **FAIL**（评估结果缺失，按失败处理，不继续训练）\n"
+                return "FAIL", ["evaluation result missing: treated as FAIL"], {}, {}
             break
         if time.time() - t0 > timeout_s:
-            return False, f"# 短程闸门 it{gate_it}: **FAIL**（等待评估超时 {timeout_s}s，按失败处理）\n"
+            return "FAIL", [f"waiting for the evaluation timed out ({timeout_s}s): treated as FAIL"], {}, {}
         time.sleep(20)
-    return short_gate(run, gate_it)
+    e0, e1 = read_json(run.eval / "ckpt_000000.json"), read_json(run.eval / f"ckpt_{it:06d}.json")
+    rows = [r for r in run.train_rows() if int(float(r["iteration"])) <= it]
+    verdict, why, m = gate_decide(it, e1, e0, prev, rows, cap_it)
+    return verdict, why, m, e1
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- V2.2 adaptive short-run gate (pure functions)
+# Thresholds are dance-independent (fractions of the dance, relative errors); chosen on the 4 admitted dances' histories + negatives, see the V2.2 gate study.
+GATE = dict(
+    pass_combined_gain=5.0,   # legacy criteria (unchanged): combined >= baseline + 5, robust survival >= baseline - 0.02, balance >= baseline, nominal MPJPE <= baseline, ...
+    pass_robust_slack=0.02,
+    sim_rew_max=1.2,          # no-reward-hack check (unchanged)
+    collapse_drop=0.25,       # immediate FAIL: nominal survived fraction > 0.25 below the pretrained baseline (divergence / wrong data)
+    prog_frac=0.10,           # CONTINUE: >= 10 % of the headroom (1 - baseline survived fraction) closed vs the baseline ...
+    prog_err=0.10,            # ... or the tracking error on the alive frames >= 10 % lower than the baseline's (survived fraction not lower)
+    prog_step_frac=0.02,      # later points compare with the PREVIOUS point: +0.02 survived fraction ...
+    prog_step_err=0.03,       # ... or 3 % lower error
+    patience=2,               # consecutive observation points without progress => FAIL
+    sec_per_cap_unit=20.0,    # cap = every * (1 + ceil(dance_seconds / 20)) iterations
+)
+
+
+def gate_cap_iterations(dance_s: float, every: int = 2000, p: dict = GATE) -> int:
+    import math
+    return int(every * (1 + math.ceil(max(dance_s, 1.0) / p["sec_per_cap_unit"])))
+
+
+def _dance_seconds(d: Dance) -> float:
+    import numpy as np
+    with np.load(d.padded_npz, allow_pickle=True) as z:
+        return max(len(z["joint_pos"]) - 100, 1) / 50.0
+
+
+def _gate_nom(e: dict):
+    g = (e.get("graded") or {}).get("per_cond", {}).get("nominal")
+    return (g["frac_mean"], g.get("mpjpe_alive_mm")) if g else (None, None)
+
+
+def _gate_rob_frac(e: dict):
+    pc = (e.get("graded") or {}).get("per_cond") or {}
+    v = [r["frac_mean"] for k, r in pc.items() if k != "nominal"]
+    return sum(v) / len(v) if v else None
+
+
+def gate_progress(cur: dict, ref: dict, p: dict = GATE, vs_baseline: bool = True) -> tuple[bool, str, dict]:
+    """Did `cur` improve on `ref` (the baseline, or the previous observation point)? Graded survival and the tracking error on the frames before the first termination."""
+    fc, ec = _gate_nom(cur)
+    fr, er = _gate_nom(ref)
+    if fc is None or fr is None:
+        return False, "no graded signal", {}
+    d, why, ok = dict(frac=fc, frac_ref=fr, err=ec, err_ref=er, rob_frac=_gate_rob_frac(cur), rob_frac_ref=_gate_rob_frac(ref)), [], False
+    if vs_baseline:
+        if 1.0 - fr > 0.05:
+            r = (fc - fr) / (1.0 - fr)
+            d["frac_gain_of_headroom"] = r
+            if r >= p["prog_frac"]:
+                ok = True; why.append(f"survived fraction {fr:.2f}->{fc:.2f} (closed {r:.0%} of the headroom)")
+        if er and ec is not None and fc >= fr - 0.02:
+            d["err_gain"] = (er - ec) / er
+            if d["err_gain"] >= p["prog_err"]:
+                ok = True; why.append(f"tracking error on alive frames {er:.1f}->{ec:.1f} mm ({d['err_gain']:.0%} lower)")
+    else:
+        if fc - fr >= p["prog_step_frac"]:
+            ok = True; why.append(f"survived fraction {fr:.2f}->{fc:.2f}")
+        if er and ec is not None and fc >= fr - 0.02 and (er - ec) / er >= p["prog_step_err"]:
+            ok = True; why.append(f"alive-frame error {er:.1f}->{ec:.1f} mm")
+    return ok, "; ".join(why) or "no improvement", d
+
+
+def gate_decide(it: int, cur: dict, base: dict, prev: list, log_rows: list, cap_it: int, p: dict = GATE) -> tuple[str, list, dict]:
+    """Decision at observation iteration `it`: PASS (training continues to the full target), CONTINUE (one more observation window) or FAIL.
+    cur / base: evaluator JSONs of `it` and of the pretrained baseline; prev: [(it, eval json, progressed)] of the earlier points of this run; log_rows: train_log rows up to `it`."""
+    s, b = cur["scores"], base["scores"]
+    sane = all(all(v == v and abs(v) < 1e9 for v in (float(r[k]) for k in ("wm_loss", "pi_loss", "v_loss", "sim_rew"))) for r in log_rows) if log_rows else True
+    hack = bool(log_rows) and float(log_rows[-1]["sim_rew"]) >= p["sim_rew_max"]
+    fin_eval = all(v == v and abs(v) < 1e9 for v in s.values())
+    nomf, _ = _gate_nom(cur)
+    legacy = [("训练日志有限", sane), ("评估数值有限", fin_eval), ("nominal 存活 100%", cur["conditions"]["nominal"]["survival"] >= 1.0),
+              ("鲁棒存活 >= 基线-0.02", s["survival_robust"] >= b["survival_robust"] - p["pass_robust_slack"]),
+              ("综合分 >= 基线+5", s["combined"] >= b["combined"] + p["pass_combined_gain"]), ("平衡分 >= 基线", s["balance"] >= b["balance"]),
+              ("nominal MPJPE <= 基线", s["mpjpe_nominal_mm"] <= b["mpjpe_nominal_mm"]), ("sim_rew < 1.2 (无奖励漏洞)", not hack)]
+    m = dict(it=it, legacy=legacy, nominal_frac=nomf, cap_it=cap_it, combined=s["combined"], combined_base=b["combined"])
+    if not (sane and fin_eval) or hack:
+        return "FAIL", ["numerics / reward-hack sanity check failed (hard stop, no patience)"], m
+    if all(c for _, c in legacy):
+        return "PASS", ["all legacy criteria met"], m
+    bf, _ = _gate_nom(base)
+    if nomf is None or bf is None:
+        return "FAIL", ["legacy criteria not met and the evaluation JSONs carry no graded survival signal (pre-V2.2 evaluator): no extension possible"], m
+    if nomf < bf - p["collapse_drop"]:
+        return "FAIL", [f"collapse: nominal survived fraction {bf:.2f} -> {nomf:.2f} (more than {p['collapse_drop']} below the pretrained baseline)"], m
+    ref, vsb = (prev[-1][1], False) if prev else (base, True)
+    prog, why, dd = gate_progress(cur, ref, p, vs_baseline=vsb)
+    m["progress"] = dict(ok=prog, vs="baseline" if vsb else f"it{prev[-1][0]}", why=why, **dd)
+    if it >= cap_it:
+        return "FAIL", [f"not passed within the observation cap it{cap_it} ({'still improving' if prog else 'no improvement'})"], m
+    n_bad = 0 if prog else 1
+    for _, _, pr in reversed(prev):
+        if pr:
+            break
+        n_bad += 1
+    m["no_progress_points"] = n_bad
+    if not prog and n_bad >= p["patience"]:
+        return "FAIL", [f"no improving trend for {n_bad} consecutive observation points (patience {p['patience']})"], m
+    return "CONTINUE", [("improving: " if prog else "no improvement yet (patience): ") + why], m
+
+
+def format_gate_report(table: list, cap_it: int, dance_s: float) -> str:
+    last = table[-1][1]
+    L = [f"# 短程闸门（自适应，V2.2）{now()}: **{last}**", "", f"舞蹈 {dance_s:.1f} s；观察点 = 周期评估迭代；观察上限 it{cap_it}（随舞蹈长度增长）。PASS=旧闸门全部判据通过；CONTINUE=未通过但分级存活/跟踪误差在改善，再观察一个窗口；FAIL=数值异常/奖励漏洞/崩溃/连续无改善/到上限仍未通过。", "",
+         "| it | 结论 | 理由 | nominal 存活占比 | 综合分(基线) | 旧判据未过项 |", "|---|---|---|---|---|---|"]
+    for it, v, why, m in table:
+        nf = m.get("nominal_frac")
+        L.append(f"| {it} | **{v}** | {'; '.join(why)} | {'-' if nf is None else f'{nf:.2f}'} | {m.get('combined', float('nan')):.1f} ({m.get('combined_base', float('nan')):.1f}) | {', '.join(n for n, ok in m.get('legacy', []) if not ok) or '-'} |")
+    return "\n".join(L) + "\n"
 
 
 def short_gate(run: Run, it: int) -> tuple[bool, str]:
@@ -811,6 +958,10 @@ def build_parser():
     s.add_argument("--verify", action="store_true"); s.add_argument("--force", action="store_true"); s.add_argument("--keep", action="store_true", help="--verify: 保留临时重建目录")
     s = add("quality", cmd_quality, "动作质量分析 + 策略闭环回放(四宫格视频) + 模型对比 + 溯源 -> reports/quality/QUALITY_REPORT.md")
     s.add_argument("--its", nargs="*", default=None, help="要对比的迭代数（默认：筛选结果+平衡最高+综合最高，最多3个）"); s.add_argument("--n-perturb", type=int, default=8); s.add_argument("--procs", type=int, default=8); s.add_argument("--no-video", action="store_true")
+    s = add("validate", cmd_validate, "V2.2：统一独立验证（还原度/稳定性/穿透/滑移/根漂移/力矩饱和，独立工况集，CPU）→ reports/UNIFIED_EVAL.md；仅报告，不改准入")
+    s.add_argument("--it", type=int, default=None, help="验证的迭代（默认=准入最终模型）"); s.add_argument("--cfg", default="unified_v1"); s.add_argument("--conds", default="all", help="all | envelope | stress | 逗号分隔")
+    s.add_argument("--n-ref", type=int, default=None); s.add_argument("--n-real", type=int, default=None); s.add_argument("--procs", type=int, default=16); s.add_argument("--traces", action="store_true")
+    s.add_argument("--strict", action="store_true", help="既有存活门槛（独立集）未过时返回码 1（默认总是 0）"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("finetune", cmd_finetune, "V1.6：基于已训练 run 的完整状态(last.pt)在指定动作目录上微调（resume 式：保留优化器/EMA/迭代数；tmux+监督器+评估守护）")
     s.add_argument("--from-ckpt", default="40000", help="起点：迭代数 | ckpt_*.pt | last.pt 路径（自动解析到同迭代的完整状态文件）"); s.add_argument("--motion-dir", default=None, help="padded 动作目录（默认=原始 <舞蹈>_padded）")
     s.add_argument("--iters", type=int, required=True, help="追加迭代数（目标 = 起点迭代 + N）"); s.add_argument("--seed", type=int, default=0); s.add_argument("--lr", type=float, default=None, help="覆盖配方 --lr（默认不改）")

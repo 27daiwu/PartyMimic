@@ -312,7 +312,7 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 ./partymimic.sh kun --from sim2sim          # 分阶段：--from/--to/--only/--stages a,b；阶段 = import train select export sim2sim package report
 ./partymimic.sh kun --init-from checkpoints/g1_mlp.pt   # 模型复用（热启动）：.pt 或 <舞蹈>/<run>@<迭代>（→ 实验包）
 ./partymimic.sh kun --smoke                 # 冒烟（100 轮，只验流程，实验包）
-./partymimic.sh kun --no-gate               # 跳过 2000 轮短程闸门（长/难动作闸门可能过严；闸门失败时默认停训并提示此选项；→ 实验包）
+./partymimic.sh kun --no-gate               # 跳过短程闸门（闸门失败时默认停训并提示此选项；→ 实验包）
 ```
 输入 = 数据集根目录（`/home/unitree/motion_datasets/video`，`PM_DATASETS` 可改）下的舞蹈名 | Video2Robot 项目目录 | `partymimic/` 目录 | `.npz` 文件。
 **断点续训/复用**：每个阶段都是幂等的——重复执行同一命令时，已完成的阶段（导入、训练、评估、硬复评、导出、Sim2Sim）直接复用结果，训练从 `last.pt` 续训；`--iters` 调大即延长训练；`./pm stop <名>` 优雅停止。
@@ -329,12 +329,18 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 | 阶段 | 内容 | 对应 `./pm` |
 |---|---|---|
 | import | 原生 NPZ 识别 + QA | `prepare --source <npz/项目目录> [--use raw\|crop]` |
-| train | 默认 `robust_d_v1`；2000 轮短程闸门（失败即停）→ 全程训练 → 周期评估（tmux：train/eval/tensorboard） | `run --stop-after eval` |
+| train | 默认 `robust_d_v1`；自适应短程闸门（失败即停，见下）→ 全程训练 → 周期评估（tmux：train/eval/tensorboard） | `run --stop-after eval` |
 | select | 硬复评（独立种子、超分布工况）+ 平衡优先选模 | `eval --select` |
 | export | ONNX + 与 PyTorch 一致性校验 + 部署资产 | `export` |
 | sim2sim | 部署链闭环（15 工况 × 24 初态）→ 离线准入 | `sim2sim` |
 | package | C++ 部署包（准入 PASS 才出包） | `package` |
 | report | 训练分析 + 动作质量/闭环回放报告 | `analyze`、`quality` |
+
+### 统一独立验证（`./pm validate <舞蹈>`，V2.2）
+`./pm validate kun`（或 `./partymimic.sh` 的 report 阶段，`--no-validate` 关闭）对最终模型跑一套**独立于准入 Sim2Sim** 的闭环验证（CPU，部署链，18 个条件 × 16 个初态，约 6 分钟），输出 `reports/UNIFIED_EVAL.md` 与 `reports/unified/{unified_eval.json,runs.csv}`：还原度（XY/yaw 锚定 14-link MPJPE 与**单独的**全局轨迹误差）、稳定性（存活/完整播放/倾角）、足底穿透（200 Hz 每子步，最大/p99 + 归因）、足滑（接触点速度）、根漂移、力矩饱和、护栏改写占比。条件/初态/种子与准入集不同（配置 `pipeline/configs/eval/unified_v1.yaml`，含准入没有的质量/力矩上限/地面高度/编码器与 IMU 噪声轴）。**仅报告：不改变 `admission.json`，不是打包闸门**（`--strict` 只改变本命令的返回码）。阈值逐项标注来源：`existing`（仓库已有门槛）/ `proposed`（取自评估器分数标度，不是门槛）/ `report`。
+
+### 自适应短程闸门（V2.2）
+在周期评估点（2000、4000…）判定，不再只看 2000 轮时“nominal 全程存活”这一个悬崖：评估器额外记录首次失败时间（`graded` 块，评分不变），闸门依次判：数值非有限或 sim_rew≥1.2 → FAIL；旧判据全部满足 → PASS（好舞蹈与 V2.1 完全一致）；存活比例比预训练基线低 >0.25（崩溃）→ FAIL；否则只要存活比例或存活段跟踪误差有进展（相对基线/上一点）就 CONTINUE 到下一个评估点，连续 2 点无进展或达到上限 `every×(1+⌈舞蹈秒数/20⌉)` 轮仍未过 → FAIL。长舞蹈因此获得更长观察窗（kun 36.9 s：2000 轮 CONTINUE → 4000 轮 PASS；V2.1 时在 2000 轮被误判）。依据：diy / shuo_ai_ni / lztq / ythn / kun 的历史 checkpoint 与 12 个构造的负例，轮流留一验证。`./pm validate <舞蹈>` 给出独立工况下的统一评估（还原度、稳定性、穿透、脚滑、根漂移、力矩饱和）；评估器另报 `foot_pen_env_median_mm` / `foot_pen_frac_gt5mm`。注意 5 mm 穿透门槛在软接触模型下对任何含跳跃的动作都会超标（kun 起跳受力约 2 kN），只宜作固定模型下的相对指标，不作绝对准入门槛。
 
 ### 正式包 vs 实验包
 `pm package` 按事实判定（不看 run 名）。**正式包** = 同时满足：训练配置为未修改的 `robust_d_v1`、训练轮数 = 配置默认值（40000）、num_envs = 配置值（显存不足被自动降档则不算）、非 smoke、非复用/微调/片段模型、部署配置 `cpp_g1_v3_2`、离线准入 PASS。其余一律**实验包**：文件名带 `_EXPERIMENTAL`，包内含 `EXPERIMENTAL_NOT_A_RELEASE.txt`（列出偏离项，纳入包 ID 封装校验），`ADMISSION`/`PACKAGE_INFO` 记录 `package_grade`。准入未通过不出包（`--allow-unadmitted` 仅供离线检查：名带 `_UNADMITTED`，含 `UNADMITTED_DO_NOT_DEPLOY.txt`，同时为实验包）。**两种包都只是离线结论，上机前不存在“已验证”**。

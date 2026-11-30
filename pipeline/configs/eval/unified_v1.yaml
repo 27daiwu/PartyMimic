@@ -1,0 +1,44 @@
+# 统一独立验证配置 unified_v1（V2.2；./pm validate 使用；只描述“怎么验证”，不参与准入判定）
+# 与准入 Sim2Sim（balance_first_v1.sim2sim：15 工况 × 24 初态，种子 0 / 池种子 0）刻意不同：新的初态（评估器式参考起点 + 全新采样站姿，种子 4242 / 9100+）、
+# 不同的取值/方向/时刻（推力相对机器人朝向、按舞蹈进度时刻）、准入里没有的轴（质量、力矩上限、地面高度、关节编码器/IMU 姿态噪声）。
+# 阈值的 source 字段：existing = 仓库里已有的门槛（给出出处）；proposed = 取自评估器分数标度，**不是门槛**，只作讨论；report = 只报告。
+name: unified_v1
+description: "unified independent closed-loop validation (fidelity / stability / penetration / slip / drift / torque / guard)"
+starts:
+  n_ref: 8              # 起点在参考上（零速度），评估器式扰动：xy ±2 cm、yaw ±0.05 rad、关节 ±0.03 rad
+  n_real: 8             # 全新采样的 WalkRun 式站姿（不含 10 个归档真机站姿）
+  seed_base: 9100       # 运行种子 = seed_base + 作业序号；参考起点扰动种子 = seed_base + 500 + i
+  init_pool_seed: 4242
+  init_noise: 0.05
+# kind: env = 包络内（取值落在准入已覆盖范围内，或是准入没有的轴上的温和取值）；stress = 超出包络（只报告，不判）
+# push: [速度 m/s, 相对机器人朝向的方向 deg, 占舞蹈时长的比例]；delay_substeps: 5 ms 物理子步数
+conditions:
+  nominal:      {kind: env}
+  kp0.9:        {kind: env, kp_scale: 0.9}
+  kp1.1:        {kind: env, kp_scale: 1.1}
+  fric0.8:      {kind: env, friction: 0.8}
+  push_d45:     {kind: env, push: [0.30, 45.0, 0.35]}
+  push_r90:     {kind: env, push: [0.30, -90.0, 0.65]}
+  enc_noise:    {kind: env, noise_q: 0.003, noise_quat: 0.01, noise: 0.05}
+  mass1.06:     {kind: env, mass: 1.06}
+  effort0.9:    {kind: env, effort: 0.9}
+  floor+3mm:    {kind: env, floor_dz: 0.003}
+  floor-3mm:    {kind: env, floor_dz: -0.003}
+  combo_env:    {kind: env, kp_scale: 0.9, delay_substeps: 2, friction: 0.8, push: [0.25, 135.0, 0.5], noise: 0.1}
+  delay25:      {kind: stress, delay_substeps: 5}
+  kp0.75:       {kind: stress, kp_scale: 0.75}
+  kp1.3:        {kind: stress, kp_scale: 1.3}
+  fric0.45:     {kind: stress, friction: 0.45}
+  push_f50:     {kind: stress, push: [0.50, 20.0, 0.5]}
+  combo_stress: {kind: stress, kp_scale: 0.85, delay_substeps: 3, friction: 0.6, mass: 1.08, noise: 0.3, noise_q: 0.003, push: [0.35, -135.0, 0.4]}
+thresholds:
+  survival_nominal_min:  {value: 0.95, source: "existing: balance_first_v1 sim2sim.gate.nominal_success_min"}
+  survival_each_env_min: {value: 0.80, source: "existing: sim2sim.gate.core_success_min (applied to every envelope condition)"}
+  survival_mean_env_min: {value: 0.90, source: "existing: sim2sim.gate.mean_success_min"}
+  pen_max_mm:            {value: 5.0,  source: "existing but not in admission: P2 protocol safety_guards.max_capsule_penetration_m = 0.005"}
+  mpjpe_anchored_nominal_mm_max: {value: 80.0, source: "proposed: evaluator fidelity score is 0 at 80 mm"}
+  slip_mps_max:          {value: 0.30, source: "proposed: evaluator balance score is 0 at 0.30 m/s"}
+  torque_sat_frac_max:   {value: 0.10, source: "proposed: evaluator balance score is 0 at 0.10"}
+  tilt_success_rad:      {value: 0.60, source: "existing: success definition of eval_bench / sim2sim_gate (also used for survival here)"}
+  root_drift_end_m:      {value: null, source: "report only"}
+  guard_rewrite_share:   {value: null, source: "report only"}

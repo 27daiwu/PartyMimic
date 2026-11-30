@@ -71,6 +71,13 @@ SCORE_DEF = {
 clip01 = lambda x: float(min(max(x, 0.0), 1.0))
 
 
+def pen_summary(max_per_env, n5, n_sub):
+    """V2.2 penetration diagnostics (informational; the score still uses the per-env max): the per-env max is an extreme-value statistic of a soft-contact model driven by
+    GPU-nondeterministic closed loops (identical nominal envs differ by several mm), so also report the MEDIAN over envs of the per-env max (robust) and the share of dance substeps > 5 mm."""
+    mx = torch.as_tensor(max_per_env, dtype=torch.float32)
+    return dict(foot_pen_env_median_mm=1000 * float(torch.quantile(mx, 0.5)), foot_pen_frac_gt5mm=float(torch.as_tensor(n5, dtype=torch.float32).sum() / torch.as_tensor(n_sub, dtype=torch.float32).sum().clamp(min=1)))
+
+
 def build(ckpt_path, motion_dir, N, dev):
     ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
     cfg = ck["args"]
@@ -162,7 +169,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
            "knee": [i for i, n in enumerate(wtn) if "knee" in n], "waist": [i for i, n in enumerate(wtn) if "waist" in n]}
     acc = dict(sat=torch.zeros(N, J, device=dev), n=torch.zeros(N, device=dev), taumax=torch.zeros(N, J, device=dev),
                slip_sum=torch.zeros(N, 2, device=dev), slip_cnt=torch.zeros(N, 2, device=dev), pen=torch.zeros(N, device=dev),
-               slip_ss_sum=torch.zeros(N, device=dev), slip_ss_cnt=torch.zeros(N, device=dev))
+               slip_ss_sum=torch.zeros(N, device=dev), slip_ss_cnt=torch.zeros(N, device=dev), pen_n5=torch.zeros(N, device=dev), pen_n=torch.zeros(N, device=dev))
     state = dict(prev_pt=None, active=torch.ones(N, dtype=torch.bool, device=dev), ss=torch.zeros(N, dtype=torch.bool, device=dev), dance=torch.zeros(N, dtype=torch.bool, device=dev))
     real_step = sim.step
 
@@ -191,6 +198,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         acc["pen"] = torch.maximum(acc["pen"], torch.where(state["active"] & state["dance"], torch.relu(-clear).amax(-1), torch.zeros(N, device=dev)))
         tau = d.qfrc_actuator[:, va].abs()
         on = (state["active"] & state["dance"]).float()
+        acc["pen_n5"] += on * (torch.relu(-clear).amax(-1) > 0.005).float(); acc["pen_n"] += on
         acc["sat"] += (tau >= 0.98 * lim).float() * on[:, None]
         acc["n"] += on
         acc["taumax"] = torch.maximum(acc["taumax"], tau / lim * on[:, None])
@@ -213,6 +221,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         motion.set_ref_contact(feet); rc = motion.ref_contact
     rec = {k: [] for k in ("mpjpe", "jmae", "tilt", "wrms", "alive", "zerr", "ss", "cagree", "gerr", "vxy")}
     history = None
+    fail_hist = []  # V2.2: failed_eval after every control step -> first-failure time per env (graded survival)
     push_seen = torch.zeros(N, device=dev)
     nb = len(robot.tracked_bodies)
     for step in range(T - 1):
@@ -225,6 +234,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         state["ss_mask"] = (rc[env.f].sum(-1) == 1)
         state["active"] = ~env.done_eval
         out = env.step(a)
+        fail_hist.append(env.failed_eval.clone())
         p, R, v, w, q, qd = env.state(); f1 = env.f
         bp = kin.forward(p, R, v, w, q, qd)[0]
         rp, rR = motion.root_p[f1], motion.root_R[f1]
@@ -270,7 +280,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         tilt_p95=torch.quantile(torch.where(msk > 0, S["tilt"], torch.nan).nan_to_num(0.0), 0.95, dim=0), wrms=avg(S["wrms"]),
         zerr=avg(S["zerr"]), ss_tilt=avg(S["tilt"], ssm), ss_mpjpe=avg(S["mpjpe"], ssm), cagree=avg(S["cagree"]),
         slip=(acc["slip_sum"].sum(-1) / acc["slip_cnt"].sum(-1).clamp(min=1)), slip_ss=acc["slip_ss_sum"] / acc["slip_ss_cnt"].clamp(min=1),
-        pen=acc["pen"], sat=(acc["sat"] / acc["n"].clamp(min=1)[:, None]),
+        pen=acc["pen"], pen_n5=acc["pen_n5"], pen_n=acc["pen_n"], sat=(acc["sat"] / acc["n"].clamp(min=1)[:, None]),
         taumax=acc["taumax"],
     )
     rows = {}
@@ -288,7 +298,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
             tilt_max_rad=float(res_env["tilt_max"][sl].max()), tilt_p95_rad=mean_ok(res_env["tilt_p95"]), gyro_rms=mean_ok(res_env["wrms"]), root_speed_xy_max=float(res_env["vxy_max"][sl].mean()), push_speed_after_kick=float(push_seen[sl].mean()),
             root_z_err_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["zerr"]), ss_tilt_rad=mean_ok(res_env["ss_tilt"]),
             ss_mpjpe_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["ss_mpjpe"]), contact_agreement=mean_ok(res_env["cagree"]),
-            foot_slip_mps=mean_ok(res_env["slip"]), foot_slip_single_support_mps=mean_ok(res_env["slip_ss"]), foot_pen_max_mm=1000 * float(res_env["pen"][sl].max()),
+            foot_slip_mps=mean_ok(res_env["slip"]), foot_slip_single_support_mps=mean_ok(res_env["slip_ss"]), foot_pen_max_mm=1000 * float(res_env["pen"][sl].max()), **pen_summary(res_env["pen"][sl], res_env["pen_n5"][sl], res_env["pen_n"][sl]),
             torque_sat_frac=float(sat[ok].mean()) if bool(ok.any()) else None,
             torque_sat_frac_ankle=float(sat[ok][:, grp["ankle"]].mean()) if bool(ok.any()) else None,
             torque_sat_frac_hip_roll=float(sat[ok][:, grp["hip_roll"]].mean()) if bool(ok.any()) else None,
@@ -314,6 +324,23 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
                   mpjpe_nominal_mm=mp_nom, mpjpe_robust_mean_mm=mp_rob, tilt_p95_stress=tilt_st, slip_mean=slip_m, torque_sat_mean=sat_m, pen_max_mm=1000 * pen_max)
     out = dict(checkpoint=str(ckpt_path), iteration=int(ck.get("iteration", -1)), motion_dir=str(motion_dir), reps=reps, seed=seed, scores=scores,
                conditions=rows, score_definition=SCORE_DEF, eval_seconds=time.time() - t0, guard="PD target clamped to hard limits +-0.005 rad")
+    # ---- V2.2 graded survival signals (additive: all existing keys / scores are unchanged) ----
+    # frac = fraction of the dance (reference frames dance_lo..dance_hi) an env tracked before its first termination (1.0 = never terminated); the pass/fail
+    # `survival` above only says whether it terminated at all. mpjpe_alive_mm = XY/yaw-anchored MPJPE over the frames BEFORE the first termination.
+    FH = torch.stack(fail_hist, 0)                                         # (steps, N) failed so far
+    anyf = FH[-1]
+    first = torch.where(anyf, FH.float().argmax(0), torch.full((N,), Tn, device=dev))
+    dlen = float(max(dance_hi - dance_lo, 1))
+    frac = torch.where(anyf, ((first + 1 - dance_lo).float() / dlen).clamp(0, 1), torch.ones(N, device=dev))
+    am = (~FH).float() * msk
+    has = am.sum(0) > 0
+    mp_alive = (S["mpjpe"] * am).sum(0) / am.sum(0).clamp(min=1)
+    graded = {}
+    for ci, (name, _) in enumerate(CONDS):
+        sl = slice(ci * reps, (ci + 1) * reps)
+        graded[name] = dict(frac_mean=float(frac[sl].mean()), frac_min=float(frac[sl].min()), survival=float((~anyf[sl]).float().mean()),
+                            mpjpe_alive_mm=1000 * float(mp_alive[sl][has[sl]].mean()) if bool(has[sl].any()) else None)
+    out["graded"] = dict(version=1, dance_seconds=dlen / 50.0, per_cond=graded)
     del env
     torch.cuda.empty_cache()
     return out

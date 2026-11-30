@@ -626,7 +626,7 @@ def grade_package(run: Run, dcfg: dict, force_experimental: bool = False) -> tup
         if run.iteration() != cur["iterations"]:
             why.append(f"trained {run.iteration()} iterations != the default {cur['iterations']}")
         if not run.done("gate_pass") and not run.meta.get("adopted"):
-            why.append("2000-iteration short-run gate not passed (skipped with --no-gate, failed, or not recorded)")
+            why.append("short-run (adaptive) gate not passed (skipped with --no-gate, failed, or not recorded)")
         ne = (m.get("gpu") or {}).get("num_envs")
         if ne and ne != cur["num_envs"]:
             why.append(f"num_envs {ne} != the recipe's {cur['num_envs']} (GPU memory shortfall)")
