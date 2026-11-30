@@ -605,6 +605,20 @@ FORMAL_TRAIN_CFG = "robust_d_v1"
 FORMAL_DEPLOY_CFG = "cpp_g1_v3_2"
 
 
+def _motion_postprocess(run: Run) -> dict | None:
+    """post-processing recorded INSIDE the run's reference npz (`postprocess_info`), independent of the run metadata."""
+    try:
+        import numpy as np
+        for p in (run.motion_npz, run.motion_padded_npz):
+            if Path(p).exists():
+                z = np.load(p, allow_pickle=True)
+                if "postprocess_info" in z.files:
+                    return (json.loads(str(z["postprocess_info"])).get("plan") or {"profile": "?"})
+    except Exception:
+        return None
+    return None
+
+
 def grade_package(run: Run, dcfg: dict, force_experimental: bool = False) -> tuple[str, list[str]]:
     """('formal'|'experimental', reasons). A FORMAL package is the validated default recipe, end to end: robust_d_v1 (unmodified), the full default iteration count, the
     configured num_envs, no smoke run, the run's own motion (no reused / fine-tuned / clip model), the default deploy config, and an offline admission PASS.
@@ -630,8 +644,11 @@ def grade_package(run: Run, dcfg: dict, force_experimental: bool = False) -> tup
         ne = (m.get("gpu") or {}).get("num_envs")
         if ne and ne != cur["num_envs"]:
             why.append(f"num_envs {ne} != the recipe's {cur['num_envs']} (GPU memory shortfall)")
-    if run.meta.get("clip") or run.meta.get("motion_dir") or run.meta.get("init_from"):
+    pp = run.meta.get("postprocess") or _motion_postprocess(run)
+    if run.meta.get("clip") or run.meta.get("init_from") or (run.meta.get("motion_dir") and not pp):
         why.append("model reused / fine-tuned / clip package: not trained on this motion's default recipe from the pretrained start")
+    if pp:  # V2.4: a post-processed reference is never part of the validated default recipe (opt-in tool, no training-benefit claim)
+        why.append(f"reference motion post-processed (--postprocess {pp.get('profile', '?')}: {'+'.join(pp.get('steps') or [])}; {str(pp.get('status', 'experimental')).upper()}): not the validated default recipe")
     if dcfg["name"] != FORMAL_DEPLOY_CFG:
         why.append(f"deploy config '{dcfg['name']}' != {FORMAL_DEPLOY_CFG}")
     return ("experimental" if why else "formal"), why

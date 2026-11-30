@@ -153,7 +153,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
             snap = snapshot_cfgs(run, {"train": tcfg, "eval": ecfg, "deploy": dcfg})
             run.update_manifest(config_snapshot=snap, train_cfg_frozen=snap["train"]["frozen_copy"], eval_cfg_frozen=snap["eval"]["frozen_copy"], adopted_finished=adopted)
         run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], eval_cfg=ecfg["name"], deploy_cfg=dcfg["name"], iterations=target, recipe_verified=True, repo_head=_git_head(),
-                            source=str(d.source_dir), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
+                            source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz))
         return run
     live = [w for w in live_windows(run)]
     procs = train_procs(run.train)
@@ -187,7 +187,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     frozen_train = snap["train"]["frozen_copy"]
     run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], train_cfg_frozen=frozen_train, eval_cfg=ecfg["name"], eval_cfg_frozen=snap["eval"]["frozen_copy"],
                         deploy_cfg=dcfg["name"], iterations=target, config_snapshot=snap, gpu=g, smoke=smoke, created=m.get("created", now()), repo_head=_git_head(),
-                        source=str(d.source_dir), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
+                        source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz))
     if smoke:  # smoke runs use their own (tiny) eval budget; write it as the run's eval config
         p = run.pm / "config_snapshot" / "eval__smoke.yaml"
         import yaml
@@ -343,7 +343,7 @@ def cmd_eval(a):
             p = Path(c)
             if not p.exists():
                 p = run.ckpt(int(c))
-            r = E.evaluate(str(p), str(d.padded_dir), a.reps or ecfg["periodic"]["reps"], a.seed or ecfg["periodic"]["seed"], hard=a.hard)
+            r = E.evaluate(str(p), str(run.motion_padded_dir), a.reps or ecfg["periodic"]["reps"], a.seed or ecfg["periodic"]["seed"], hard=a.hard)
             write_json(out / f"{p.stem}{'_hard' if a.hard else ''}.json", r)
             s = r["scores"]
             print(f"{p.name}: balance {s['balance']:.1f} fidelity {s['fidelity']:.1f} combined {s['combined']:.1f} surv_robust {s['survival_robust']:.2f} mpjpe {s['mpjpe_nominal_mm']:.1f}mm")
@@ -493,6 +493,31 @@ def cmd_refprep(a):
     print(f"[pm] refprep OK: {r['paths']['npz']}\n     padded training clip (use as run motion_dir): {r['paths']['padded_dir']}\n     report: {r['metrics'].get('report')}\n     metrics: {r['report_dir'] / 'metrics.json'}")
 
 
+def cmd_postprocess(a):
+    """V2.4: opt-in reference post-processing (smooth / velocity / ankle / contact / slip / root / ground; named profiles) with a mandatory before/after report. New files only; OFF unless called."""
+    from .postprocess import api as PA, config as PC
+    t = a.target; p = Path(t)
+    if t.endswith(".npz") or p.is_file():
+        src = p.resolve(); name = a.name or src.stem
+        if name.endswith("_padded"):
+            die(f"{src.name} is a padded clip: give the unpadded native 50 Hz clip (the padded twin is written automatically)")
+    else:
+        d = _dance(argparse.Namespace(dance=t)); src = Path(a.src) if a.src else d.npz; name = d.name
+    core.valid_dance(name)
+    if not src.exists():
+        die(f"{src} not found: run `./pm prepare {name}` first (or give an .npz path)")
+    try:
+        plan = PC.resolve(a.profile, a.pp_steps, root_mode=a.pp_root_mode, tag=a.tag or "")
+    except ValueError as e:
+        die(str(e))
+    r = PA.run(src, name, plan, force=a.force, video=a.video, allow_qa_fail=a.allow_qa_fail, labels=not a.no_labels, params=a.params)
+    if r.get("reused"):
+        print(f"[pm] postprocess outputs exist (use --force): {r['paths']['padded_npz']}"); return
+    m = r["metrics"]; bad = [i["name"] for i in m["invariants"] if not i["passed"]]
+    print(f"[pm] postprocess {plan.status.upper()} OK ({plan.profile}: {'+'.join(plan.steps)}): invariants {sum(i['passed'] for i in m['invariants'])}/{len(m['invariants'])}{' FAILED ' + str(bad) if bad else ''}\n     motion: {r['paths']['npz']}\n"
+          f"     padded training clip (use as run motion_dir): {r['paths']['padded_dir']}\n     report: {m.get('report')}\n     metrics: {r['report_dir'] / 'metrics.json'}")
+
+
 def cmd_scan(a):
     """V1.4: prepare + analyse every dance in the dataset root, rank difficulty, flag data defects, pick ONE low-difficulty dance for the default recipe."""
     from .scan import scan
@@ -572,10 +597,17 @@ def cmd_analyze(a):
 # ============================================================================================================================= run (one-click offline pipeline)
 def cmd_run(a):
     d = _dance(a)
+    from .postprocess import config as PPC
+    pp = PPC.plan_from_args(a)  # V2.4: None unless --postprocess / --pp-steps was given (post-processing is OFF by default)
+    auto_rid = False
+    if pp is not None:
+        from .postprocess import runhook
+        auto_rid = not a.run_id
+        a.run_id = runhook.run_id_for(pp, a.run_id)  # never the formal run name
     if not a.foreground:
         # re-exec ourselves inside tmux window `pipeline` so it survives the terminal
         run_id = a.run_id or ("smoke" if a.smoke else None)
-        args = " ".join(shell_quote(x) for x in sys.argv[2:]) + " --foreground"
+        args = " ".join(shell_quote(x) for x in sys.argv[2:]) + (f" --run-id {a.run_id}" if auto_rid else "") + " --foreground"
         tcfg = load_cfg("train", getattr(a, "train_cfg", None) or "robust_d_v1")
         rid = run_id or tcfg["name"]
         idx = d.index()
@@ -594,6 +626,9 @@ def cmd_run(a):
     from .prepare import prepare
     meta = prepare(d, a.source)
     log("prepare done", qa=meta.get("qa_verdict"))
+    if pp is not None:  # V2.4: opt-in post-processed reference -> run bound to the new motion dir (EXPERIMENTAL); the original motion files are untouched
+        from .postprocess import runhook
+        runhook.attach(d, a.run_id, getattr(a, "train_cfg", None) or "robust_d_v1", pp, log=log)
     # ---- V1.5: STAGED training. The short-run gate used to run *while* the full 40000-iteration job was already training (race: a FAIL could arrive after
     # thousands of wasted iterations, and a late/missed check let training continue unchecked). Now stage 1 trains ONLY to the gate iteration and stops
     # (supervisor marker `gate_stage_done`); the gate is evaluated on that checkpoint; stage 2 (resume to the full target) is started ONLY on PASS.
@@ -930,6 +965,7 @@ def cmd_list(a):
 
 # ============================================================================================================================= parser
 def build_parser():
+    from .postprocess import config as PPC
     p = argparse.ArgumentParser(prog="pm", description="PartyMimic Pipeline V1.0 - video robot_motion.pkl -> trained policy -> ONNX -> Sim2Sim -> C++ Sim2Real package (offline; never connects to a robot)",
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog="常用: ./pm run <舞蹈> --iters 40000   (一键离线全流程)\n详见 README.md「Pipeline V2.0」")
@@ -987,6 +1023,7 @@ def build_parser():
     s.add_argument("--stop-after", choices=["train", "eval"], default=None, help="V2.1：训练完成（含闸门）/ 周期评估完成后停止，不做筛选以后的步骤（./partymimic.sh 分阶段使用）")
     s.add_argument("--experimental", action="store_true", help="V2.1：强制按实验包打包")
     s.add_argument("--no-package", action="store_true", help="V1.8：跑完 选模/ONNX/Sim2Sim/准入/分析/质量报告 后不自动打包（之后手动 ./pm package；默认行为不变）")
+    PPC.add_flags(s)  # V2.4: --postprocess [PROFILE] / --pp-steps (opt-in, default OFF)
     s = add("contact-refine", cmd_contact_refine, "V1.6 B1：接触识别 + 地面标定 + 支撑脚钉住 + 根XYZ/腿IK 修正 + 预登记数据QA门（只写新文件 results/<舞蹈>/motions/<舞蹈>_contactfix{,_padded}/、results/<舞蹈>/v16/B_contact/）")
     s.add_argument("--analyze-only", action="store_true", help="只诊断原始数据，不修正"); s.add_argument("--force", action="store_true"); s.add_argument("--src", default=None, help="换用其它 50Hz npz（默认 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）")
     s.add_argument("--focus", type=int, default=320, help="重点窗口中心（舞蹈帧；真机/训练帧 = 舞蹈帧+50），默认 320 ≈ 真机 370"); s.add_argument("--video", action="store_true", help="渲染 原始 vs 修正 对照视频（全段 + 焦点慢放）"); s.add_argument("--no-full-video", action="store_true")
@@ -1000,6 +1037,11 @@ def build_parser():
     s.add_argument("--ground", choices=["none", "curve", "static"], default="none", help="地面标定只平移根 Z：curve=ALS 下包络(静立锚定)；static=静立常数")
     s.add_argument("--fix-root", choices=["none", "xy", "xyz", "repair", "pin-ik"], default="none", help="根-落脚一致：xy/xyz=contact_refine 阶段1(只改根)；repair=V1.2；pin-ik=探索性(改腿关节、根锚定原位)")
     s.add_argument("--params", default=None, help="部署 policy_params.txt（读 vel_lim；默认内置表）"); s.add_argument("--src", default=None, help="源 50Hz npz（默认 prepare 产物）"); s.add_argument("--force", action="store_true")
+    s = sub.add_parser("postprocess", help="V2.4：参考动作后处理（可选，默认不启用；步骤 smooth/velocity/ankle/contact/slip/root/ground，profile 见 README；只写新文件 motions/<舞蹈>_pp<tag>{,_padded}/ 与 postprocess/<tag>/，含前后对比报告）")
+    s.set_defaults(fn=cmd_postprocess); s.add_argument("target", help="舞蹈名（读 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）或未 padding 的原生 50Hz .npz 路径"); s.add_argument("--name", default=None, help="npz 路径输入时的舞蹈名（默认=文件名）")
+    s.add_argument("--profile", default=None, help=f"profile：{' | '.join(PPC.PROFILES)}（默认 conservative；只有 conservative 标记为已验证，其余 EXPERIMENTAL）"); s.add_argument("--pp-steps", default=None, help="显式步骤（覆盖 profile）：逗号分隔 smooth,velocity,ankle,contact,slip,root,ground")
+    s.add_argument("--pp-root-mode", default="xyz", choices=["xy", "xyz", "repair", "pin-ik"]); s.add_argument("--tag", default=None, help="输出名后缀（默认=profile 名或步骤列表）"); s.add_argument("--src", default=None); s.add_argument("--force", action="store_true")
+    s.add_argument("--video", action="store_true", help="另渲染 原始 vs 后处理 并排对照 mp4（MuJoCo EGL，CPU）"); s.add_argument("--allow-qa-fail", action="store_true", help="slip 步骤的 contact_refine 冻结 QA 门未通过时仍落盘（EXPERIMENTAL）"); s.add_argument("--no-labels", action="store_true"); s.add_argument("--params", default=None)
     sub.add_parser("doctor", help="环境自检").set_defaults(fn=cmd_doctor)
     sub.add_parser("list", help="已有舞蹈/run").set_defaults(fn=cmd_list)
     return p
