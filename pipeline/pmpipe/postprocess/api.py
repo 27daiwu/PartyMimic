@@ -61,7 +61,10 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
             return dict(reused=True, paths=P, report_dir=od, plan=plan, info=info)
         die(f"{P['npz']} exists but belongs to another source / plan: choose another --tag or use --force (the source is never touched, only this tag's files are replaced)")
     t0 = time.time(); od.mkdir(parents=True, exist_ok=True)
-    M0 = Gm.load_motion(src); R = ST.process(M0, plan, params=params, log=log)
+    M0 = Gm.load_motion(src)
+    if set(plan.steps) <= {"contact"}:
+        return analysis_only(src, name, plan, M0, od, sha0, labels, log)
+    R = ST.process(M0, plan, params=params, log=log)
     info = dict(version=C.VERSION, time=time.strftime("%F %T"), plan=plan.as_dict(), experimental=plan.status != "validated", source=str(src), source_sha256=sha0, steps=R["steps"],
                 note="reference post-processed by PartyMimic V2.4 `postprocess`; no claim that it improves training")
     cand = od / "_candidate" / P["npz"].name; cand_p = od / "_candidate" / P["padded_npz"].name; cand.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +120,26 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
     return dict(reused=False, paths=P, report_dir=od, plan=plan, metrics=doc)
 
 
+def analysis_only(src, name, plan, M0, od, sha0, labels, log) -> dict:
+    """`--pp-steps contact` alone: contact identification + label sidecar of the SOURCE clip; nothing is moved and no motion file is written."""
+    from ..contact_refine.config import Params
+    from ..prepare import make_padded
+    from . import contact as CT
+    p = Params(); A0 = CT.analyze(M0, p); wins = CT.windows(A0, p); doc = dict(version=C.VERSION, dance=name, tag=plan.tag, plan=plan.as_dict(), status=plan.status, source=str(src), source_sha256=sha0, installed=False,
+                                                                           analysis_only=True, contact_summary=CT.summary(A0, wins, M0["fps"]), windows_before=wins)
+    if labels:
+        try:
+            tmp = od / "_src_padded" / f"{name}_padded.npz"; tmp.parent.mkdir(parents=True, exist_ok=True); make_padded(str(src), str(tmp))
+            doc["contact_labels"] = str(CT.sidecar(tmp, src, "original", od / "labels")); shutil.rmtree(tmp.parent, ignore_errors=True)
+        except Exception as ex:
+            log(f"[postprocess] label sidecar skipped: {type(ex).__name__}: {ex}")
+    (od / "metrics.json").write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
+    s = doc["contact_summary"]
+    (od / f"POSTPROCESS_{plan.tag}.md").write_text(f"# postprocess `{plan.tag}` — {name} (contact identification only, nothing moved)\n\n- support L/R {s['support_frac']}, swing {s['swing_frac']}, flight frames {s['flight_frames']}, windows {wins}\n- labels: {doc.get('contact_labels')}\n")
+    log(f"[postprocess] contact identification only: no motion written; analysis in {od}")
+    return dict(reused=False, analysis_only=True, paths=out_names(name, plan), report_dir=od, plan=plan, metrics=doc)
+
+
 def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
     plan = doc["plan"]; L = [f"# postprocess `{doc['tag']}` — {doc['dance']}（{doc['version']}）", ""]
     L.append(f"**状态：{'已验证（仅参考数据层面）' if plan['status'] == 'validated' else '⚠ EXPERIMENTAL（含未验证步骤）'}** — profile `{plan['profile']}`，步骤 `{'+'.join(plan['steps'])}`。"
@@ -124,7 +147,7 @@ def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
     L += ["", "> 这是**可选工具**，默认关闭。**不声称**后处理能提升训练；用后处理动作训练的 run 一律按 EXPERIMENTAL 分级。闭环/训练收益未经验证。", "",
           f"源 `{doc['source']}`（sha256 `{doc['source_sha256'][:12]}`，**未被改动**）→ `{doc['output']}`（`{str(doc['output_sha256'])[:12]}`），padded `{doc['padded']}`。50 Hz、帧数、根朝向、接触时序见下方不变量表。", ""]
     if doc["qa_gate"]:
-        q = doc["qa_gate"]; L += [f"## contact_refine 冻结 QA 门（`slip` 步骤）：**{q['verdict']}**（{q['n_pass']}/{q['n_gates']}）", "未通过：" + (", ".join(q["failed"]) or "无"), ""]
+        q = doc["qa_gate"]; L += [f"## contact_refine 冻结 QA 门（`slip` 步骤，对该舞蹈的原版 contact_refine 判决）：**{q['verdict']}**（{q['n_pass']}/{q['n_gates']}）", "未通过：" + (", ".join(q["failed"]) or "无") + f"；实际组合输出按同一门判：{q.get('combined_output_verdict')}（未过 {q.get('combined_output_failed')}，仅供参考：速度/踝步骤改上肢必然触发 upper_body_delta）", ""]
     L += ["## 不变量（硬断言）", "", "| 检查 | 结果 | 细节 |", "|---|---|---|"] + [f"| {i['name']} | {'PASS' if i['passed'] else '**FAIL**'} | {i['detail']} |" for i in doc["invariants"]]
     L += ["", "## 前后对比（量化）", "", CMP.markdown_table(doc["rows"]), ""]
     cs = doc["contact_summary"]

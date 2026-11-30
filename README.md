@@ -347,12 +347,25 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 
 验证记录（2026-11-30，kun，Video2Robot 原生 NPZ，36.9 s）：导入 → QA WARN（关节速度峰值 1.03× 硬件限速、时长 > 12 s）；默认流程在 2000 轮闸门处按设计停训（该长动作 nominal 尚未存活）；`--no-gate` 完整训练 40000 轮 → 选模 it38000 → Sim2Sim 15 工况 × 24 初态全部通过 → 离线准入 PASS → 实验包 `partymimic_cpp_kun_exp_nogate_it038000_cpp_g1_v3_2_EXPERIMENTAL.zip`（`max_run_s 36.9` 写入该包 `site.conf`，C++ selfcheck 通过）。已知：评估器足底穿透 30 mm 以上（>5 mm 门槛，历史既有问题）；未上机。
 
+### 动作后处理（`--postprocess`，V2.4，可选，默认关闭）
+独立模块 `pipeline/pmpipe/postprocess/`，**复用** `refprep`（踝软限位 / 限速 / 地面标定 / 根修正 / 末道抬升）与 `contact_refine`（接触识别、弹道腾空验证、脚滑求解器），唯一新算法是 `smooth`（只修上肢孤立尖峰帧）。只写新文件：`results/<舞蹈>/motions/<舞蹈>_pp<tag>{,_padded}/`（原生 NPZ 全部键 + `postprocess_info`）与 `results/<舞蹈>/postprocess/<tag>/{metrics.json, POSTPROCESS_<tag>.md, postprocess_<tag>.png[, *.mp4]}`；**源 npz 不会被改写**（sha256 前后校验）。
+
+```bash
+./pm postprocess kun                              # 默认 profile conservative（读 results/kun/motions/kun/kun.npz）
+./pm postprocess /path/native.npz --name kun --profile contact --video    # 任意未 padding 的原生 50 Hz npz；--video 另出 原始|后处理 并排 mp4
+./pm postprocess kun --pp-steps ankle,velocity,ground                     # 单独选步骤（固定执行顺序）
+./pm run kun --postprocess [PROFILE] | --pp-steps a,b   # 同样给 ./partymimic.sh：先后处理，再在新参考上训练（run 名 exp_pp<tag>，不占正式 run 名）
+```
+步骤 `smooth,velocity,ankle,contact,slip,root,ground`：`contact`=接触相位识别（支撑/摆动/**腾空**，腾空须质心弹道一致；单独选只做分析 + 标签 sidecar，不动动作）；`slip`=contact_refine 阶段 1+2（脚钉住 + 根 XYZ + ≤6°/10° 腿 IK，须通过其冻结 QA 门才落盘）；`root`=根修正（`--pp-root-mode xy|xyz|repair|pin-ik`，`slip` 同选时被取代）；`ground`=地面标定（只改根 Z）。Profile：`conservative`=velocity+ankle（V1.9 B1 唯一有闭环正信号且无退化的组合，**仅此项标“已验证”**，且仅限参考数据层面）；`ground` / `contact` / `full` 及任何含 `smooth`/`slip`/`root`/`ground` 的 `--pp-steps` 均为 **EXPERIMENTAL**（日志、报告、npz、run 元数据都会标注）。依据（历史结论）：只改根的 xy/xyz 修正使参考自洽但**不能阻止漂移**（闭环漂移 0.37→1.14 m）；`pin-ik` 改腿；contact_refine QA 在 diy 通过、在 ythn/kun 盲测未通过。**用后处理动作训练的 run 一律按实验包分级**（`package.grade_package`），且不声称后处理能提升训练。
+
+硬约束（每次运行都断言，任一失败则不落盘）：帧数 / 50 Hz / 时长 / 键与 dtype / 根朝向不变、关节限位不比源差、舞蹈节奏（关节速度谱互相关滞后 = 0）与接触时序不变（原支撑帧保留率 ≥ 95 %，成对触地/离地边 p95 ≤ 2 帧、最大 ≤ 6 帧）、受保护腾空窗口（弹道验证的 FLIGHT，以及类弹道但拟合残差 > 12 mm 的 *airborne*：不标 FLIGHT 但任何步骤不得改形，如 kun 的两次大跳）顶点/根形状改变 ≤ 20 mm。前后对比表（悬浮/穿透、脚滑、根-足一致性、关节速度峰值/硬件限速、踝余量、关节/根最大改动、接触相位一致率、腾空保留、节奏）见每次生成的 `POSTPROCESS_<tag>.md`。局限：只验证参考数据层面；接触识别是启发式；对比表在同一估计器下评估前后。
+
 ## Pipeline 细节（`./pm`，V2.0 起）
 
 ### 命令
 | 阶段 | 命令 |
 |---|---|
-| 数据 | `prepare <舞蹈>`（读 `/home/unitree/motion_datasets/video/<舞蹈>/robot_motion.pkl` → 50 Hz npz + QA + padded 训练片段）、`preview`、`scan`（多舞蹈难度/缺陷扫描）、`refprep`（踝 roll 软限位 / 限速 / 地面标定 / 根-足一致，只写新文件）、`contact-refine` / `contact-qa`（接触修正与数据 QA 门） |
+| 数据 | `prepare <舞蹈>`（读 `/home/unitree/motion_datasets/video/<舞蹈>/robot_motion.pkl` → 50 Hz npz + QA + padded 训练片段）、`preview`、`scan`（多舞蹈难度/缺陷扫描）、`refprep`（踝 roll 软限位 / 限速 / 地面标定 / 根-足一致，只写新文件）、`contact-refine` / `contact-qa`（接触修正与数据 QA 门）、`postprocess`（V2.4 可选动作后处理 + 前后对比报告，见下） |
 | 训练 | `train` / `resume` / `stop` / `status`（tmux + 自动续训监督器 + 评估守护 + TensorBoard）、`finetune` / `ftstatus`（基于已训练 run 的 resume 式微调） |
 | 评估/导出 | `eval [--select]`、`export`、`sim2sim`（失败则不准入）、`quality` / `replay`（动作质量、闭环回放、四宫格视频）、`snapshot`（复现快照，`--verify` 校验） |
 | 部署 | `package`（准入 PASS 才出包；默认部署配置 `cpp_g1_v3_2`）、`analyze --logs <真机日志>` |

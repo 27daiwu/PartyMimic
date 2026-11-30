@@ -32,7 +32,7 @@ def _chart(S, lo, hi, fps, W, H, title_extra=""):
     return img, (L, W - R_)
 
 
-def render(S, root_q, q0, q1, out_mp4, lo, hi, step, play_fps, title, lead=50, tilt=None, label_note=""):
+def render(S, root_q, q0, q1, out_mp4, lo, hi, step, play_fps, title, lead=50, tilt=None, label_note="", titles=("ORIGINAL (as delivered)", "REFINED (contact_refine)")):
     import mujoco
     from PIL import Image, ImageDraw, ImageFont
     import imageio_ffmpeg
@@ -42,7 +42,7 @@ def render(S, root_q, q0, q1, out_mp4, lo, hi, step, play_fps, title, lead=50, t
     ff = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(play_fps), "-i", "-", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "20", str(out_mp4)], stdin=subprocess.PIPE)
     roots = [S["root0"], S["root1"]]; qs = [q0, q1]; solesx = [S["sole0"], S["sole1"]]; states = [S["state0"], S["state1"]]; pins = [S["pin"], S["pin"]]
     heights = [S["low0"] * 0 + 0, None]
-    tit = ["ORIGINAL (as delivered)", "REFINED (contact_refine)"]
+    tit = list(titles)
     for k in range(lo, hi, step):
         canvas = Image.new("RGB", (W, H))
         for i in range(2):

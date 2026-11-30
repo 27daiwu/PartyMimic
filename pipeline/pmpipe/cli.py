@@ -513,6 +513,8 @@ def cmd_postprocess(a):
     r = PA.run(src, name, plan, force=a.force, video=a.video, allow_qa_fail=a.allow_qa_fail, labels=not a.no_labels, params=a.params)
     if r.get("reused"):
         print(f"[pm] postprocess outputs exist (use --force): {r['paths']['padded_npz']}"); return
+    if r.get("analysis_only"):
+        print(f"[pm] postprocess contact identification only (no motion written): {r['report_dir']}"); return
     m = r["metrics"]; bad = [i["name"] for i in m["invariants"] if not i["passed"]]
     print(f"[pm] postprocess {plan.status.upper()} OK ({plan.profile}: {'+'.join(plan.steps)}): invariants {sum(i['passed'] for i in m['invariants'])}/{len(m['invariants'])}{' FAILED ' + str(bad) if bad else ''}\n     motion: {r['paths']['npz']}\n"
           f"     padded training clip (use as run motion_dir): {r['paths']['padded_dir']}\n     report: {m.get('report')}\n     metrics: {r['report_dir'] / 'metrics.json'}")
