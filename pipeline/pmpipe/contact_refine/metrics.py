@@ -17,8 +17,8 @@ DEG = 180 / np.pi
 
 
 def _so3(q, dt):
-    from .export import mc
-    return mc()._so3_derivative(q, dt)
+    from ..motion_fk import so3_derivative
+    return so3_derivative(q, dt)
 
 
 def hw_limits():

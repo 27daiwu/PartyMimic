@@ -75,15 +75,6 @@ class Layout(unittest.TestCase):
 
 
 class Data(unittest.TestCase):
-    def test_glitch_detection(self):
-        T = 40
-        base = dict(fps=30.0, root_pos=np.zeros((T, 3)), root_rot=np.tile([0, 0, 0, 1.0], (T, 1)), dof_pos=np.zeros((T, 29)))
-        n, _ = prepare.detect_leading_glitch(base)
-        self.assertEqual(n, 0)
-        g = copy.deepcopy(base); g["dof_pos"][0, 3] = 1.8  # 54 rad/s at 30 Hz
-        n, ev = prepare.detect_leading_glitch(g)
-        self.assertEqual(n, 1); self.assertTrue(ev[0]["glitch"])
-
     def test_padded(self):
         d = Path(tempfile.mkdtemp()); T = 10
         np.savez(d / "a.npz", joint_pos=np.random.rand(T, 29), joint_vel=np.random.rand(T, 29), body_pos_w=np.random.rand(T, 3, 3), body_quat_w=np.random.rand(T, 3, 4),
@@ -175,14 +166,11 @@ class TestV11(unittest.TestCase):
 
 class TestV12Sim2SimInits(unittest.TestCase):
     """Sim2Sim initial-state accounting: `n` (config / CLI --n) = sampled states, total = n + 10 real standing poses."""
-    S2R_PY = core.S2R_PY
 
     def test_sample_inits_total_is_n_plus_10(self):
-        if not Path(self.S2R_PY).exists():
-            self.skipTest("sim2real venv missing")
         code = ("import sys; sys.path.insert(0, %r)\nimport eval_bench\neval_bench.LOGS = %r\n"
                 "print([len(eval_bench.sample_inits(n)) for n in (0, 3, 14)], len(eval_bench.real_poses()))") % (str(core.REPO / "pipeline/sim2sim"), str(core.REPO / "pipeline/ref_data/walkrun_real_runs"))
-        r = __import__("subprocess").run([self.S2R_PY, "-c", code], capture_output=True, text=True, cwd=str(core.REPO))
+        r = __import__("subprocess").run([core.PY, "-c", code], capture_output=True, text=True, cwd=str(core.REPO))
         self.assertEqual(r.returncode, 0, r.stderr[-500:])
         self.assertEqual(r.stdout.strip().splitlines()[-1], "[10, 13, 24] 10")
 

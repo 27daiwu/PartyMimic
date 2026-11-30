@@ -6,7 +6,7 @@ Saves EVERYTHING needed to rebuild the code state a training run used, into resu
   untracked/ + untracked_manifest.sha256   every non-ignored untracked file (src/, tools/, pipeline/, deploy/, root files ...) copied with its relative path + sha256
   config/                        pm config snapshot, manifest, args.json, the dance's own training scripts (legacy flat runs)
   external/                      (empty since V2.0: the Sim2Sim harness lives in pipeline/sim2sim, tracked)
-  env.json / pip_freeze.txt      python / torch / mujoco / mjlab / warp / onnxruntime versions, GPU + driver, OS, CPU, sim2real venv
+  env.json / pip_freeze.txt      python / torch / mujoco / mjlab / warp / onnxruntime versions, GPU + driver, OS, CPU
   inputs.json                    sha256 of init checkpoint, source pkl, motion npz/csv/padded, uv.lock, pyproject.toml, final models
   timeline.json                  training start / resume / rollback timeline parsed from logs/supervisor.log
   MANIFEST.json                  all hashes (patch sha256, tree hashes of the code groups, legacy diff hash) + REPRODUCE.md (generated step list)
@@ -30,7 +30,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .core import PY, REPO, S2R, S2R_PY, Logger, Run, now, read_json, write_json
+from .core import PY, REPO, Logger, Run, now, read_json, write_json
 
 # code groups: the tree hash of each is recorded and re-checked by --verify
 GROUPS = {
@@ -100,16 +100,15 @@ def _venv_versions(py: str, names: list[str]) -> dict:
 
 def capture_env() -> dict:
     main = _venv_versions(PY, ["torch", "mujoco", "mujoco-warp", "mjlab", "warp-lang", "numpy", "scipy", "onnx", "onnxruntime", "tensorboard", "pyyaml", "matplotlib"])
-    s2r = _venv_versions(S2R_PY, ["mujoco", "onnxruntime", "numpy", "scipy"]) if Path(S2R_PY).exists() else dict(error="sim2real venv missing")
     smi = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total,compute_cap", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
     cpu = ""
     try:
         cpu = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
     except Exception:
         pass
-    freeze_main, freeze_s2r = main.pop("freeze", []), s2r.pop("freeze", [])
-    return dict(main_venv=main, sim2real_venv=s2r, gpu=smi, os=platform.platform(), cpu=cpu, nproc=os.cpu_count(), omp_num_threads_in_train_script=4,
-                note="CUDA/driver/GPU model and the float atomics order of the mujoco-warp solver decide the exact numbers (see REPRODUCE.md section 'what is NOT bit-reproducible')"), freeze_main, freeze_s2r
+    freeze_main = main.pop("freeze", [])
+    return dict(main_venv=main, gpu=smi, os=platform.platform(), cpu=cpu, nproc=os.cpu_count(), omp_num_threads_in_train_script=4,
+                note="CUDA/driver/GPU model and the float atomics order of the mujoco-warp solver decide the exact numbers (see REPRODUCE.md section 'what is NOT bit-reproducible')"), freeze_main
 
 
 def parse_timeline(run: Run) -> dict:
@@ -218,17 +217,14 @@ def snapshot(run: Run, log=None, force: bool = False) -> dict:
             (ext / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, ext / rel)
             external.append(dict(path=rel, sha256=sha256_file(p)))
-    s2r = dict(path=str(S2R), exists=S2R.exists())
-    if (S2R / ".git").exists():
-        s2r.update(head=git(S2R, "rev-parse", "HEAD", check=False).decode().strip(), dirty_diff_sha256=sha256_bytes(git(S2R, "diff", "HEAD", check=False)), status=git(S2R, "status", "--porcelain", check=False).decode()[:600])
     # ---- environment
-    env, fm, fs = capture_env()
+    env, fm = capture_env()
     write_json(out / "env.json", env)
-    (out / "pip_freeze.txt").write_text("# main venv\n" + "\n".join(fm) + "\n\n# sim2real venv\n" + "\n".join(fs) + "\n")
+    (out / "pip_freeze.txt").write_text("# main venv\n" + "\n".join(fm) + "\n")
     # ---- inputs
     d = run.dance
     inputs = {}
-    for k, p in (("init_checkpoint", run.init_pt), ("source_pkl", d.source_pkl()), ("motion_npz", d.npz), ("motion_csv", d.csv), ("padded_npz", d.padded_npz), ("pretrained_g1_mlp", REPO / "checkpoints/g1_mlp.pt"),
+    for k, p in (("init_checkpoint", run.init_pt), ("motion_npz", d.npz), ("motion_csv", d.csv), ("padded_npz", d.padded_npz), ("pretrained_g1_mlp", REPO / "checkpoints/g1_mlp.pt"),
                  ("uv.lock", REPO / "uv.lock"), ("pyproject.toml", REPO / "pyproject.toml"), ("train_args.json", run.train / "args.json")):
         if Path(p).exists():
             inputs[k] = dict(path=str(p), sha256=sha256_file(p), bytes=Path(p).stat().st_size)
@@ -245,7 +241,7 @@ def snapshot(run: Run, log=None, force: bool = False) -> dict:
         unchanged = newest[0] <= t0
     man = dict(created=now(), dance=d.name, run=run.id, head=st["head"], branch=branch, head_log=log_line, patches={k: dict(v) for k, v in st["patches"].items()}, trees=st["trees"],
                legacy_src_tools_diff_sha256=st["legacy_src_tools_diff_sha256"], legacy_src_tools_diff_sha12=st["legacy_src_tools_diff_sha256"][:12],
-               untracked=dict(copied=len(copied), bytes=sum(c["size"] for c in copied), skipped=skipped), external=external, sim2real_repo=s2r,
+               untracked=dict(copied=len(copied), bytes=sum(c["size"] for c in copied), skipped=skipped), external=external,
                train_source_newest_mtime=dict(file=newest[1], time=time.strftime("%F %T", time.localtime(newest[0]))), train_source_unchanged_since_first_launch=unchanged,
                first_launch=tl["first_launch"], inputs={k: (v["sha256"][:12] if isinstance(v, dict) and "sha256" in v else None) for k, v in inputs.items() if k != "final_models"})
     write_json(out / "MANIFEST.json", man)
@@ -274,8 +270,7 @@ def reproduce_md(run: Run, man: dict, env: dict, tl: dict, inputs: dict) -> str:
         L += ["", "**未复制（过大）的未跟踪文件**：" + ", ".join(f"`{s['path']}`" for s in man["untracked"]["skipped"]) + "（sha256 见 MANIFEST.json）。"]
     L += ["", "## 2. 环境", "", f"- main venv：python {mv.get('python')}，torch {mv.get('torch')}（CUDA {mv.get('torch_cuda')}），mujoco {mv.get('mujoco')}，mujoco-warp {mv.get('mujoco-warp')}，mjlab {mv.get('mjlab')}，warp-lang {mv.get('warp-lang')}，onnxruntime {mv.get('onnxruntime')}。",
           f"- GPU/驱动：{env['gpu']}；OS {env['os']}；CPU {env['cpu']}（{env['nproc']} 线程，训练脚本固定 OMP_NUM_THREADS=4）。",
-          f"- 依赖锁：`uv.lock` sha256 `{inputs.get('uv.lock', {}).get('sha256', '?')[:16]}…`；`uv sync` 复原 main venv，完整包清单见 `pip_freeze.txt`；sim2real venv（Sim2Sim/部署资产）版本见 `env.json`。",
-          "- 仓库外的依赖：sim2real 仓库（`MANIFEST.json: sim2real_repo`）。", "",
+          f"- 依赖锁：`uv.lock` sha256 `{inputs.get('uv.lock', {}).get('sha256', '?')[:16]}…`；`uv sync` 复原 main venv，完整包清单见 `pip_freeze.txt`",
           "## 3. 输入数据（sha256 前 16 位）", ""]
     for k, v in inputs.items():
         if k == "final_models":
@@ -283,7 +278,7 @@ def reproduce_md(run: Run, man: dict, env: dict, tl: dict, inputs: dict) -> str:
         else:
             L += [f"- {k}：`{v['sha256'][:16]}…`  ({v['path']})"]
     L += ["", "## 4. 训练", "", "与本次训练同配方（`robust_d_v1`，官方预训练 `checkpoints/g1_mlp.pt` 加宽后微调）：", "```bash",
-          f"mkdir -p /home/unitree/motion_datasets/video/{d} && cp <源 robot_motion.pkl> /home/unitree/motion_datasets/video/{d}/   # sha256 必须等于上表 source_pkl",
+          f"./pm prepare {d} --source <Video2Robot 项目目录或 .npz>   # 导入后的 motion_npz sha256 必须等于上表",
           f"./pm prepare {d}", f"./pm train {d} --iters {tl['train_log']['last_it'] or 40000} --train-cfg robust_d_v1      # 配置见 config/（sha256 已冻结）", "```",
           f"本次实际过程：{tl['n_launches']} 次启动（{', '.join(e['line'][:19] + ' ' + re.sub(r'.*training launched ', '', e['line']) for e in tl['events'] if 'training launched' in e['line'])}），{tl['n_rollbacks']} 次回滚；train_log 共 {tl['train_log']['rows']} 行，末次迭代 {tl['train_log']['last_it']}，墙钟 {tl['train_log']['wall_h_last']} h。"
           "起点在第一段（it0→2000）；第二段从 `last.pt@2000` 续训，故最终 `args.json` 的 `init=null/resume=last.pt` 不代表没有预训练起点。",
@@ -294,7 +289,7 @@ def reproduce_md(run: Run, man: dict, env: dict, tl: dict, inputs: dict) -> str:
           "3. **`torch.compile` / inductor / triton 缓存**：缓存不同可能选择不同融合与内核（训练脚本把缓存目录指向 .cache/torch_compile，不在快照内）。",
           "4. **并行环境数与多线程**：`num_envs=4096`、`OMP_NUM_THREADS=4` 已记录；改变会改变随机数消耗顺序。",
           "5. **评估**：评估器网格与种子固定，但评估本身同样在 GPU 上跑（多种子 std 约 0.1–0.3 分，见 QUALITY_REPORT）。",
-          "6. **取回的外部状态**：sim2real 仓库如有未提交改动，只记录了 diff 哈希。", ""]
+          ""]
     return "\n".join(x for x in L if x is not None) + "\n"
 
 

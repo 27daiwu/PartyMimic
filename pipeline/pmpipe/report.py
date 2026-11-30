@@ -3,7 +3,7 @@
 For one run it (re)uses what exists and only computes what is missing:
   1. models to compare   : default = pipeline-selected + raw-best balance + raw-best combined (<= 3), or `--its`
   2. ONNX + deploy assets: pmpipe.post.export_model (the SAME export path as the deploy package)
-  3. closed-loop rollouts: pmpipe.rollout in the sim2real MuJoCo model (deployment control chain), nominal + N perturbed starts, FULL contact-force logging
+  3. closed-loop rollouts: pmpipe.rollout in the repo-owned MuJoCo G1 model (deployment control chain), nominal + N perturbed starts, FULL contact-force logging
   4. reference analysis  : pmpipe.quality.analyze_reference (ground calibration, contact tiers, root consistency, dynamics on reliable frames, difficulty vs LAFAN)
   5. rollout analysis    : global-MPJPE decomposition, contact / penetration / torque / guard / balance
   6. hard re-evaluation + evaluation-seed noise of every compared model (same evaluator, same grid, so the numbers are comparable)
@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from . import quality as Q
-from .core import PY, REPO, S2R_PY, Logger, Run, load_cfg, now, read_csv, read_json, sh, write_json
+from .core import PY, REPO, Logger, Run, load_cfg, now, read_csv, read_json, sh, write_json
 
 EVALUATOR_VERSION = "V1.1 (per-joint torque limits via actuator->joint map; V1.0 results are archived as *_v10_buggy / archive/v10_actuator_limit_bug)"
 ROLLOUT = REPO / "pipeline/pmpipe/rollout.py"
@@ -61,12 +61,12 @@ def make_rollouts(run: Run, its, qdir: Path, n_perturb: int, procs: int, ecfg: d
         base = dict(onnx=art["onnx"], params=Path(art["assets"]) / "policy_params.txt", padded=run.motion_padded_npz)
         nom = tdir / f"{_tag(it)}_nominal.npz"
         if not nom.exists():
-            r = sh([S2R_PY, ROLLOUT, "--onnx", base["onnx"], "--params", base["params"], "--padded-npz", base["padded"], "--out", nom], capture=True)
+            r = sh([ROLLOUT, "--onnx", base["onnx"], "--params", base["params"], "--padded-npz", base["padded"], "--out", nom], capture=True)
             if r.returncode: raise RuntimeError(f"rollout failed it{it}: {r.stdout[-400:]}{r.stderr[-800:]}")
         pert = sorted(tdir.glob(f"{_tag(it)}_perturb_*.npz"))
         if len(pert) < n_perturb:
             for f in pert: f.unlink()
-            r = sh([S2R_PY, ROLLOUT, "--onnx", base["onnx"], "--params", base["params"], "--padded-npz", base["padded"], "--out", tdir / f"{_tag(it)}_perturb.npz", "--init", "perturb", "--n", n_perturb, "--procs", procs], capture=True)
+            r = sh([ROLLOUT, "--onnx", base["onnx"], "--params", base["params"], "--padded-npz", base["padded"], "--out", tdir / f"{_tag(it)}_perturb.npz", "--init", "perturb", "--n", n_perturb, "--procs", procs], capture=True)
             if r.returncode: raise RuntimeError(f"perturbed rollouts failed it{it}: {r.stderr[-800:]}")
             pert = sorted(tdir.glob(f"{_tag(it)}_perturb_*.npz"))
         files[it] = [nom] + pert[:n_perturb]
@@ -100,7 +100,7 @@ def provenance(run: Run, its) -> dict:
     prov = dict(generated=now(), dance=run.dance.name, run=run.id, evaluator=EVALUATOR_VERSION, repo_head=git("rev-parse", "--short", "HEAD"),
                 src_tools_uncommitted_diff_sha12=hashlib.sha256(diff).hexdigest()[:12], src_tools_uncommitted_files=[l.split()[-1] for l in git("status", "--short", "--", "src", "tools").splitlines()],
                 init_checkpoint=dict(path=str(run.init_pt), sha12=sha12(run.init_pt)) if run.init_pt.exists() else None,
-                source_pkl=dict(path=str(run.dance.source_pkl()), sha12=sha12(run.dance.source_pkl())) if run.dance.source_pkl().exists() else None,
+                source_npz=dict(path=str(run.dance.npz), sha12=sha12(run.dance.npz)) if run.dance.npz.exists() else None,
                 motion_npz_sha12=sha12(run.motion_npz) if run.motion_npz.exists() else None, padded_npz_sha12=sha12(run.motion_padded_npz) if run.motion_padded_npz.exists() else None,
                 train_launches=launches, train_args={k: args.get(k) for k in ("robot", "seed", "iterations", "ckpt_every", "last_every", "num_envs", "resume", "init")},
                 manifest=read_json(run.pm / "manifest.json", {}).get("config_snapshot"), models={str(it): dict(ckpt_sha12=sha12(run.ckpt(it)), onnx_sha12=sha12(run.final / f"onnx/{run.dance.name}_it{it:06d}.onnx") if (run.final / f"onnx/{run.dance.name}_it{it:06d}.onnx").exists() else None) for it in its},
@@ -221,7 +221,7 @@ def build_report(run: Run, its, ref, roll, hard, noise, prov, vid, ecfg, qdir: P
     L += ["", "## 5. 专题结论", "",
           f"### 5.1 足底穿透\n- 参考动作本身无穿透（QA：负间隙 < -1 mm 帧数 0）。回放中静立段最大穿透 {ms(rr['penetration_mm/static_stance_max'])} mm（落地瞬态），舞蹈段 p95 {ms(rr['penetration_mm/dance_p95'], 2)} mm、最大 {ms(rr['penetration_mm/dance_max'])} mm。评估器报告的 `pen_max` 是**所有工况（含推力/低摩擦/大扰动）的最大值**，故比 nominal 回放大；它是门槛口径，不是常态穿透。",
           f"\n### 5.2 髋 Roll 力矩饱和\n- **V1.0 报告的“髋 Roll 饱和 31–33%”是评估器 bug**（执行器顺序≠关节顺序：用 25 N·m 的肩关节上限去比髋 Roll 力矩）。修正后评估器（训练环境，髋 Roll 上限 139 N·m）全部模型饱和 ≈ 0。"
-          f"\n- **但训练与部署的髋 Roll 上限不一致**：训练/评估环境（mjlab）为 139 N·m，部署链（sim2real `g1.py` → `policy_params.txt effort_lim`）为 **88 N·m**。本报告的 MuJoCo 回放用部署上限 88：髋 Roll 预截断峰值 {ms(rr['torque/hip_roll_peak_nm'])} N·m（> 88），饱和占比左 {ms(rr['torque/hip_roll_sat/left'], 3)}、右 {ms(rr['torque/hip_roll_sat/right'], 3)}，且随训练**单调上升**（见 4.2：it4000→it40000 饱和与力矩峰值比同步变大）。"
+          f"\n- **但训练与部署的髋 Roll 上限不一致**：训练/评估环境（mjlab）为 139 N·m，部署链（`pipeline/sim2sim/g1_robot.py` → `policy_params.txt effort_lim`）为 **88 N·m**。本报告的 MuJoCo 回放用部署上限 88：髋 Roll 预截断峰值 {ms(rr['torque/hip_roll_peak_nm'])} N·m（> 88），饱和占比左 {ms(rr['torque/hip_roll_sat/left'], 3)}、右 {ms(rr['torque/hip_roll_sat/right'], 3)}，且随训练**单调上升**（见 4.2：it4000→it40000 饱和与力矩峰值比同步变大）。"
           f"\n- 饱和发生在承重腿还是摆动腿：nominal 回放中左髋 Roll 承重(>70%)时 {fmt(nom_d['torque']['hip_roll_sat_when_stance']['loaded_gt70'][0], 3)}、摆动(<30%)时 {fmt(nom_d['torque']['hip_roll_sat_when_stance']['swing_lt30'][0], 3)}，**两者同量级，不能说集中在承重腿**。"
           "\n- 判断：绝对量小（≤2%）且 Sim2Sim 全过，当前不是瓶颈；但它是一个**未被训练覆盖的部署限制**——若真机以 88 N·m 为准，后期 checkpoint 比早期 checkpoint 更吃这条余量。需要确认真机硬件上限（139 还是 88）后，再决定是否在训练里用 88 重新做 DR；本轮不改训练。",
           f"\n### 5.3 接触相位\n- 双支撑 {ms(rr['contact/double_support'], 2)}、单支撑 {ms(rr['contact/single_support'], 2)}、腾空 {ms(rr['contact/flight'], 3)}；与参考确定帧一致率 {ms(rr['contact/vs_reference/agreement'], 2)}。不一致主要是“参考判摆动而仿真承重”（{ms(rr['contact/vs_reference/ref_swing_sim_loaded'], 2)}），与参考地面漂移一致：策略在真实刚性地面上本就不会悬空。",

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import core
-from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, S2R_PY, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, read_csv, read_json, say, sh, shell_quote, snapshot_cfgs,
+from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, read_csv, read_json, say, sh, shell_quote, snapshot_cfgs,
                    tmux, tmux_has, tmux_kill_window, tmux_window, tmux_windows, train_procs, write_json)
 
 PM_ENV = f"export PYTHONPATH={REPO / 'pipeline'}:{REPO / 'src'}" + "".join(f" {k}={shell_quote(os.environ[k])}" for k in ("PM_RESULTS", "PM_DATASETS") if k in os.environ)
@@ -153,7 +153,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
             snap = snapshot_cfgs(run, {"train": tcfg, "eval": ecfg, "deploy": dcfg})
             run.update_manifest(config_snapshot=snap, train_cfg_frozen=snap["train"]["frozen_copy"], eval_cfg_frozen=snap["eval"]["frozen_copy"], adopted_finished=adopted)
         run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], eval_cfg=ecfg["name"], deploy_cfg=dcfg["name"], iterations=target, recipe_verified=True, repo_head=_git_head(),
-                            source=str(d.source_pkl()), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
+                            source=str(d.source_dir), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
         return run
     live = [w for w in live_windows(run)]
     procs = train_procs(run.train)
@@ -187,7 +187,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     frozen_train = snap["train"]["frozen_copy"]
     run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], train_cfg_frozen=frozen_train, eval_cfg=ecfg["name"], eval_cfg_frozen=snap["eval"]["frozen_copy"],
                         deploy_cfg=dcfg["name"], iterations=target, config_snapshot=snap, gpu=g, smoke=smoke, created=m.get("created", now()), repo_head=_git_head(),
-                        source=str(d.source_pkl()), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
+                        source=str(d.source_dir), motion_npz=str(d.npz), padded_npz=str(d.padded_npz))
     if smoke:  # smoke runs use their own (tiny) eval budget; write it as the run's eval config
         p = run.pm / "config_snapshot" / "eval__smoke.yaml"
         import yaml
@@ -740,6 +740,16 @@ def short_gate(run: Run, it: int) -> tuple[bool, str]:
 
 
 # ============================================================================================================================= doctor / list
+def _sim2sim_ok() -> bool:
+    try:
+        import mujoco, onnxruntime  # noqa: F401
+        sys.path.insert(0, str(REPO / "pipeline/sim2sim"))
+        import g1_robot
+        return g1_robot.load_sim_model().nu == 29
+    except Exception:
+        return False
+
+
 def cmd_doctor(a):
     ok = True
 
@@ -749,8 +759,7 @@ def cmd_doctor(a):
         print(f"  [{'OK' if cond else 'FAIL'}] {name} {detail}")
     print("PartyMimic pipeline environment check")
     chk("main venv", Path(PY).exists(), PY)
-    chk("sim2real venv (Sim2Sim, deploy assets)", Path(S2R_PY).exists(), S2R_PY)
-    chk("converter (supermimic)", (core.SUPERMIMIC / "scripts/data/gmr_pkl_to_npz.py").exists())
+    chk("Sim2Sim stack (mujoco + onnxruntime + repo G1 model)", _sim2sim_ok(), "")
     chk("C++ framework", (core.CPP / "CMakeLists.txt").exists(), str(core.CPP))
     chk("pretrained checkpoint", (REPO / "checkpoints/g1_mlp.pt").exists())
     chk("dataset root", DATASETS.exists(), str(DATASETS))

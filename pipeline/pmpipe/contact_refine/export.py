@@ -1,7 +1,7 @@
 """contact_refine.export - write a refined motion as a prepare-compatible SuperMimic npz.
 
 body_pos_w / body_quat_w / body_lin_vel_w / body_ang_vel_w / joint_vel are ALL recomputed with the SAME converter code as `./pm prepare`
-(supermimic.data.motion_convert.forward_kinematics, np.gradient velocities, so3 central-difference angular velocity) from the refined root / joints, so every field is
+(pmpipe.motion_fk.forward_kinematics, np.gradient velocities, so3 central-difference angular velocity) from the refined root / joints, so every field is
 mutually consistent (round-trip of an unmodified file reproduces it to float32 precision: verified in the unit tests).  Frame-0 semantics: joint_vel[0] and
 root_lin_vel[0] are the one-sided gradient of the refined trajectory (as prepare does); the padded clip repeats frame 0 with ZERO velocities (prepare.make_padded).
 All original fields (fps, joint_names, body_names, source, input_fps, root_z_offset_m ...) are kept; `contactfix_info` (json) is added.
@@ -14,25 +14,13 @@ from pathlib import Path
 
 import numpy as np
 
-from ..core import SUPERMIMIC, sha256
-
-_mc = None
-
-
-def mc():
-    global _mc
-    if _mc is None:
-        sp = str(SUPERMIMIC / "src")
-        if sp not in sys.path: sys.path.insert(0, sp)
-        from supermimic.data import motion_convert
-        _mc = motion_convert
-    return _mc
+from ..core import sha256
 
 
 def recompute_states(root_p, root_q, q, fps=50.0):
     """-> dict of npz arrays (float32) computed exactly like the converter."""
-    m = mc(); dt = 1.0 / fps
-    mot = m.ResampledMotion(fps=fps, root_pos=root_p, root_quat=root_q, joint_pos=q, root_lin_vel_w=np.gradient(root_p, dt, axis=0), root_ang_vel_w=m._so3_derivative(root_q, dt),
+    from .. import motion_fk as m; dt = 1.0 / fps
+    mot = m.ResampledMotion(fps=fps, root_pos=root_p, root_quat=root_q, joint_pos=q, root_lin_vel_w=np.gradient(root_p, dt, axis=0), root_ang_vel_w=m.so3_derivative(root_q, dt),
                             joint_vel=np.gradient(q, dt, axis=0))
     B = m.forward_kinematics(m.load_g1_model(), mot)
     return dict(joint_pos=q.astype(np.float32), joint_vel=mot.joint_vel.astype(np.float32), body_pos_w=B.pos_w.astype(np.float32), body_quat_w=B.quat_w.astype(np.float32),

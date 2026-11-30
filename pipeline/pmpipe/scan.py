@@ -37,7 +37,7 @@ MAX_SECONDS = 12.0  # default validated run window of the C++ framework (longer 
 def discover(names=None) -> list[str]:
     out = []
     for p in sorted(DATASETS.iterdir()):
-        if p.is_dir() and (p / "robot_motion.pkl").exists() and p.name not in RESERVED and not p.name.startswith("_") and p.name != "tmp":
+        if p.is_dir() and (p / "partymimic").is_dir() and p.name not in RESERVED and not p.name.startswith("_") and p.name != "tmp":
             out.append(p.name)
     return [n for n in out if not names or n in names]
 
@@ -45,7 +45,7 @@ def discover(names=None) -> list[str]:
 def analyse_one(name: str, force=False, log=print) -> dict:
     from .prepare import prepare
     d = Dance(name)
-    rec = dict(dance=name, source=str(d.source_pkl()))
+    rec = dict(dance=name, source=str(d.src_dir / "partymimic"))
     try:
         meta = prepare(d, force=force, log=Logger(d.dir / "logs" / "prepare.log", echo=False))
     except SystemExit as e:  # prepare() dies on a failed QA / converter

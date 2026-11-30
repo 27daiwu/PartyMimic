@@ -16,6 +16,8 @@ dependencies = [
   "torch>=2.7.0",
   "matplotlib",
   "pillow",
+  "onnxruntime",   # Sim2Sim / ONNX parity / deploy-asset export (pipeline/sim2sim)
+  "pyyaml",
 ]
 
 [tool.uv]
