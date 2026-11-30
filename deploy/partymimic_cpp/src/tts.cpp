@@ -48,7 +48,7 @@ void Tts::start(bool enabled, int volume, double est_s_per_char) {
         logf("[tts] audio service ready (SetVolume(%d) rc=%d)", I.volume, rc);
       } catch (const std::exception& e) {
         logf("[tts] audio client init failed: %s (announcements are logged only)", e.what());
-        // V1.8 DDS lifecycle rule (link.hpp / README_PIPELINE.md 16): NO DDS entity of this process is ever destroyed. The AudioClient owns an RPC reader (data_available listener) + writer:
+        // V1.8 DDS lifecycle rule (see the DDS lifecycle rules at the top of link.hpp): NO DDS entity of this process is ever destroyed. The AudioClient owns an RPC reader (data_available listener) + writer:
         // it is parked (leaked on purpose, the process ends with _exit), not reset().
         (void)I.audio.release();
       }

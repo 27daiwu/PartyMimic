@@ -117,7 +117,7 @@ def sh(cmd, *, log=None, env=None, cwd=None, check=False, capture=False, timeout
 
 def py_env(extra: dict | None = None) -> dict:
     """Environment of the training / evaluation / export processes (same as the validated train_ythn.sh)."""
-    cache = REPO / "results/p2/run_20261119/cache"
+    cache = REPO / ".cache/torch_compile"
     e = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{REPO / 'src'}", "OMP_NUM_THREADS": "4"}
     if cache.exists():
         e.update(TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"), TRITON_CACHE_DIR=str(cache / "triton"))

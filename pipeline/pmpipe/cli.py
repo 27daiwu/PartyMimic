@@ -1,4 +1,4 @@
-"""PartyMimic Pipeline V1.0 - command line (./pm).  See README_PIPELINE.md."""
+"""PartyMimic Pipeline V1.0 - command line (./pm).  See README.md ("Pipeline V2.0")."""
 from __future__ import annotations
 
 import argparse
@@ -436,15 +436,6 @@ def cmd_replay(a):
     print(f"[pm] replay: {out['video']}  sheet: {out['sheet']}")
 
 
-def cmd_limits(a):
-    from .limits import run_limits
-    d = _dance(a)
-    run = d.run(getattr(a, "run_id", None))
-    it = a.it or int((read_json(run.final / "final_selection.json", {}) or {}).get("primary"))
-    doc = run_limits(run, it, limits=a.limits, vel_variants=a.vel, n=a.n, procs=a.procs)
-    print(f"[pm] limits study it{it}: {run.reports / f'limits_it{it}' / 'LIMITS_REPORT.md'}")
-
-
 def _auto_snapshot(run: Run):
     """reproducibility snapshot at training start / resume: a failure only warns (never blocks training)."""
     try:
@@ -467,36 +458,6 @@ def cmd_snapshot(a):
     print(f"[pm] repro snapshot: {out}\n     HEAD {man['head'][:12]}  train.patch {man['patches']['train.patch']['sha256'][:12]} ({man['patches']['train.patch']['bytes']} B)  deploy.patch {man['patches']['deploy.patch']['sha256'][:12]}\n"
           f"     untracked files {man['untracked']['copied']} ({man['untracked']['bytes']} B), skipped {len(man['untracked']['skipped'])}; legacy src/tools diff sha12 {man['legacy_src_tools_diff_sha12']}\n"
           f"     rebuild instructions: {out / 'REPRODUCE.md'}   verify: ./pm snapshot {d.name} --verify")
-
-
-def cmd_repair(a):
-    """optional reference repair: rebuild root XY/Z from reliable contact (joints, frame count and timing untouched); --validate = compare with the frozen policy."""
-    from . import repair as RP
-    d = _dance(a)
-    res = RP.repair(d, force=a.force, fc_xy=a.fc_xy)
-    i = res["info"]
-    print(f"[pm] repair {'(reused) ' if res.get('reused') else ''}OK: {res['dance'].npz}\n     padded training clip: {res['dance'].padded_npz}\n     max root move {i['max_dxy_m']:.2f} m XY / {i['max_dz_mm']:.0f} mm Z; joints/frames/timing/orientation unchanged (asserted)")
-    if a.validate:
-        from .repairval import validate
-        run = d.run(getattr(a, "run_id", None))
-        it = a.it or int((read_json(run.final / "final_selection.json", {}) or {}).get("primary"))
-        out = validate(run, it, n_perturb=a.n_perturb, video=not a.no_video)
-        print(f"[pm] repair report: {out['report']}\n     video: {out['video']}\n     verdict: {out['recommendation']['verdict']}")
-
-
-def cmd_abtrain(a):
-    """V1.3: freeze + launch the two short A/B runs (repaired-data run and original-data noise control) in tmux; evaluate later with `./pm abcompare`."""
-    from . import abtest
-    d = _dance(a)
-    out = abtest.launch(d, a.iters)
-    print(f"[pm] V1.3 A/B training started in tmux session {out['session']} (windows: train, monitor): attach with `tmux attach -t {out['session']}`\n     runs: {json.dumps(out['runs'], indent=1)}\n     init sha12 {out['init_sha12']} (== official pretrained widened)")
-
-
-def cmd_abcompare(a):
-    from .abreport import compare
-    d = _dance(a)
-    out = compare(d, video=not a.no_video)
-    print(f"[pm] V1.3 report: {out['report']}\n     video: {out['video']}\n     verdict: {out['verdict']}")
 
 
 def cmd_refprep(a):
@@ -574,43 +535,10 @@ def cmd_finetune(a):
     print(f"[pm] fine-tune started in tmux session {out['session']} (windows train/eval/monitor); target it{out['target']}; log {out['log']}\n     attach: tmux attach -t {out['session']}   status: ./pm ftstatus {a.dance} --run-id {a.run_id}")
 
 
-def cmd_v17labels(a):
-    """V1.7 C2: write the trainable contact-label sidecars <clip>_contact.npz (original + contact-fixed padded clips) into results/<dance>/v17/C_train/labels/. Motion files are not touched."""
-    from . import v17ablate as VA
-    VA.labels(_dance(a), force=a.force)
-
-
-def cmd_v17ablate(a):
-    """V1.7 C2: short (500-2000 it) resume-style fine-tune of a contact-label / contact-aware-reward variant (A0..A4, see v17ablate.VARIANTS); never touches the source run."""
-    from . import v17ablate as VA
-    d = _dance(a)
-    out = VA.launch(d, a.variant, a.iters, seed=a.seed, run_id=a.run_id, extra=a.extra or [], from_ckpt=a.from_ckpt, base_run=a.base_run, num_envs=a.num_envs, gpu=a.gpu, after=a.after, no_eval=not a.eval, ckpt_every=a.ckpt_every, last_every=a.ckpt_every)
-    print(f"[pm] v17-ablate {a.variant} started; log {out['log']}  target it{out['target']}  status: ./pm ftstatus {a.dance} --run-id {a.run_id or 'v17_' + a.variant}")
-
-
 def cmd_ftstatus(a):
     from . import finetune as FT
     d = _dance(a)
     print(FT.status(d.run(a.run_id)))
-
-
-def cmd_ftcompare(a):
-    """V1.6: closed-loop + training comparison of two fine-tune runs (pre-registered protocol FT_PROTOCOL.md). See ftcompare.py."""
-    from . import ftcompare as FC
-    d = _dance(a)
-    out = FC.compare(d, a.a, a.b, a_seeds=a.a_extra or [], b_seeds=a.b_extra or [], it=a.it, ref_a=a.ref_a, ref_b=a.ref_b, out_dir=a.out, n_perturb=a.n_perturb, procs=a.procs, video=not a.no_video, grids=tuple(a.grids.split(",")), tag=a.tag)
-    print(f"[pm] ftcompare: {out['report']}\n     verdict: {out['verdict']}")
-
-
-def cmd_v16export(a):
-    """V1.6: acceptance (ftcompare GO + QA PASS) -> hard re-eval -> ONNX -> Sim2Sim -> C++ package; refuses (rc 5) when the acceptance is not GO. See v16export.py."""
-    from . import v16export as VX
-    d = _dance(a)
-    if not a.run_id:
-        die("--run-id is required")
-    out = VX.v16_export(d, a.run_id, compare_json=a.compare_json, deploy_cfg=a.deploy_cfg, procs=a.procs, dry_run=a.dry_run)
-    print(json.dumps(out, indent=1, ensure_ascii=False, default=str))
-    sys.exit(0 if a.dry_run or out.get("admission") == "PASS" else 1)
 
 
 def cmd_analyze(a):
@@ -802,22 +730,6 @@ def short_gate(run: Run, it: int) -> tuple[bool, str]:
     return ok, "\n".join(txt) + "\n"
 
 
-def cmd_hwaudit(a):
-    """V1.2: hardware profile (official URDF) + per-joint parameter audit across training / evaluator / Sim2Sim / deployment (read-only; never edits deploy assets)."""
-    from . import hwaudit
-    if a.write_profile:
-        p = hwaudit.write_profile()
-        print(f"[pm] hardware profile written: {hwaudit.PROFILE}  ({len(p['joints'])} joints, URDF sha256 {p['urdf']['sha256'][:12]})")
-        return
-    d = _dance(a)
-    run = d.run(getattr(a, "run_id", None))
-    it = a.it or (read_json(run.final / "final_selection.json", {}) or {}).get("primary") or run.ckpts()[-1]
-    out = run.reports
-    res = hwaudit.audit(run.ckpt(int(it)), d.padded_dir, out)
-    hwaudit.write_report(res, out / "HARDWARE_AUDIT.md")
-    print(f"[pm] hardware audit: {out / 'HARDWARE_AUDIT.md'}\n     findings S1={res['counts']['1']} S2={res['counts']['2']} S3={res['counts']['3']}  profile matches URDF: {res['profile']['matches_urdf']}")
-
-
 # ============================================================================================================================= doctor / list
 def cmd_doctor(a):
     ok = True
@@ -855,7 +767,7 @@ def cmd_list(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="pm", description="PartyMimic Pipeline V1.0 - video robot_motion.pkl -> trained policy -> ONNX -> Sim2Sim -> C++ Sim2Real package (offline; never connects to a robot)",
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog="常用: ./pm run <舞蹈> --iters 40000   (一键离线全流程)\n详见 README_PIPELINE.md")
+                                epilog="常用: ./pm run <舞蹈> --iters 40000   (一键离线全流程)\n详见 README.md「Pipeline V2.0」")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, help, dance=True):
@@ -890,31 +802,13 @@ def build_parser():
     s.add_argument("--verify", action="store_true"); s.add_argument("--force", action="store_true"); s.add_argument("--keep", action="store_true", help="--verify: 保留临时重建目录")
     s = add("quality", cmd_quality, "动作质量分析 + 策略闭环回放(四宫格视频) + 模型对比 + 溯源 -> reports/quality/QUALITY_REPORT.md")
     s.add_argument("--its", nargs="*", default=None, help="要对比的迭代数（默认：筛选结果+平衡最高+综合最高，最多3个）"); s.add_argument("--n-perturb", type=int, default=8); s.add_argument("--procs", type=int, default=8); s.add_argument("--no-video", action="store_true")
-    s = add("limits", cmd_limits, "冻结 checkpoint 的髋Roll 力矩/速度上限闭环对比（88/110/139 N·m，不重训、不改部署资产）")
-    s.add_argument("--it", type=int, default=None); s.add_argument("--limits", type=float, nargs="*", default=[88, 110, 139]); s.add_argument("--vel", type=float, nargs="*", default=[20.0]); s.add_argument("--n", type=int, default=8); s.add_argument("--procs", type=int, default=16)
-    s = add("repair", cmd_repair, "可选：按可靠接触重建参考根 XY/Z（关节/帧数/时序不变），--validate 与冻结模型做修复前后对比")
-    s.add_argument("--force", action="store_true"); s.add_argument("--fc-xy", type=float, default=6.0); s.add_argument("--validate", action="store_true"); s.add_argument("--it", type=int, default=None); s.add_argument("--n-perturb", type=int, default=8); s.add_argument("--no-video", action="store_true")
-    s = add("abtrain", cmd_abtrain, "V1.3：冻结历史成果，独立启动 2000 轮 A/B 短程训练（修复数据 + 原始数据噪声对照），不进入长程")
-    s.add_argument("--iters", type=int, default=2000)
-    s = add("abcompare", cmd_abcompare, "V1.3：公共（修复）参考上对比 A/B 模型，预登记判据，输出 GO/NO-GO 与对比视频"); s.add_argument("--no-video", action="store_true")
     s = add("finetune", cmd_finetune, "V1.6：基于已训练 run 的完整状态(last.pt)在指定动作目录上微调（resume 式：保留优化器/EMA/迭代数；tmux+监督器+评估守护）")
     s.add_argument("--from-ckpt", default="40000", help="起点：迭代数 | ckpt_*.pt | last.pt 路径（自动解析到同迭代的完整状态文件）"); s.add_argument("--motion-dir", default=None, help="padded 动作目录（默认=原始 <舞蹈>_padded）")
     s.add_argument("--iters", type=int, required=True, help="追加迭代数（目标 = 起点迭代 + N）"); s.add_argument("--seed", type=int, default=0); s.add_argument("--lr", type=float, default=None, help="覆盖配方 --lr（默认不改）")
     s.add_argument("--mode", choices=["resume", "init"], default="resume"); s.add_argument("--base-run", default=None, help="起点所属 run（默认=default run）"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--gpu", default="auto")
     s.add_argument("--ckpt-every", type=int, default=500); s.add_argument("--last-every", type=int, default=500); s.add_argument("--eval-every", type=int, default=2000); s.add_argument("--eval-also", default="40500,41000")
     s.add_argument("--after", default=None, help="排队：等该 run 的 train_done 后再开始"); s.add_argument("--no-eval", action="store_true"); s.add_argument("--note", default=None)
-    s = add("v17-labels", cmd_v17labels, "V1.7 C2：生成 contact_refine 训练标签侧车 <clip>_contact.npz（原始/修正 padded 各一，不改动作文件）"); s.add_argument("--force", action="store_true")
-    s = add("v17-ablate", cmd_v17ablate, "V1.7 C2：接触标签/接触感知奖励短程消融（A0..A4；resume 式微调，新 run 目录，默认 1000 轮，单种子）")
-    s.add_argument("--variant", required=True); s.add_argument("--iters", type=int, default=1000); s.add_argument("--seed", type=int, default=0); s.add_argument("--from-ckpt", default="40000"); s.add_argument("--base-run", default="robust_d_v1")
-    s.add_argument("--num-envs", type=int, default=None); s.add_argument("--gpu", default="auto"); s.add_argument("--ckpt-every", type=int, default=500); s.add_argument("--after", default=None); s.add_argument("--eval", action="store_true", help="启动评估守护（默认关，省 GPU）")
-    s.add_argument("--extra", nargs="*", default=None, help="额外 train.py 参数（如 --cr_slip=1.0 --cr_zmp_relax=0.5）")
     s = add("ftstatus", cmd_ftstatus, "V1.6：微调 run 状态")
-    s = add("ftcompare", cmd_ftcompare, "V1.6：两个微调 run 的训练与闭环对比（双参考、第三方指标、预登记 GO/NO-GO；协议见 results/<舞蹈>/v16/B_train/FT_PROTOCOL.md）")
-    s.add_argument("--a", required=True, help="对照组 run"); s.add_argument("--b", required=True, help="实验组 run"); s.add_argument("--a-extra", nargs="*", default=None, help="对照组的额外重复 run(不同种子)"); s.add_argument("--b-extra", nargs="*", default=None)
-    s.add_argument("--it", type=int, default=None, help="比较的迭代（默认=各 run 的最终迭代）"); s.add_argument("--ref-a", default=None, help="参考A（原始）padded 目录，默认 <舞蹈>_padded"); s.add_argument("--ref-b", default=None, help="参考B（修正）padded 目录")
-    s.add_argument("--out", default=None, help="输出目录（默认 results/<舞蹈>/v16/B_train）"); s.add_argument("--n-perturb", type=int, default=8); s.add_argument("--procs", type=int, default=16); s.add_argument("--no-video", action="store_true"); s.add_argument("--grids", default="g1234,g4321,hard777", help="评估网格子集（调试用；正式对比用默认）"); s.add_argument("--tag", default="", help="输出文件名后缀，如 _4seed → FT_COMPARE_REPORT_4seed.md / ft_result_4seed.json（不覆盖已有版本）")
-    s = add("v16-export", cmd_v16export, "V1.6：验收(ftcompare=GO 且数据 QA=PASS)→硬复评→ONNX→Sim2Sim→C++ 部署包；验收未通过则拒绝(返回码5)")
-    s.add_argument("--compare-json", default=None); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（若存在）否则 cpp_g1_v3_1 / v3 / v2"); s.add_argument("--procs", type=int, default=16); s.add_argument("--dry-run", action="store_true", help="只检查验收闸门")
     s = sub.add_parser("scan", help="V1.4：扫描数据集中全部舞蹈（prepare + 质量分析），难度排名/数据缺陷/训练推荐，并选出一支低难度舞蹈"); s.set_defaults(fn=cmd_scan)
     s.add_argument("dances", nargs="*", help="只扫描这些舞蹈（默认全部）"); s.add_argument("--force", action="store_true", help="重新转换")
     s = add("replay", cmd_replay, "只生成四宫格闭环回放视频（参考 + 最多3个模型）"); s.add_argument("--its", nargs="*", default=None); s.add_argument("--procs", type=int, default=8); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
@@ -922,7 +816,6 @@ def build_parser():
     train_opts(s); s.add_argument("--train-cfg", default="robust_d_v1"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None); s.add_argument("--source", default=None)
     s.add_argument("--smoke", action="store_true", help="冒烟模式：100 轮、极小评估预算，只验证流程"); s.add_argument("--no-gate", action="store_true"); s.add_argument("--procs", type=int, default=16)
     s.add_argument("--no-package", action="store_true", help="V1.8：跑完 选模/ONNX/Sim2Sim/准入/分析/质量报告 后不自动打包（之后手动 ./pm package；默认行为不变）")
-    s = add("hwaudit", cmd_hwaudit, "硬件 profile(官方URDF) + 29 关节 训练/评估/Sim2Sim/部署 参数审计 -> reports/HARDWARE_AUDIT.md（只读，不改部署）"); s.add_argument("--it", type=int, default=None); s.add_argument("--write-profile", action="store_true", help="仅重新生成 pipeline/configs/hardware/g1_29dof_rev1_0.yaml")
     s = add("contact-refine", cmd_contact_refine, "V1.6 B1：接触识别 + 地面标定 + 支撑脚钉住 + 根XYZ/腿IK 修正 + 预登记数据QA门（只写新文件 results/<舞蹈>/motions/<舞蹈>_contactfix{,_padded}/、results/<舞蹈>/v16/B_contact/）")
     s.add_argument("--analyze-only", action="store_true", help="只诊断原始数据，不修正"); s.add_argument("--force", action="store_true"); s.add_argument("--src", default=None, help="换用其它 50Hz npz（默认 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）")
     s.add_argument("--focus", type=int, default=320, help="重点窗口中心（舞蹈帧；真机/训练帧 = 舞蹈帧+50），默认 320 ≈ 真机 370"); s.add_argument("--video", action="store_true", help="渲染 原始 vs 修正 对照视频（全段 + 焦点慢放）"); s.add_argument("--no-full-video", action="store_true")

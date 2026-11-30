@@ -1,37 +1,49 @@
-# caches and build output
-.cache/
+# ---- Python / editor / local environment
 __pycache__/
 *.pyc
-build_*.log
+.venv/
+.vscode/
+.cache/
 
-# third-party data (downloaded by tools/download_data.sh) and generated assets
+# ---- third-party data (downloaded by tools/download_data.sh) and generated assets
 /data
-# training runs: checkpoints, logs
+
+# ---- run products: never tracked by default (archive them outside the repo, see README "Git 约定")
+results/
 logs/
+build_*.log
+deploy/dist*
+deploy/partymimic_*.zip
+deploy/partymimic_cpp/build/
+deploy/partymimic_cpp/logs/
+deploy/g1_fasttrack/.sdk_target/
+*.zip
+*.tar.gz
+*.log
+sweep_summary*.csv
+tb/
+runs/
+
+# ---- model weights (exceptions: official pretrained init + the C++ framework's frozen self-check assets)
 *.pt
+*.pth
+*.onnx
 !checkpoints/*.pt
-# rendered videos and recorded trajectories (derived from CC BY-NC-ND LAFAN1 motions)
+!deploy/partymimic_cpp/assets/policy.onnx
+
+# ---- trajectories / media derived from CC BY-NC-ND LAFAN1 motions
 *.mp4
 !docs/static/videos/*.mp4
 *.npz
 !assets/motions/**/*.npz
-results/
-# third-party paper
+!pipeline/tests/fixtures/**/*.npz
+
+# ---- experiment reports / stage documents (put them in the archive, not in git)
+*_REPORT.md
+*_PREREG*.md
+*_ANALYSIS.md
+PHASE_*.md
+STAGE_*.md
+
+# ---- third-party paper
 *.pdf
-# virtual environment
-.venv/
-.vscode/
-
-deploy/g1_fasttrack/.sdk_target/
-
-deploy/dist*
-
-deploy/partymimic_*.zip
-deploy/partymimic/test*
-deploy/partymimic/tool*
-
-
-deploy/make_zip.sh
-
-# V1.8 dev build directory of the C++ framework
-deploy/partymimic_cpp/build/

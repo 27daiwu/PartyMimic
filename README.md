@@ -298,6 +298,58 @@ Widening the kernels from 0.35 to 0.6 keeps the five-set mean within noise and r
 and other unseen perturbations ([page: Sim2real](docs/index.html#sim2real)). The shipped checkpoints use the
 project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 
+## Pipeline V2.0：舞蹈参考 → 训练 → Sim2Sim → C++ Sim2Real 部署包（`./pm`）
+
+在上面方法代码之上的工程流水线：`robot_motion.pkl` → 数据转换/QA → robust_d 训练 → 自动评估筛选 → ONNX → Sim2Sim → C++ 部署包 → 日志分析。
+**全程离线，不会连接真机。** 代码在 `pipeline/pmpipe/`，Sim2Sim 控制链在 `pipeline/sim2sim/`，C++ 部署框架在 `deploy/partymimic_cpp/`。
+V2.0 只做工程清理：算法、训练参数、控制律、部署逻辑均未改（Sim2Sim 对 V1.9 A1 包的 15 工况 × 24 初态结果与清理前逐位一致）。
+
+```bash
+./pm doctor                      # 环境自检（venv / GPU / tmux / C++ 框架 / 数据集）
+./pm run <舞蹈名> --iters 40000   # 一键：prepare → train(含 2000 轮闸门) → 评估筛选 → export → sim2sim → package → analyze
+./pm --help
+```
+
+### 命令
+| 阶段 | 命令 |
+|---|---|
+| 数据 | `prepare <舞蹈>`（读 `/home/unitree/motion_datasets/video/<舞蹈>/robot_motion.pkl` → 50 Hz npz + QA + padded 训练片段）、`preview`、`scan`（多舞蹈难度/缺陷扫描）、`refprep`（踝 roll 软限位 / 限速 / 地面标定 / 根-足一致，只写新文件）、`contact-refine` / `contact-qa`（接触修正与数据 QA 门） |
+| 训练 | `train` / `resume` / `stop` / `status`（tmux + 自动续训监督器 + 评估守护 + TensorBoard）、`finetune` / `ftstatus`（基于已训练 run 的 resume 式微调） |
+| 评估/导出 | `eval [--select]`、`export`、`sim2sim`（失败则不准入）、`quality` / `replay`（动作质量、闭环回放、四宫格视频）、`snapshot`（复现快照，`--verify` 校验） |
+| 部署 | `package`（准入 PASS 才出包；默认部署配置 `cpp_g1_v3_2`）、`analyze --logs <真机日志>` |
+| A 线（片段包） | `python -m pmpipe.clippack --dance D --parent <run> --tag T --start S --end E`：从已准入模型 + 舞蹈参考生成连续片段部署包；`python -m pmpipe.clip` 单独构造片段；`pmpipe/clipsim.py` 做带完整指标的 Sim2Sim |
+
+同一舞蹈可有多个 run：加 `--run-id <名>`。产物按舞蹈隔离在 `results/<舞蹈>/`（可用环境变量 `PM_RESULTS` 指向别处，例如仓库外的归档目录）。
+
+### 配置（版本化，训练/部署/评估解耦）
+`pipeline/configs/train/`（`robust_d_v1` 默认；`robust_d_v19` 为逐字副本）、`deploy/`（`cpp_g1_v3_2` 为当前默认，v1–v3_1 仅历史）、`eval/`（`balance_first_v1`）、`hardware/`（G1 29-DoF Rev 1.0 关节限位）。优化时**复制成新文件**，不要原地修改；每个 run 冻结配置副本与 sha256。训练起点为官方预训练 `checkpoints/g1_mlp.pt` 经 `tools/p4_ckpt_surgery.py` 加宽后微调。`src/partymimic/v19.py` 的 `--v19_*` 训练约束默认全部关闭（=V1.8 逐位不变）。
+
+### 评估筛选与准入
+训练中评估守护按固定工况网格评估；训练后对候选做硬复评（不同种子、24 次重复、超分布工况）。规则：nominal 100% 存活且鲁棒存活 ≥ 0.90 才合格；平衡分在最优 2 分内视为同档，同档取还原度最高（`pmpipe/selection.py`，评估守护、硬复评、报告共用）。
+Sim2Sim = C++ guard 等价控制链 + 200 Hz PD + MuJoCo，每工况 24 个初态（10 个真机 WalkRun 站姿 `pipeline/ref_data/walkrun_real_runs` + 14 个插值采样，CLI `--n` 为采样数），15 种工况（延迟/摩擦/KP/推力/噪声）。`pm/admission.json` 中 `real_robot_admission` 仅当 评估合格 ∧ ONNX 一致 ∧ Sim2Sim 通过 才为 `PASS`；**PASS 只表示离线门槛通过，不是真机结论。** 仅供离线检查可用 `--allow-unadmitted`（包名带 `_UNADMITTED`）。
+
+### 部署包
+`./pm package <舞蹈>` 复用 `deploy/partymimic_cpp`（文件白/黑名单读取自 `dev/make_zip.sh`），只替换资产（`policy.onnx / policy_params.txt / motion.bin / fk_chain.txt`）、编译进二进制的哈希常量、selfcheck 黄金动作与按舞蹈时长生成的 `modes.conf`；打包时在开发机编译并跑 `partymimic selfcheck`，必须全 PASS。包 ID（`pmpipe/seal.py`）把框架、资产、部署配置哈希成唯一 ID，运行期 service/runner/guardian 互校，混装/残留进程一律拒绝。zip 内脚本带显式 0755 权限。
+机载（aarch64）：`unzip … && cd partymimic_cpp && ./build.sh && ./start.sh`，操作（F1+F3 加载检查 → L1+A 执行 → 双击 START 交还 WalkRun / L2+B 急停）、退出策略、日志与安全门见部署框架自带的 [`README.md`](deploy/partymimic_cpp/README.md)、[`EXIT_POLICY.md`](deploy/partymimic_cpp/EXIT_POLICY.md)、[`LOGGING.md`](deploy/partymimic_cpp/LOGGING.md)、[`SAFETY_AUDIT.md`](deploy/partymimic_cpp/SAFETY_AUDIT.md)（随包发布，不并入本文件）。真机日志用 `./export_logs.sh` 导出后 `./pm analyze <舞蹈> --logs <tar.gz>` 分析。
+
+### 测试
+```bash
+./pm-test                                   # Python 回归（81 项：流水线、打包/封装、contact_refine、refprep、clip、V1.9 默认关闭逐位等价）
+python deploy/partymimic_cpp/analysis/test_pm_analyze.py <run_dir>     # 日志分析自检（需一个 --sim 回环 run 目录）
+deploy/partymimic_cpp/build/partymimic selfcheck                       # C++ 自检（dev 构建：cd deploy/partymimic_cpp && cmake -S . -B build && make -C build）
+deploy/partymimic_cpp/dev/exit_paths.sh <build_dir> [scenario…]        # C++ 回环场景（不连真机）
+```
+
+### 目录、归档与 Git 约定
+```
+pm / pm-test            入口 / 测试            pipeline/sim2sim/   Sim2Sim 控制链（MuJoCo，需 sim2real 的 py3.10 venv）
+pipeline/ref_data/      真机站姿与难度缓存       assets/oem_poses.json  训练复位用原厂站姿
+.cache/                 离线 G1 MJCF 缓存(s2r_adapter_cache)、torch.compile 缓存(torch_compile)（git 忽略，可重建）
+```
+- **默认不追踪**运行产物、日志、模型权重、实验报告：`results/`、`logs/`、`deploy/dist*`、`*.pt`、`*.onnx`（仅 `checkpoints/*.pt` 与部署框架自带 `deploy/partymimic_cpp/assets/` 例外）、`*.npz`、`*.mp4`、`*.zip` 见 `.gitignore`。
+- 重要实机成功基线（V1.9 A1 / A2 / F5 部署包及其 admission、训练权重、各阶段 results）归档在仓库外 `../PartyMimic_archive/`（见其 `MANIFEST.md`，含部署包 sha256）；需要时 `PM_RESULTS=../PartyMimic_archive/results ./pm status <舞蹈>` 读取。P3 离线框架分支以 `git/p3_branches.bundle` 保存。
+- 已删除的阶段性工具（A/B 对照、V1.6 ftcompare/v16-export、V1.7 标签消融、硬件审计、限幅对比、V1.9 B1/B2 研究脚本与消融配置等）保留在 Git 历史中（提交 `64b13fd`），不重写历史。
+
 ## Attribution and license
 
 PartyMimic is derived from [BlinkMimic](https://github.com/fuyichen0725/blinkmimic), which builds on

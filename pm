@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PartyMimic Pipeline V1.0 entry point. Usage: ./pm <prepare|preview|train|status|resume|stop|eval|export|sim2sim|package|analyze|run|doctor> <dance> [options]   (./pm --help)
+# PartyMimic Pipeline entry point. Usage: ./pm <prepare|preview|train|resume|stop|status|eval|export|sim2sim|package|analyze|run|snapshot|quality|replay|finetune|ftstatus|scan|refprep|contact-refine|contact-qa|doctor|list> <dance> [options]   (./pm --help; docs: README.md)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.local/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$HERE/pipeline:$HERE/src${PYTHONPATH:+:$PYTHONPATH}"

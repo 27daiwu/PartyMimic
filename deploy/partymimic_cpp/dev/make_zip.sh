@@ -5,7 +5,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; OUT="$HERE/../dist"; ST="$OUT/stage_cpp_p5.3/partymimic_cpp"
 cd "$HERE"
-WL=(README.md LOGGING.md P5_3_ANALYSIS.md EXIT_POLICY.md SAFETY_AUDIT.md CMakeLists.txt build.sh start.sh stop.sh ack.sh status.sh export_logs.sh config/site.conf config/modes.conf
+WL=(README.md LOGGING.md EXIT_POLICY.md SAFETY_AUDIT.md CMakeLists.txt build.sh start.sh stop.sh ack.sh status.sh export_logs.sh config/site.conf config/modes.conf
     assets/policy.onnx assets/policy_params.txt assets/motion.bin assets/fk_chain.txt assets/SHA256SUMS
     include/gamepad.hpp
     third_party/onnxruntime/LICENSE third_party/onnxruntime/README.txt third_party/onnxruntime/lib/libonnxruntime.so.1.22.0

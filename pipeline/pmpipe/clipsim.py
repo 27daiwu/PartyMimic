@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V1.9 A line: targeted Sim2Sim of a (clip) reference with FULL per-run metrics (runs in the sim2real py3.10 venv; MuJoCo CPU; no robot connection).
 
-Same deployment control chain as the pipeline Sim2Sim (results/p4/scripts: ONNX stack, authority/ramp, C++ guard semantics, 200 Hz PD, effort clip, delay, push, noise) and the same initial states
+Same deployment control chain as the pipeline Sim2Sim (pipeline/sim2sim: ONNX stack, authority/ramp, C++ guard semantics, 200 Hz PD, effort clip, delay, push, noise) and the same initial states
 (10 archived real WalkRun standing poses + sampled ones, eval_bench.sample_inits) - but the rollout records what the real-robot go/no-go needs: joint-limit margins (ankle roll / pitch),
 joint speed ratios (shoulders separately), torque ratio, tracking error, root attitude and drift, penetration, guard activity, end-pose error for the hand-back.
 usage: S2R_PY clipsim.py --padded-npz P --params policy_params.txt --onnx X --out out.json [--n 14] [--conds nominal,delay10,...] [--procs 8] [--lead 50] [--tail 25]
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "results/p4/scripts"))
+sys.path.insert(0, str(REPO / "pipeline/sim2sim"))
 
 # V1.9 A2 stress conditions beyond the pipeline grid (pushes land in the MIDDLE of a long dance; harsher gains; combined)
 STRESS = {"push_f9": dict(push=dict(t=9.0, v=(0.4, 0, 0))), "push_b9": dict(push=dict(t=9.0, v=(-0.4, 0, 0))), "push_l9": dict(push=dict(t=9.0, v=(0, 0.4, 0))), "push_r9": dict(push=dict(t=9.0, v=(0, -0.4, 0))),

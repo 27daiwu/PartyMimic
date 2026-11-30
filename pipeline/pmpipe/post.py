@@ -111,7 +111,7 @@ def export_model(run: Run, it: int, ecfg: dict, dcfg: dict, log) -> dict:
         last = [l for l in r.stdout.splitlines() if l.startswith("{")][-1]
         write_json(info_p, json.loads(last))
     info = read_json(info_p)
-    v = sh([PY, REPO / "results/p0/verify_deploy_onnx.py", onnx], capture=True)
+    v = sh([PY, REPO / "pipeline/sim2sim/verify_deploy_onnx.py", onnx], capture=True)
     (d / f"{onnx.stem}.verify.log").write_text(v.stdout + v.stderr)
     md = [float(l.split()[1]) for l in v.stdout.splitlines() if l.startswith("max_abs_diff")]
     tol = dcfg.get("onnx_parity_max_abs", 1e-3)

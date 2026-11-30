@@ -5,7 +5,7 @@ Saves EVERYTHING needed to rebuild the code state a training run used, into resu
   train.patch / deploy.patch     full tracked diff vs HEAD (`git diff HEAD --binary --full-index`, binary safe) for the training/pipeline tree and the C++ deploy tree
   untracked/ + untracked_manifest.sha256   every non-ignored untracked file (src/, tools/, pipeline/, deploy/, root files ...) copied with its relative path + sha256
   config/                        pm config snapshot, manifest, args.json, the dance's own training scripts (legacy flat runs)
-  external/                      small git-ignored helpers the pipeline imports from results/p0, results/p4 (sha256 recorded)
+  external/                      (empty since V2.0: the Sim2Sim harness lives in pipeline/sim2sim, tracked)
   env.json / pip_freeze.txt      python / torch / mujoco / mjlab / warp / onnxruntime versions, GPU + driver, OS, CPU, sim2real venv
   inputs.json                    sha256 of init checkpoint, source pkl, motion npz/csv/padded, uv.lock, pyproject.toml, final models
   timeline.json                  training start / resume / rollback timeline parsed from logs/supervisor.log
@@ -35,14 +35,14 @@ from .core import PY, REPO, S2R, S2R_PY, Logger, Run, now, read_json, write_json
 # code groups: the tree hash of each is recorded and re-checked by --verify
 GROUPS = {
     "train_tree": ["src", "tools", "scripts", "manifests", "pyproject.toml", "uv.lock"],        # what `partymimic.train` + the export tools run
-    "pipeline_tree": ["pipeline", "pm", "pm-test", "README_PIPELINE.md"],                      # orchestration (./pm ...)
+    "pipeline_tree": ["pipeline", "pm", "pm-test", "README.md"],                      # orchestration (./pm ...)
     "deploy_tree": ["deploy/partymimic_cpp"],                                                  # the C++ framework a package is built from
 }
-PATCHES = {"train.patch": ["src", "tools", "scripts", "manifests", "pyproject.toml", "uv.lock", "pipeline", "pm", "pm-test", "README_PIPELINE.md", "README.md"],
+PATCHES = {"train.patch": ["src", "tools", "scripts", "manifests", "pyproject.toml", "uv.lock", "pipeline", "pm", "pm-test", "README.md"],
            "deploy.patch": ["deploy"]}
 MAX_COPY_BYTES = 8 << 20          # a single untracked file above this is recorded (sha256) but not copied
 SKIP_RE = re.compile(r"(^|/)(__pycache__|\.venv|\.git|results)(/|$)|\.pyc$")
-EXTERNAL = ["results/p4/scripts/sim2sim_deploy.py", "results/p4/scripts/eval_bench.py", "results/p4/scripts/pm_stack.py", "results/p0/verify_deploy_onnx.py"]
+EXTERNAL = []  # V2.0: the Sim2Sim harness (pipeline/sim2sim) is tracked in git, nothing is imported from git-ignored results/ any more
 LEGACY_DIFF = ["src", "tools"]    # the V1.1 provenance hash ("src_tools_uncommitted_diff_sha12") was `git diff -- src tools`
 
 
@@ -275,7 +275,7 @@ def reproduce_md(run: Run, man: dict, env: dict, tl: dict, inputs: dict) -> str:
     L += ["", "## 2. 环境", "", f"- main venv：python {mv.get('python')}，torch {mv.get('torch')}（CUDA {mv.get('torch_cuda')}），mujoco {mv.get('mujoco')}，mujoco-warp {mv.get('mujoco-warp')}，mjlab {mv.get('mjlab')}，warp-lang {mv.get('warp-lang')}，onnxruntime {mv.get('onnxruntime')}。",
           f"- GPU/驱动：{env['gpu']}；OS {env['os']}；CPU {env['cpu']}（{env['nproc']} 线程，训练脚本固定 OMP_NUM_THREADS=4）。",
           f"- 依赖锁：`uv.lock` sha256 `{inputs.get('uv.lock', {}).get('sha256', '?')[:16]}…`；`uv sync` 复原 main venv，完整包清单见 `pip_freeze.txt`；sim2real venv（Sim2Sim/部署资产）版本见 `env.json`。",
-          "- 仓库外的依赖（git 忽略）：`external/` 下 4 个脚本（results/p0、results/p4）和 sim2real 仓库（`MANIFEST.json: sim2real_repo`）。", "",
+          "- 仓库外的依赖：sim2real 仓库（`MANIFEST.json: sim2real_repo`）。", "",
           "## 3. 输入数据（sha256 前 16 位）", ""]
     for k, v in inputs.items():
         if k == "final_models":
@@ -291,7 +291,7 @@ def reproduce_md(run: Run, man: dict, env: dict, tl: dict, inputs: dict) -> str:
           "", "## 5. 哪些部分做不到逐位复现（请勿期望）", "",
           "1. **GPU 浮点原子累加**：mujoco-warp 求解器与 PyTorch 的 CUDA 归约使用原子加，累加顺序不确定；同一代码、同一随机种子在同一台机器上跑两次，轨迹也会在首次碰撞后分歧，并被闭环放大。可复现的是**配方与统计结果**（评估分数在噪声范围内），不是逐位权重。",
           "2. **CUDA / 驱动 / GPU 型号**：不同 SM 架构、cuDNN/cuBLAS 内核选择、TF32/bf16 路径都会改变数值；`env.json` 记录了本次的组合。",
-          "3. **`torch.compile` / inductor / triton 缓存**：缓存不同可能选择不同融合与内核（训练脚本把缓存目录指向 results/p2/…/cache，不在快照内）。",
+          "3. **`torch.compile` / inductor / triton 缓存**：缓存不同可能选择不同融合与内核（训练脚本把缓存目录指向 .cache/torch_compile，不在快照内）。",
           "4. **并行环境数与多线程**：`num_envs=4096`、`OMP_NUM_THREADS=4` 已记录；改变会改变随机数消耗顺序。",
           "5. **评估**：评估器网格与种子固定，但评估本身同样在 GPU 上跑（多种子 std 约 0.1–0.3 分，见 QUALITY_REPORT）。",
           "6. **取回的外部状态**：sim2real 仓库如有未提交改动，只记录了 diff 哈希。", ""]

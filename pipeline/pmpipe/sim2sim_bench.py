@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sim2Sim closed-loop bench for ANY dance (runs in the sim2real py3.10 venv; MuJoCo; no robot connection).
 
-Thin wrapper over the P4 harness (results/p4/scripts/{sim2sim_deploy,eval_bench,pm_stack}.py = deployment control chain: authority/ramp, C++ guard
+Thin wrapper over the P4 harness (pipeline/sim2sim/{sim2sim_deploy,eval_bench,pm_stack}.py = deployment control chain: authority/ramp, C++ guard
 semantics, 200 Hz PD, effort clip, delay) - reused unchanged. This wrapper only points it at
   * the run's own deploy params (policy_params.txt generated for THIS policy, so Sim2Sim uses exactly what the package will contain),
   * the dance's padded reference (what motion.bin + the 1 s lead-in replay in the C++ runner),
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "results/p4/scripts"))
+sys.path.insert(0, str(REPO / "pipeline/sim2sim"))
 
 
 def _pop(flag):

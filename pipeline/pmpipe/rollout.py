@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Closed-loop MuJoCo rollout with FULL physical logging (runs in the sim2real py3.10 venv; no robot connection).
 
-Same deployment control chain as the Sim2Sim bench (results/p4/scripts: ONNX policy stack, authority/ramp, C++ guard semantics, 200 Hz PD,
+Same deployment control chain as the Sim2Sim bench (pipeline/sim2sim: ONNX policy stack, authority/ramp, C++ guard semantics, 200 Hz PD,
 effort clip, optional delay) - reused unchanged - but initialised ON the reference (world frames coincide at t=0, zero velocity) and recording
 everything the quality analysis needs, at the 50 Hz control rate:
   root pose / velocity, joint positions + velocities, CoM, per-foot ground-contact normal force + centre of pressure (from MuJoCo contact
@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "results/p4/scripts"))
+sys.path.insert(0, str(REPO / "pipeline/sim2sim"))
 
 
 def _pop(flag):

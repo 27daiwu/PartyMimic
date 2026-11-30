@@ -25,7 +25,7 @@ import numpy as np
 for _k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
     os.environ.pop(_k, None)
 S2R = Path(os.environ.get("PM_SIM2REAL", Path(__file__).resolve().parents[3] / "sim2real_party_p0_patched"))
-CACHE = Path(os.environ.get("PM_P2_CACHE", Path(__file__).resolve().parents[2] / "results/p2/run_20261119/sim2real_adapter/cache"))
+CACHE = Path(os.environ.get("PM_P2_CACHE", Path(__file__).resolve().parents[2] / ".cache/s2r_adapter_cache"))
 for k, v in {"HF_HOME": CACHE / "huggingface", "HF_HUB_CACHE": CACHE / "huggingface/hub", "HUGGINGFACE_HUB_CACHE": CACHE / "huggingface/hub",
              "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"}.items():
     os.environ.setdefault(k, str(v))

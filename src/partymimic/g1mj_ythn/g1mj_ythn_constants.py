@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from partymimic.g1mj.g1mj_constants import SPEC as BASE
 
-_poses = os.environ.get("PM_P4_OEM_POSES", "/home/unitree/workwpace/zjy_ws/PartyMimic/results/p4/oem_poses.json")
+_poses = os.environ.get("PM_P4_OEM_POSES", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "assets", "oem_poses.json"))
 OEM_POSES = tuple(tuple(float(x) for x in p) for p in json.load(open(_poses))) if os.path.exists(_poses) else ()
 
 _dr = replace(

@@ -173,41 +173,6 @@ class TestV11(unittest.TestCase):
         pr2 = Q.dead_reckon(root, foot + root[:, None, :], np.ones((T, 2), bool)); self.assertAlmostEqual(float(np.linalg.norm(pr2[-1] - pr2[0])), 0.0, places=6)  # feet carried with the root -> no net motion
 
 
-class TestHardwareProfile(unittest.TestCase):
-    """V1.2: the hardware profile is the single source of truth and must stay tied to the official URDF and the policy joint order."""
-
-    def setUp(self):
-        from pmpipe import hwaudit
-        self.H = hwaudit; self.prof = hwaudit.load_profile()
-
-    def test_profile_parses_with_29_joints_in_policy_order(self):
-        j = self.prof["joints"]
-        self.assertEqual(len(j), 29); self.assertEqual([x["index"] for x in j], list(range(29)))
-        self.assertEqual([x["name"] for x in j], self.H.policy_joint_order())
-        for x in j:
-            for k in ("effort_nm", "velocity_rad_s", "lower_rad", "upper_rad", "source", "group"):
-                self.assertIn(k, x); 
-            self.assertGreater(x["effort_nm"], 0); self.assertGreater(x["velocity_rad_s"], 0); self.assertLess(x["lower_rad"], x["upper_rad"])
-        self.assertEqual(self.prof["mode_machine"]["value_used_by_deployment"], 5)
-
-    def test_profile_matches_urdf_and_hash(self):
-        self.assertEqual(self.prof["urdf"]["sha256"], self.H.sha256(self.H.URDF), "URDF changed: regenerate the profile with `./pm hwaudit <dance> --write-profile` and re-audit")
-        u = self.H.parse_urdf()
-        for x in self.prof["joints"]:
-            r = u[x["name"]]
-            self.assertEqual((x["effort_nm"], x["velocity_rad_s"], x["lower_rad"], x["upper_rad"]), (r["effort"], r["velocity"], r["lower"], r["upper"]), x["name"])
-
-    def test_hip_roll_is_139_and_20_per_official_urdf(self):
-        h = {x["name"]: x for x in self.prof["joints"]}
-        for n in ("left_hip_roll_joint", "right_hip_roll_joint"):
-            self.assertEqual((h[n]["effort_nm"], h[n]["velocity_rad_s"]), (139.0, 20.0))
-
-    def test_deploy_params_not_modified_by_audit(self):
-        # the audit is read-only: the frozen SSB deployment params keep the (known, reported) 88 N.m hip-roll value until the hardware is confirmed
-        P = self.H.read_policy_params(self.H.DEPLOY_PARAMS)
-        self.assertEqual(P["names"], self.H.policy_joint_order()); self.assertEqual(P["effort_lim"][1], 88.0)
-
-
 class TestV12Sim2SimInits(unittest.TestCase):
     """Sim2Sim initial-state accounting: `n` (config / CLI --n) = sampled states, total = n + 10 real standing poses."""
     S2R_PY = core.S2R_PY
@@ -216,7 +181,7 @@ class TestV12Sim2SimInits(unittest.TestCase):
         if not Path(self.S2R_PY).exists():
             self.skipTest("sim2real venv missing")
         code = ("import sys; sys.path.insert(0, %r)\nimport eval_bench\neval_bench.LOGS = %r\n"
-                "print([len(eval_bench.sample_inits(n)) for n in (0, 3, 14)], len(eval_bench.real_poses()))") % (str(core.REPO / "results/p4/scripts"), str(core.REPO / "pipeline/ref_data/walkrun_real_runs"))
+                "print([len(eval_bench.sample_inits(n)) for n in (0, 3, 14)], len(eval_bench.real_poses()))") % (str(core.REPO / "pipeline/sim2sim"), str(core.REPO / "pipeline/ref_data/walkrun_real_runs"))
         r = __import__("subprocess").run([self.S2R_PY, "-c", code], capture_output=True, text=True, cwd=str(core.REPO))
         self.assertEqual(r.returncode, 0, r.stderr[-500:])
         self.assertEqual(r.stdout.strip().splitlines()[-1], "[10, 13, 24] 10")
@@ -292,68 +257,6 @@ class TestV12Snapshot(unittest.TestCase):
             self.assertEqual((h, n), (st["trees"]["train_tree"]["sha256"], st["trees"]["train_tree"]["files"]))
         finally:
             shutil.rmtree(rb, ignore_errors=True)
-
-    def test_real_ythn_snapshot_manifest_if_present(self):
-        from pmpipe import repro
-        d = core.REPO / "results/ythn/repro"
-        if not (d / "MANIFEST.json").exists():
-            self.skipTest("no ythn snapshot")
-        man = json.loads((d / "MANIFEST.json").read_text())
-        for name, v in man["patches"].items():
-            self.assertEqual(repro.sha256_file(d / name), v["sha256"])
-        for line in (d / "untracked_manifest.sha256").read_text().splitlines():
-            sha, rel = line.split("  ", 1); self.assertEqual(repro.sha256_file(d / "untracked" / rel), sha, rel)
-
-
-class TestRepair(unittest.TestCase):
-    def test_label_replica_and_exactness(self):
-        import numpy as np, tempfile
-        from pmpipe import repair as P
-        from pmpipe.core import Dance
-        d = Dance("ythn")
-        if not d.npz.exists(): self.skipTest("ythn motion not present")
-        with tempfile.TemporaryDirectory() as t:
-            res = P.repair_npz(d.npz, Path(t) / "r.npz"); a, b = np.load(d.npz, allow_pickle=True), np.load(Path(t) / "r.npz", allow_pickle=True)
-            for k in ("joint_pos", "joint_vel", "body_quat_w", "body_ang_vel_w"): self.assertTrue(np.array_equal(a[k], b[k]), k)
-            self.assertEqual(a["body_pos_w"].shape, b["body_pos_w"].shape)
-            # rigid per-frame translation: body-to-pelvis offsets are unchanged
-            ra, rb = a["body_pos_w"] - a["body_pos_w"][:, :1], b["body_pos_w"] - b["body_pos_w"][:, :1]; self.assertTrue(np.allclose(ra, rb, atol=1e-5))
-            self.assertAlmostEqual(float(b["body_pos_w"][0, 0, 0]), float(a["body_pos_w"][0, 0, 0]), places=5)  # original XY start kept
-
-    def test_limit_variant_only_touches_hip_roll(self):
-        import tempfile
-        from pmpipe.limits import variant_params
-        src = REPO / "results/ythn/final/assets/it040000/policy_params.txt"
-        if not src.exists(): self.skipTest("assets missing")
-        with tempfile.TemporaryDirectory() as t:
-            dst = variant_params(src, Path(t) / "p.txt", 110.0, 20.0); a, b = src.read_text().splitlines(), dst.read_text().splitlines()
-            diff = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]; self.assertEqual(len(diff), 2)  # effort_lim and vel_lim lines only
-            e = [l for l in b if l.startswith("effort_lim")][0].split(); self.assertEqual((float(e[3]), float(e[9])), (110.0, 110.0))
-
-
-class TestAB(unittest.TestCase):
-    def _M(self, a, b, c, spread=None):
-        from pmpipe import abtest as AB
-        base = {n: dict(mean=1.0) for n in list(AB.DYNAMICS) + list(AB.FIDELITY)}
-        return {"orig": {n: dict(mean=a.get(n, 1.0)) for n in base}, "rep": {n: dict(mean=b.get(n, 1.0)) for n in base}, "ctrl": {n: dict(mean=c.get(n, 1.0)) for n in base}}
-
-    def test_decide_requires_better_than_both_and_noise(self):
-        from pmpipe import abtest as AB
-        M = self._M({"pen_dance_max_mm": 6.0}, {"pen_dance_max_mm": 5.0}, {"pen_dance_max_mm": 7.0})   # B beats both by >10%, spread 1.0 < gain 1.0? gain = 1.5 >= need max(0.6, 0.3, 1.0)
-        self.assertEqual(AB.decide(M)["pen_dance_max_mm"]["status"], "improved")
-        M = self._M({"pen_dance_max_mm": 6.0}, {"pen_dance_max_mm": 5.0}, {"pen_dance_max_mm": 4.0})   # C is better than B: not an improvement
-        self.assertNotEqual(AB.decide(M)["pen_dance_max_mm"]["status"], "improved")
-        M = self._M({"cop_margin_p05_mm": 9.0}, {"cop_margin_p05_mm": 5.0}, {"cop_margin_p05_mm": 9.5})  # higher is better -> degraded
-        self.assertEqual(AB.decide(M)["cop_margin_p05_mm"]["status"], "degraded")
-
-    def test_verdict_needs_three_and_no_degradation(self):
-        from pmpipe import abtest as AB
-        mk = lambda st: {n: dict(status=st.get(n, "unchanged"), group="dynamics" if n in AB.DYNAMICS else "fidelity") for n in list(AB.DYNAMICS) + list(AB.FIDELITY)}
-        rob = {"s": dict(A=1.0, B=1.0, C=1.0)}
-        self.assertFalse(AB.verdict(mk({"foot_slip_mps": "improved", "pen_dance_max_mm": "improved"}), rob)["go"])
-        self.assertTrue(AB.verdict(mk({"foot_slip_mps": "improved", "pen_dance_max_mm": "improved", "hr_peak_nm": "improved"}), rob)["go"])
-        self.assertFalse(AB.verdict(mk({"foot_slip_mps": "improved", "pen_dance_max_mm": "improved", "hr_peak_nm": "improved", "jmae_rad": "degraded"}), rob)["go"])
-        self.assertFalse(AB.verdict(mk({"foot_slip_mps": "improved", "pen_dance_max_mm": "improved", "hr_peak_nm": "improved"}), {"s": dict(A=1.0, B=0.9, C=1.0)})["go"])
 
 
 class TestV14(unittest.TestCase):
@@ -599,8 +502,6 @@ class TestV18Deploy(unittest.TestCase):
         self.assertEqual(c["name"], "cpp_g1_v3_2"); self.assertTrue(c["v18"]["package_identity"]); self.assertTrue(c["v16"]["no_authorisation"]); self.assertNotIn("authz", c["v16"])
         for n in ("cpp_g1_v1", "cpp_g1_v2", "cpp_g1_v3", "cpp_g1_v3_1"):
             self.assertEqual(core.load_cfg("deploy", n)["name"], n)  # old configs kept
-        from pmpipe import v16export
-        self.assertEqual(v16export.default_deploy_cfg(), "cpp_g1_v3_2")
 
     def _stage(self, d):
         st = Path(d) / "partymimic_cpp"
@@ -681,7 +582,7 @@ class TestV18Deploy(unittest.TestCase):
         tts = (core.CPP / "include/pm/tts.hpp").read_text()
         self.assertIn("版本不一致", tts); self.assertIn("存在残留进程", tts)
         self.assertNotIn("robust_d it12000", run)  # the stale policy name in the admission text is gone
-        # DDS lifecycle rule (README_PIPELINE 16): nothing destroys a DDS entity
+        # DDS lifecycle rule (README.md): nothing destroys a DDS entity
         for f in (core.CPP / "src").glob("*.cpp"):
             txt = f.read_text()
             self.assertNotRegex(txt, r"CloseChannel\(|dds_delete|audio\.reset\(\)", f.name)

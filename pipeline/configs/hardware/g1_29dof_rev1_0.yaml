@@ -1,5 +1,5 @@
 # Hardware profile g1_29dof_rev1_0 - SINGLE SOURCE OF TRUTH for G1 29-DoF Rev 1.0 joint limits.
-# Generated from the official URDF by `./pm hwaudit --write-profile` (pmpipe/hwaudit.py); do not edit numbers by hand,
+# Generated from the official URDF (G1 29-DoF Rev 1.0; the audit tool was removed in V2.0, see git history); do not edit numbers by hand,
 # regenerate. The unit test checks every number against the URDF and the recorded sha256.
 profile: g1_29dof_rev1_0
 version: 1.2.0

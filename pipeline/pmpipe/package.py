@@ -280,7 +280,7 @@ def dev_build_check(stage: Path, work: Path, A: Path, log) -> dict:
 def replica_vs_golden(A: Path, hpp: Path) -> float:
     import sys
     import numpy as np
-    sys.path.insert(0, str(REPO / "results/p4/scripts"))
+    sys.path.insert(0, str(REPO / "pipeline/sim2sim"))
     from pm_stack import Stack, load_motion, load_params
     t = hpp.read_text()
     G = {k: np.array([float(x) for x in re.search(rf"GOLDEN_{k}\[\] = \{{([^}}]*)\}}", t).group(1).split(",")]) for k in ("Q", "DQ", "QUAT", "GYRO", "ACTION")}

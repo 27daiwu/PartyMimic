@@ -1,4 +1,4 @@
-"""V1.9 B2 tests: training-side constraint terms (src/partymimic/v19.py) are OFF by default and bit-identical to the V1.8 reward (golden hashes recorded from
+"""V1.9 training-side constraint tests: training-side constraint terms (src/partymimic/v19.py) are OFF by default and bit-identical to the V1.8 reward (golden hashes recorded from
 `git show HEAD:src/partymimic/mdp.py` before the change); behaviour of each term; config files; train.py defaults.  CPU only (no GPU lock needed)."""
 import hashlib
 import re
@@ -12,8 +12,8 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src")); sys.path.insert(0, str(REPO / "pipeline"))
-MOT = REPO / "results/shuo_ai_ni/motions/shuo_ai_ni_padded"
-# golden hashes of reward(eval) / reward(w_contact=0.5) / obs / termination on seeded random states, computed with the HEAD (pre-B2) mdp.py (results/shuo_ai_ni/v19/B_train/equiv_check.py head)
+MOT = REPO / "pipeline/tests/fixtures/shuo_ai_ni_padded"  # reference clip fixture (1.8 MB)
+# golden hashes of reward(eval) / reward(w_contact=0.5) / obs / termination on seeded random states, computed with the HEAD (pre-B2) mdp.py 
 GOLD = {"eval": "9b41f6d020f3bfa8", "train": "7100e29c014ed2bc", "obs": "62f1d7520768a4bc", "term": "36db23aabf91b07e"}
 V1_SHA = "eaf28c178d21f6b47a89a69e8f20d93aa18989a57ad8a959e17ca4dd56106ce1"
 
@@ -148,15 +148,10 @@ class TestV19(unittest.TestCase):
     def test_configs(self):
         base = yaml.safe_load((REPO / "pipeline/configs/train/robust_d_v1.yaml").read_text())
         self.assertEqual(hashlib.sha256((REPO / "pipeline/configs/train/robust_d_v1.yaml").read_bytes()).hexdigest(), V1_SHA)  # v1 is never edited in place
-        for k in ("ankle", "slip", "pen", "vel", "all", "ctrl", "sat"):
-            c = yaml.safe_load((REPO / f"pipeline/configs/train/robust_d_v19_{k}.yaml").read_text())
-            self.assertEqual(c["name"], f"robust_d_v19_{k}")
-            self.assertEqual(c["train_args"][:len(base["train_args"])], base["train_args"])  # every v1 argument unchanged, same order
-            extra = c["train_args"][len(base["train_args"]):]
-            self.assertTrue(all(e.startswith("--v19_") for e in extra), extra)
-            for key in ("robot", "seed", "num_envs", "init", "iterations"):
-                self.assertEqual(c[key], base[key])
-        self.assertEqual(yaml.safe_load((REPO / "pipeline/configs/train/robust_d_v19_ctrl.yaml").read_text())["train_args"], base["train_args"])
+        c = yaml.safe_load((REPO / "pipeline/configs/train/robust_d_v19.yaml").read_text())
+        self.assertEqual(c["name"], "robust_d_v19"); self.assertEqual(c["train_args"], base["train_args"])  # verbatim copy of v1 (recipe unchanged)
+        for key in ("robot", "seed", "num_envs", "init", "iterations"):
+            self.assertEqual(c[key], base[key])
 
     def test_train_defaults_off(self):
         src = (REPO / "src/partymimic/train.py").read_text()
