@@ -11,6 +11,7 @@
 #include <sys/utsname.h>
 
 #include "pm/frozen.hpp"
+#include "pm/identity.hpp"
 #include "pm/version.hpp"
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,7 @@ std::vector<std::string> guardian_cmdline(const GuardianCmd& c) {
   std::vector<std::string> a = {c.self, "guardian", "--iface", c.iface, "--domain", std::to_string(c.domain), "--report", c.report, "--max-run-s", "604800"};
   if (c.sim) a.push_back("--sim");
   if (!c.entry_fsm.empty()) { a.push_back("--entry-fsm"); a.push_back(c.entry_fsm); }
+  if (!c.expect_id.empty()) { a.push_back("--expect-id"); a.push_back(c.expect_id); }  // V1.8: the child refuses to run if it is another build than the service that starts it
   return a;
 }
 std::vector<std::string> runner_cmdline(const RunnerCmd& c) {
@@ -68,6 +70,7 @@ std::vector<std::string> runner_cmdline(const RunnerCmd& c) {
   if (!c.announce_wait_s.empty()) { a.push_back("--announce-wait-s"); a.push_back(c.announce_wait_s); }
   if (!c.unconfirmed_hold_s.empty()) { a.push_back("--unconfirmed-hold-s"); a.push_back(c.unconfirmed_hold_s); }
   if (c.sim) a.push_back("--sim");
+  if (!c.expect_id.empty()) { a.push_back("--expect-id"); a.push_back(c.expect_id); }
   return a;
 }
 
@@ -160,7 +163,7 @@ Site Site::load(const std::string& path) {
       "torque_meas_fault_frac", "torque_meas_fault_ticks", "max_tilt_rad", "max_gyro_rad_s", "pos_margin_rad", "target_speed_frac", "torque_cmd_frac", "diverge_rad", "diverge_ticks",
       "loop_overrun_factor", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
       "l2b_hold_s", "exit_confirm_timeout_s", "exit_fsm_poll_s", "exit_dwell_s", "exit_stable_window_s", "exit_min_stable_polls", "exit_mismatch_fail_s", "exit_unconfirmed_hold_s",
-      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "announce_s_per_char"};
+      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "announce_s_per_char", "package_id"};
   for (auto& kvp : kv.m) {
     bool k = false;
     for (const char* n : known) k = k || kvp.first == n;
@@ -196,6 +199,7 @@ bool GuardianAlive::read(const std::string& path, GuardianAlive& g) {
   for (int i = 0; i < 4; i++) {  // tolerate a concurrent rewrite
     if (kv.load(path) && kv.has("t")) {
       g.t = kv.num("t", 0); g.pid = (int)kv.num("pid", 0); g.user_writers = (int)kv.num("user_writers", 0); g.iface = kv.str("iface", "");
+      g.ppid = (int)kv.num("ppid", 0); g.pkg = kv.str("pkg", "");
       g.exit_phase = kv.str("exit_phase", "NONE"); g.exit_owner = kv.str("exit_owner", "none"); g.exit_t = kv.num("exit_t", 0);
       return true;
     }
@@ -204,8 +208,8 @@ bool GuardianAlive::read(const std::string& path, GuardianAlive& g) {
   return false;
 }
 void GuardianAlive::write(const std::string& path, const GuardianAlive& g) {
-  char b[384];
-  snprintf(b, sizeof b, "t %.6f\npid %d\niface %s\nuser_writers %d\nexit_phase %s\nexit_owner %s\nexit_t %.3f\n", g.t, g.pid, g.iface.c_str(), g.user_writers, g.exit_phase.c_str(), g.exit_owner.c_str(), g.exit_t);
+  char b[512];
+  snprintf(b, sizeof b, "t %.6f\npid %d\nppid %d\npkg %s\niface %s\nuser_writers %d\nexit_phase %s\nexit_owner %s\nexit_t %.3f\n", g.t, g.pid, g.ppid, g.pkg.empty() ? "-" : g.pkg.c_str(), g.iface.c_str(), g.user_writers, g.exit_phase.c_str(), g.exit_owner.c_str(), g.exit_t);
   write_atomic(path, b);  // atomic: readers never see a half-written file
 }
 
@@ -262,7 +266,7 @@ std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::st
   uname(&u);
   char host[128] = {0};
   gethostname(host, sizeof host - 1);
-  std::string s = "{" + jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("build_stamp", PM_BUILD_STAMP) + "," + jstr("policy_name", PM_POLICY_NAME) + "," +
+  std::string s = "{" + jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jstr("framework_hash", PM_FRAMEWORK_HASH) + "," + jstr("deploy_cfg", PM_DEPLOY_CFG) + "," + jstr("build_stamp", PM_BUILD_STAMP) + "," + jstr("policy_name", PM_POLICY_NAME) + "," + jnum("runner_pid", (double)getpid()) + "," +
                   jstr("root", p.root) + "," + jstr("host", host) + "," + jstr("machine", u.machine) + "," + jstr("kernel", u.release) + "," + jnum("wall_at_write", wall()) + "," + jnum("mono_at_write", mono()) + "," +
                   "\"sha256\":{" + jstr("executable", h.exe) + "," + jstr("policy_onnx", h.policy) + "," + jstr("policy_params", h.params) + "," + jstr("motion_bin", h.motion) + "," + jstr("fk_chain", h.fk_chain) + "," +
                   jstr("site_conf", h.site_conf) + "," + jstr("modes_conf", h.modes_conf) + "}," +
@@ -270,6 +274,49 @@ std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::st
                   jbool("policy_frozen_ok", h.policy_ok) + "," + jbool("params_frozen_ok", h.params_ok) + "," + jbool("motion_frozen_ok", h.motion_ok);
   if (!extra.empty()) s += "," + extra;
   return s + "}";
+}
+
+bool identity_gate(const Paths& p, bool sim, const std::string& expect_id, bool include_assets, std::string& why) {
+  SealReport r = check_seal(p.root, sim, include_assets);
+  if (!expect_id.empty() && expect_id != self_identity().package_id) { r.ok = false; r.problems.push_back("started by a process of package " + expect_id + " but this executable is package " + self_identity().package_id + " (older/newer service or script with a different build)"); }
+  for (auto& w : r.warnings) logf("identity WARNING: %s", w.c_str());
+  if (r.ok) return true;
+  why = "VERSION MISMATCH: " + r.summary().substr(10) + "  [executable: " + identity_line() + "]";
+  return false;
+}
+
+int run_version(int argc, char** argv, const Paths&) {
+  const Identity& i = self_identity();
+  bool json = false;
+  for (int k = 0; k < argc; k++) if (!strcmp(argv[k], "--json")) json = true;
+  if (json) printf("{%s,%s,%s,%s,%s,%s}\n", jstr("version", i.version).c_str(), jstr("package_id", i.package_id).c_str(), jstr("framework_hash", i.framework_hash).c_str(), jstr("deploy_cfg", i.deploy_cfg).c_str(), jstr("policy_name", i.policy_name).c_str(), jbool("sealed", i.sealed).c_str());
+  else printf("%s\n", identity_line().c_str());
+  return 0;
+}
+
+int run_seal(int argc, char** argv, const Paths& p) {
+  bool sim = false;
+  for (int k = 0; k < argc; k++) if (!strcmp(argv[k], "--sim")) sim = true;
+  SealReport r = check_seal(p.root, sim, true);
+  printf("%s | %s\n", identity_line().c_str(), r.summary().c_str());
+  for (auto& w : r.warnings) printf("WARNING: %s\n", w.c_str());
+  return r.ok ? 0 : 2;
+}
+
+int run_procs(int argc, char** argv, const Paths& p) {
+  bool sim = false, clean = false;
+  for (int k = 0; k < argc; k++) { if (!strcmp(argv[k], "--sim")) sim = true; else if (!strcmp(argv[k], "--cleanup")) clean = true; }
+  std::vector<ProcInfo> v = conflicting_procs(scan_procs(), (int)getpid(), sim, p.logs);
+  if (v.empty()) { printf("no other %s partymimic service/runner/guardian process of this user%s\n", sim ? "sim" : "real-target", sim ? " (same logs dir)" : ""); return 0; }
+  printf("%zu other partymimic process(es):\n%s", v.size(), procs_text(v).c_str());
+  if (!clean) return 3;
+  CleanupResult c = cleanup_stale(v, [] { return lock_probe(DEFAULT_LOCK).held; });
+  for (auto& a : c.actions) printf("  %s\n", a.c_str());
+  if (!c.refused.empty()) printf("REFUSED: %s\n", c.refused.c_str());
+  for (auto& r : c.remaining) printf("  STILL RUNNING: %s\n", r.c_str());
+  v = conflicting_procs(scan_procs(), (int)getpid(), sim, p.logs);
+  printf("%s\n", v.empty() ? "clean: no other framework process remains" : "NOT clean: framework processes remain (see above)");
+  return v.empty() ? 0 : 3;
 }
 
 void fast_exit(int rc) {
@@ -306,7 +353,7 @@ std::string json_find_string(const std::string& doc, const std::string& key) {
 int main(int argc, char** argv) {
   using namespace pm;
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
-    printf("usage: partymimic service|runner|guardian|release|selfcheck [options]   (normally started by ./start.sh)\n");
+    printf("usage: partymimic service|runner|guardian|release|selfcheck|version|seal|procs [options]   (normally started by ./start.sh)\n");
     return argc < 2 ? 2 : 0;
   }
   Paths p = Paths::resolve();
@@ -318,6 +365,9 @@ int main(int argc, char** argv) {
   else if (cmd == "release") rc = run_release(argc - 2, argv + 2, p);
   else if (cmd == "selfcheck") rc = run_selfcheck(argc - 2, argv + 2, p);
   else if (cmd == "logtool") rc = run_logtool(argc - 2, argv + 2, p);
+  else if (cmd == "version") rc = run_version(argc - 2, argv + 2, p);
+  else if (cmd == "seal") rc = run_seal(argc - 2, argv + 2, p);
+  else if (cmd == "procs") rc = run_procs(argc - 2, argv + 2, p);
   else { fprintf(stderr, "unknown command %s\n", cmd.c_str()); return 2; }
   fflush(stdout);
   fflush(stderr);

@@ -103,6 +103,8 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
+    v19_soft_sat = None  # V1.9 (B2): callable target -> soft-saturated target (set by train.py --v19_soft_sat_margin); None = off
+
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
@@ -439,6 +441,8 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        if self.v19_soft_sat is not None:  # V1.9 (B2) opt-in, NOT deployable (diagnostic): action -> target soft saturation before the guard clamp
+            target = self.v19_soft_sat(target)
         if self.spec.dr.target_clip is not None:  # deployment guard semantics: the target never leaves the hard joint limits
             m_ = self.spec.dr.target_clip
             target = torch.clamp(target, self.mdp.kin.q_lo + m_, self.mdp.kin.q_hi - m_)

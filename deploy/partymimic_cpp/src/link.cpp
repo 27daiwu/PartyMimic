@@ -93,6 +93,12 @@ void Link::report_rpc(const RpcEvent& e) {
 }
 
 Link::Link(const std::string& iface, int domain, const LinkOpts& o) : core_(std::make_shared<Core>()), impl_(std::make_shared<Impl>()), iface_(iface), domain_(domain), o_(o) {
+  {  // V1.8: ChannelFactory is a process singleton; its second Init() with ANOTHER domain / interface is silently ignored by the SDK (the Link would talk on the wrong network). Refuse loudly instead.
+    static std::mutex im; static bool inited = false; static int idom = -1; static std::string iif;
+    std::lock_guard<std::mutex> lk(im);
+    if (inited && (idom != domain || iif != iface)) throw std::runtime_error("DDS ChannelFactory already initialised on domain " + std::to_string(idom) + " / " + iif + ": a second Link on domain " + std::to_string(domain) + " / " + iface + " would silently use the first network");
+    inited = true; idom = domain; iif = iface;
+  }
   unitree::robot::ChannelFactory::Instance()->Init(domain, iface);
   std::shared_ptr<Core> core = core_;  // the callbacks own the Core, never the Link (the Link object may be gone while a callback is still running)
   if (o.state) {

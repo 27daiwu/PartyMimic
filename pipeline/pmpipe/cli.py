@@ -406,8 +406,8 @@ def cmd_package(a):
     from .package import package
     d = _dance(a)
     run = d.run(getattr(a, "run_id", None))
-    # V1.6.1: packaging defaults to the V1.6.1 deploy config (no authorisation gate, READY without timeout, auto-IDLE) regardless of the config the run was TRAINED with (v1/v2 in older run manifests); --deploy-cfg overrides
-    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v3_1")
+    # V1.8: packaging defaults to the V1.8 deploy config cpp_g1_v3_2 (V1.6.1 behaviour + package identity / admission / residue guards) (no authorisation gate, READY without timeout, auto-IDLE) regardless of the config the run was TRAINED with (v1/v2 in older run manifests); --deploy-cfg overrides
+    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v3_2")
     out = package(run, dcfg, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None, compare_to=getattr(a, "compare_to", None))
     print(f"[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
 
@@ -497,6 +497,21 @@ def cmd_abcompare(a):
     d = _dance(a)
     out = compare(d, video=not a.no_video)
     print(f"[pm] V1.3 report: {out['report']}\n     video: {out['video']}\n     verdict: {out['verdict']}")
+
+
+def cmd_refprep(a):
+    """V1.9 B1: dance-independent reference preprocessing (ankle-roll soft limit / root-foot consistency / ground calibration / joint-velocity limit); new files only, `prepare` unchanged."""
+    from .refprep import api as RA
+    d = _dance(a)
+    if not (Path(a.src) if a.src else d.npz).exists():
+        die(f"{a.src or d.npz} not found: run `./pm prepare {d.name}` first")
+    opt = RA.Options(ankle_margin=a.ankle_margin, ankle_knee=a.ankle_knee, vel_limit=a.vel_limit, ground=a.ground, fix_root=a.fix_root, params=a.params)
+    if not opt.active():
+        die("refprep: nothing to do; give at least one of --ankle-margin / --vel-limit / --fix-root / --ground")
+    r = RA.run(d, a.tag, opt, src=a.src, force=a.force)
+    if r.get("reused"):
+        print(f"[pm] refprep outputs exist (use --force): {r['paths']['padded_npz']}"); return
+    print(f"[pm] refprep OK: {r['paths']['npz']}\n     padded training clip (use as run motion_dir): {r['paths']['padded_dir']}\n     report: {r['metrics'].get('report')}\n     metrics: {r['report_dir'] / 'metrics.json'}")
 
 
 def cmd_scan(a):
@@ -700,7 +715,9 @@ def cmd_run(a):
     from .package import package
     from .analyze import analyze_training
     pk = None
-    if adm["real_robot_admission"] == "PASS" or a.smoke:
+    if getattr(a, "no_package", False):
+        log("V1.8: --no-package: packaging skipped on request (run `./pm package` separately once the deploy config is ready)", admission=adm["real_robot_admission"])
+    elif adm["real_robot_admission"] == "PASS" or a.smoke:
         pk = package(run, dcfg, allow_unadmitted=a.smoke and adm["real_robot_admission"] != "PASS")
     else:
         log("NOT packaging: admission not PASS (Sim2Sim/parity/eval). Inspect reports/SELECTION_REPORT.md")
@@ -716,7 +733,7 @@ def cmd_run(a):
                f"report    : {run.reports / 'SELECTION_REPORT.md'}", f"analysis  : {run.analysis / 'TRAINING_ANALYSIS.md'}", f"quality   : {qual['report'] if qual else '-'}", f"package   : {pk['zip'] if pk else '-'}"]
     log("\n".join(summary))
     print("\n".join(summary))
-    sys.exit(0 if (pk and adm["real_robot_admission"] == "PASS") or a.smoke else 5)
+    sys.exit(0 if (pk and adm["real_robot_admission"] == "PASS") or a.smoke or (getattr(a, "no_package", False) and adm["real_robot_admission"] == "PASS") else 5)
 
 
 
@@ -867,7 +884,7 @@ def build_parser():
     s = add("export", cmd_export, "导出选定 checkpoint 的 ONNX + 一致性校验 + 部署资产"); s.add_argument("--it", type=int, default=None); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录)")
     s.add_argument("--procs", type=int, default=16); s.add_argument("--n", type=int, default=None, help="Sim2Sim 采样初态数（默认取评估配置 sim2sim.n=14）；每工况总初态 = n + 10 个真机站姿"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
-    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_1（V1.6.1）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true")
+    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（V1.8.0）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true")
     s = add("analyze", cmd_analyze, "训练评估分析；--logs 分析真机/Sim2Real 日志（目录或 export_logs 的 tar.gz）"); s.add_argument("--logs", default=None); s.add_argument("--onnx", default=None); s.add_argument("--mode", default="all")
     s = add("snapshot", cmd_snapshot, "保存复现训练所需的一切（git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + 时间线 + REPRODUCE.md）；--verify 在临时目录重建并校验")
     s.add_argument("--verify", action="store_true"); s.add_argument("--force", action="store_true"); s.add_argument("--keep", action="store_true", help="--verify: 保留临时重建目录")
@@ -897,19 +914,28 @@ def build_parser():
     s.add_argument("--it", type=int, default=None, help="比较的迭代（默认=各 run 的最终迭代）"); s.add_argument("--ref-a", default=None, help="参考A（原始）padded 目录，默认 <舞蹈>_padded"); s.add_argument("--ref-b", default=None, help="参考B（修正）padded 目录")
     s.add_argument("--out", default=None, help="输出目录（默认 results/<舞蹈>/v16/B_train）"); s.add_argument("--n-perturb", type=int, default=8); s.add_argument("--procs", type=int, default=16); s.add_argument("--no-video", action="store_true"); s.add_argument("--grids", default="g1234,g4321,hard777", help="评估网格子集（调试用；正式对比用默认）"); s.add_argument("--tag", default="", help="输出文件名后缀，如 _4seed → FT_COMPARE_REPORT_4seed.md / ft_result_4seed.json（不覆盖已有版本）")
     s = add("v16-export", cmd_v16export, "V1.6：验收(ftcompare=GO 且数据 QA=PASS)→硬复评→ONNX→Sim2Sim→C++ 部署包；验收未通过则拒绝(返回码5)")
-    s.add_argument("--compare-json", default=None); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_1（若存在）否则 cpp_g1_v3 / cpp_g1_v2"); s.add_argument("--procs", type=int, default=16); s.add_argument("--dry-run", action="store_true", help="只检查验收闸门")
+    s.add_argument("--compare-json", default=None); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（若存在）否则 cpp_g1_v3_1 / v3 / v2"); s.add_argument("--procs", type=int, default=16); s.add_argument("--dry-run", action="store_true", help="只检查验收闸门")
     s = sub.add_parser("scan", help="V1.4：扫描数据集中全部舞蹈（prepare + 质量分析），难度排名/数据缺陷/训练推荐，并选出一支低难度舞蹈"); s.set_defaults(fn=cmd_scan)
     s.add_argument("dances", nargs="*", help="只扫描这些舞蹈（默认全部）"); s.add_argument("--force", action="store_true", help="重新转换")
     s = add("replay", cmd_replay, "只生成四宫格闭环回放视频（参考 + 最多3个模型）"); s.add_argument("--its", nargs="*", default=None); s.add_argument("--procs", type=int, default=8); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("run", cmd_run, "一键离线全流程：prepare→train→eval→筛选→export→sim2sim→package→analyze")
     train_opts(s); s.add_argument("--train-cfg", default="robust_d_v1"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None); s.add_argument("--source", default=None)
     s.add_argument("--smoke", action="store_true", help="冒烟模式：100 轮、极小评估预算，只验证流程"); s.add_argument("--no-gate", action="store_true"); s.add_argument("--procs", type=int, default=16)
+    s.add_argument("--no-package", action="store_true", help="V1.8：跑完 选模/ONNX/Sim2Sim/准入/分析/质量报告 后不自动打包（之后手动 ./pm package；默认行为不变）")
     s = add("hwaudit", cmd_hwaudit, "硬件 profile(官方URDF) + 29 关节 训练/评估/Sim2Sim/部署 参数审计 -> reports/HARDWARE_AUDIT.md（只读，不改部署）"); s.add_argument("--it", type=int, default=None); s.add_argument("--write-profile", action="store_true", help="仅重新生成 pipeline/configs/hardware/g1_29dof_rev1_0.yaml")
     s = add("contact-refine", cmd_contact_refine, "V1.6 B1：接触识别 + 地面标定 + 支撑脚钉住 + 根XYZ/腿IK 修正 + 预登记数据QA门（只写新文件 results/<舞蹈>/motions/<舞蹈>_contactfix{,_padded}/、results/<舞蹈>/v16/B_contact/）")
     s.add_argument("--analyze-only", action="store_true", help="只诊断原始数据，不修正"); s.add_argument("--force", action="store_true"); s.add_argument("--src", default=None, help="换用其它 50Hz npz（默认 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）")
     s.add_argument("--focus", type=int, default=320, help="重点窗口中心（舞蹈帧；真机/训练帧 = 舞蹈帧+50），默认 320 ≈ 真机 370"); s.add_argument("--video", action="store_true", help="渲染 原始 vs 修正 对照视频（全段 + 焦点慢放）"); s.add_argument("--no-full-video", action="store_true")
     s.add_argument("--set", nargs="*", default=None, help="覆盖算法参数 name=value（见 contact_refine/config.py::Params）")
     s = add("contact-qa", cmd_contact_qa, "V1.6 B1：对已有 <舞蹈>_contactfix.npz 独立重判数据QA门，输出 qa_verdict.json（PASS=0 / FAIL=1），B2 训练闸门"); s.add_argument("--src", default=None); s.add_argument("--fixed", default=None); s.add_argument("--set", nargs="*", default=None)
+    s = add("refprep", cmd_refprep, "V1.9 B1：参考预处理（踝roll软限位 / 根-足接触一致 / 地面标定 / 关节限速，各自可开关；只写新文件 motions/<舞蹈>_<tag>{,_padded}/ 与 v19/B_ref/refprep/<tag>/）")
+    s.add_argument("--tag", required=True, help="输出名后缀：motions/<舞蹈>_<tag>/ 与 _padded/")
+    s.add_argument("--ankle-margin", type=float, default=None, help="踝 roll 软限位余量 rad（候选 0.05/0.08/0.10）：平滑压缩到 ±(0.2618−margin)")
+    s.add_argument("--ankle-knee", type=float, default=0.10, help="软饱和膝宽 rad（默认 0.10）")
+    s.add_argument("--vel-limit", type=float, default=None, help="关节速度限幅比例（×部署 vel_lim，如 0.9）：局部平滑限速")
+    s.add_argument("--ground", choices=["none", "curve", "static"], default="none", help="地面标定只平移根 Z：curve=ALS 下包络(静立锚定)；static=静立常数")
+    s.add_argument("--fix-root", choices=["none", "xy", "xyz", "repair", "pin-ik"], default="none", help="根-落脚一致：xy/xyz=contact_refine 阶段1(只改根)；repair=V1.2；pin-ik=探索性(改腿关节、根锚定原位)")
+    s.add_argument("--params", default=None, help="部署 policy_params.txt（读 vel_lim；默认内置表）"); s.add_argument("--src", default=None, help="源 50Hz npz（默认 prepare 产物）"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor", help="环境自检").set_defaults(fn=cmd_doctor)
     sub.add_parser("list", help="已有舞蹈/run").set_defaults(fn=cmd_list)
     return p

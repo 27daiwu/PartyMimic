@@ -21,7 +21,15 @@ cmv="$(cmake --version | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1)"
 echo "g++ $(g++ -dumpversion), cmake $cmv, glibc $(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
 if [ "$ARCH" != aarch64 ] && [ -z "$ORT_ROOT" ]; then die "this package bundles the aarch64 ONNX Runtime: run it on the G1 computer (this is $ARCH), or pass --ort-root DIR with a matching ONNX Runtime"; fi
 
-step 2 "frozen artifacts"
+step 2 "package identity + frozen artifacts"
+if [ -f PACKAGE.SHA256 ]; then   # V1.8: the whole directory must be ONE package (an older package unpacked over this directory leaves old and new files mixed)
+  sha256sum -c --quiet PACKAGE.SHA256 || die "VERSION MISMATCH: files differ from PACKAGE.SHA256 (package $(sed -n 's/.*\"package_id\": *\"\([^\"]*\)\".*/\1/p' PACKAGE_ID.json | head -1)): old and new files are mixed. Unpack the zip into a FRESH directory."
+  extra=""; for f in *.sh src/* config/* include/pm/* include/gamepad.hpp assets/*; do [ -f "$f" ] || continue; [ "$f" = config/site.conf ] && continue; grep -q "  $f\$" PACKAGE.SHA256 || extra="$extra $f"; done
+  [ -z "$extra" ] || die "VERSION MISMATCH: files that are NOT part of this package are present:$extra (an older package was unpacked over this directory). Unpack the zip into a FRESH directory."
+  sid="$(sed -n 's/^package_id[[:space:]]*\([^[:space:]]*\).*/\1/p' config/site.conf | tail -1)"; pid="$(sed -n 's/.*\"package_id\": *\"\([^\"]*\)\".*/\1/p' PACKAGE_ID.json | head -1)"
+  [ "$sid" = "$pid" ] || die "VERSION MISMATCH: config/site.conf package_id '$sid' != PACKAGE_ID.json '$pid'"
+  echo "PACKAGE.SHA256: every file OK, no foreign file, package $pid"
+else echo "(no PACKAGE.SHA256: development tree, identity not sealed)"; fi
 ( cd assets && sha256sum -c --quiet SHA256SUMS ) || die "assets do not match SHA256SUMS (corrupted unzip?)"
 echo "assets/policy.onnx, policy_params.txt, motion.bin, fk_chain.txt: sha256 OK"
 ( cd config && [ -f modes.conf ] ) || die "config/modes.conf missing"
@@ -61,6 +69,7 @@ if ldd build/partymimic | grep -q "not found"; then
 echo "all shared libraries resolved"
 { echo "# written by build.sh: runtime library path used by start.sh"; echo "export LD_LIBRARY_PATH=\"/usr/local/lib:$ORT_ROOT/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\""; } > build/env.sh
 
+[ -f PACKAGE.SHA256 ] && { build/partymimic seal || die "the freshly built executable rejects this directory (VERSION MISMATCH above)"; }
 step 6 "self-check (offline: policy numerics, timing, FK, CRC, control logic; DDS/robot are NOT used)"
 if [ $CHECK -eq 1 ]; then build/partymimic selfcheck || die "SELFCHECK FAILED: do not run on the robot; send build.make.log and this output"; else echo "skipped (--skip-check)"; fi
 mkdir -p logs; chmod +x start.sh stop.sh ack.sh status.sh export_logs.sh build.sh 2>/dev/null || true

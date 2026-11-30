@@ -121,6 +121,7 @@ class MDP:
         self.ccfg = ContactCfg()  # V1.7 (C2) contact-aware options; the default is the V1.6 reward bit for bit
         self.sole_loc: torch.Tensor | None = None  # (2, 14, 3) sole sample points in the ankle frame (set with the labels)
         self.sole_r = 0.01
+        self.v19 = None  # V1.9 (B2) opt-in training-side constraint terms (partymimic.v19.V19Terms); None = the V1.8 reward bit for bit
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -151,7 +152,7 @@ class MDP:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, train: bool = False):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
@@ -236,6 +237,8 @@ class MDP:
             if cc.w_root_l1 != 0:  # (d2) world-frame root XY drift against the (consistent) reference root, L1 capped
                 e_x = (p[..., :2] - rp[..., :2]).norm(dim=-1)
                 r = r - cc.w_root_l1 * (e_x / cc.root_cap).clamp(max=1.0) * CONTROL_DT
+        if train and self.v19 is not None:  # V1.9 (B2): training reward only (evaluation / simulator reward unchanged)
+            r = r + self.v19(self, S, (bp, bR, bv, bw), f, a)
         if terms:
             return r, {
                 "track": r_track * CONTROL_DT,

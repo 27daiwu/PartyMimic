@@ -21,6 +21,7 @@
 #include "pm/frozen.hpp"
 #include "pm/exit_policy.hpp"
 #include "pm/guard.hpp"
+#include "pm/identity.hpp"
 #include "pm/link.hpp"
 #include "pm/policy.hpp"
 #include "pm/profile.hpp"
@@ -441,10 +442,10 @@ int run_selfcheck(int argc, char** argv, const Paths& P) {
           !tmp("announce_max_s 0.5\n").err.empty() && !tmp("announce_max_s 11\n").err.empty() && !tmp("announce_s_per_char 0.05\n").err.empty() && tmp("announce_wait_s 1.5\n").warnings.empty();  // V1.6 announce_wait range checks
     ::remove("/tmp/pm_selfcheck_site.conf");
     auto u8len = [](const std::string& x) { size_t n = 0; for (unsigned char c : x) n += (c & 0xC0) != 0x80; return n; };
-    bool ph = tts_phrases().size() == 17 && tts_phrases()[0] == "服务已启动" && tts_phrases()[6] == "已退出";
+    bool ph = tts_phrases().size() == 19 && tts_phrases()[0] == "服务已启动" && tts_phrases()[6] == "已退出";
     for (auto& t : tts_phrases()) ph &= u8len(t) <= 6;
     ok &= ph;
-    rec("7d.site_config_and_voice", ok ? "PASS" : "FAIL", "shipped site.conf valid, P4 defaults (3 s hold, authority 1.0, caps 12 s default (compile-time ceiling 60 s: 13 and 60 accepted, 60.5 refused) / 1.0, ramp 0.3), audited guard defaults, overrides parsed, out-of-range refused; announce_wait keys range-checked; 17 voice phrases (10 results + 6 mode names + 可再次开始) each <= 6 characters");
+    rec("7d.site_config_and_voice", ok ? "PASS" : "FAIL", "shipped site.conf valid, P4 defaults (3 s hold, authority 1.0, caps 12 s default (compile-time ceiling 60 s: 13 and 60 accepted, 60.5 refused) / 1.0, ramp 0.3), audited guard defaults, overrides parsed, out-of-range refused; announce_wait keys range-checked; 19 voice phrases (10 results + 6 mode names + 可再次开始 + 版本不一致 + 存在残留进程) each <= 6 characters");
   }
   {  // P4.1: the command lines the service builds must be accepted by the parser of the child they are built for (field bug: an unknown flag -> guardian rc 2, 178 restarts)
     bool ok = true; std::string det;
@@ -702,6 +703,56 @@ int run_selfcheck(int argc, char** argv, const Paths& P) {
     } else { ok = false; det += "start.sh unreadable; "; }
     if (read_file(P.root + "/ack.sh", d) && d.find("read -r") != std::string::npos) { ok = false; det += "ack.sh prompts; "; }
     rec("7l.no_authorisation_design", ok ? "PASS" : "FAIL", ok ? "V1.6.1: no authorize.sh / config/authz.conf / authz.cpp, start.sh has no authorisation option, ack.sh does not prompt" : det);
+  }
+  {  // V1.8 7m: package identity. The sealed branch is exercised with an EXPLICIT compiled-in identity on a synthetic package directory (the real executable of a dev tree is unsealed).
+    bool ok = true; std::string det;
+    char tmpl[] = "/tmp/pm_seal_XXXXXX";
+    const std::string d = mkdtemp(tmpl) ? tmpl : "";
+    auto wr = [&](const std::string& rel, const std::string& txt) { const std::string f = d + "/" + rel; for (size_t s = d.size() + 1; (s = f.find('/', s)) != std::string::npos; s++) ::mkdir(f.substr(0, s).c_str(), 0775); write_atomic(f, txt); };
+    auto sh = [&](const std::string& rel) { std::string h; sha256_file(d + "/" + rel, h); return h + "  " + rel + "\n"; };
+    Identity me; me.version = "V9.9.9"; me.package_id = "0123456789abcdef"; me.framework_hash = std::string(64, 'a'); me.deploy_cfg = "cfg"; me.policy_name = "p"; me.sealed = true;
+    if (d.empty()) { ok = false; det += "mkdtemp failed; "; }
+    else {
+      for (const char* f : {"start.sh", "stop.sh", "ack.sh", "status.sh", "export_logs.sh", "build.sh"}) wr(f, std::string("#!/bin/sh\necho ") + f + "\n");
+      wr("config/modes.conf", "mode_dance running 7.1 0 完整舞蹈 x\n"); wr("include/pm/version.hpp", "// v\n"); wr("assets/fk_chain.txt", "link\n"); wr("assets/SHA256SUMS", "\n");
+      wr("PACKAGE_ID.json", "{\"package_id\": \"0123456789abcdef\", \"framework_version\": \"V9.9.9\", \"framework_hash\": \"" + me.framework_hash + "\"}\n");
+      wr("config/site.conf", "package_id 0123456789abcdef\n");
+      std::string man;
+      for (const char* f : {"start.sh", "stop.sh", "ack.sh", "status.sh", "export_logs.sh", "build.sh", "config/modes.conf", "include/pm/version.hpp", "assets/fk_chain.txt", "assets/SHA256SUMS", "PACKAGE_ID.json"}) man += sh(f);
+      wr("PACKAGE.SHA256", man);
+      auto run = [&](const Identity& id, bool sim) { return check_seal_as(id, d, sim, false); };
+      { SealReport r0 = run(me, false); ok = ok && r0.ok; if (!r0.ok) det += "consistent package refused: " + r0.summary() + "; "; }  // consistent package: OK on the real target
+      Identity other = me; other.package_id = "fedcba9876543210";
+      { SealReport r = run(other, false); ok = ok && !r.ok && r.problems.size() >= 2; det += "exe!=files refused (" + std::to_string(r.problems.size()) + " problems); "; }  // executable of another package
+      wr("config/site.conf", "package_id ffffffffffffffff\n"); ok = ok && !run(me, false).ok; wr("config/site.conf", "package_id 0123456789abcdef\n");   // config from another package
+      std::string orig; read_file(d + "/start.sh", orig); wr("start.sh", orig + "echo edited\n"); ok = ok && !run(me, false).ok; wr("start.sh", orig);   // script of another version
+      wr("src/authz.cpp", "// V1.6 leftover\n"); ok = ok && !run(me, false).ok; ::unlink((d + "/src/authz.cpp").c_str());   // file of an older package left in the directory
+      wr("authorize.sh", "#!/bin/sh\n"); ok = ok && !run(me, false).ok; ::unlink((d + "/authorize.sh").c_str());
+      ok = ok && run(me, false).ok;                                                                                  // clean again
+      wr("config/site.conf", "package_id 0123456789abcdef\n# tuned on site\noem_lowcmd_confirmed 0\n"); ok = ok && run(me, false).ok;   // site.conf values may be tuned: only the package_id line binds
+      Identity dev; dev.package_id = "dev-unsealed"; dev.sealed = false;
+      ok = ok && !check_seal_as(dev, d, false, false).ok && check_seal_as(dev, d, true, false).ok;                   // unsealed development build: --sim only, refuses the real robot
+      det += "sealed-package cross-check (executable / PACKAGE_ID.json / site.conf / scripts / foreign leftovers), site.conf tuning allowed, unsealed build real-target refusal; ";
+    }
+    {  // process filtering: real target = every non-sim partymimic framework process, sim = same logs dir only; self and descendants are never victims
+      std::vector<ProcInfo> all(4);
+      all[0].pid = 1001; all[0].sim = false; all[0].logs_dir = "/a"; all[1].pid = 1002; all[1].sim = true; all[1].logs_dir = "/a"; all[2].pid = 1003; all[2].sim = true; all[2].logs_dir = "/b"; all[3].pid = (int)getpid(); all[3].sim = false; all[3].logs_dir = "/a";
+      ok = ok && conflicting_procs(all, (int)getpid(), false, "/anything").size() == 1 && conflicting_procs(all, (int)getpid(), true, "/a").size() == 1 && conflicting_procs(all, (int)getpid(), true, "/b").size() == 1 && conflicting_procs(all, (int)getpid(), true, "/zz").empty();
+      CleanupResult c = cleanup_stale({}, [] { return false; });
+      ok = ok && c.ok && c.actions.empty();
+      std::vector<ProcInfo> v(1); v[0].pid = 999999; v[0].role = "guardian";
+      CleanupResult c2 = cleanup_stale(v, [] { return true; });                                                       // control lock held: refuse, touch nothing
+      ok = ok && !c2.ok && !c2.refused.empty() && c2.actions.empty();
+      det += "process filter (real/sim/logs scope, self excluded), cleanup refuses while the control lock is held; ";
+    }
+    {  // voices: the phrase list has the two V1.8 phrases and no authorisation phrase; the sources never speak the old text
+      bool vp = tts_known("版本不一致") && tts_known("存在残留进程");
+      const std::string old_phrase = std::string("未") + "授权";
+      for (auto& p : tts_phrases()) vp = vp && p != old_phrase;
+      for (const char* f : {"/src/service.cpp", "/src/runner.cpp", "/src/tts.cpp"}) { std::string s; if (read_file(P.root + f, s) && s.find("\"" + old_phrase + "\"") != std::string::npos) vp = false; }
+      ok = ok && vp; det += "voice phrases incl. 版本不一致 / 存在残留进程, no authorisation phrase; ";
+    }
+    rec("7m.package_identity_and_residue", ok ? "PASS" : "FAIL", ok ? det : "failed: " + det);
   }
   printf("\nSELFCHECK %s: %d warn, %d fail\n", g_fail ? "FAIL" : "PASS", g_warn, g_fail);
   return g_fail ? 1 : 0;

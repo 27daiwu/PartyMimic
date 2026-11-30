@@ -93,6 +93,23 @@ parser.add_argument("--cr_root_l1", type=float, default=0.0, help="V1.7 (d2) wei
 parser.add_argument("--cr_zmp_relax", type=float, default=0.0, help="V1.7 (e): position kernels widen by 1 + x * infeasibility(ZMP margin of the reference) (<= 1 + x)")
 parser.add_argument("--cr_zmp_lo", type=float, default=0.10)
 parser.add_argument("--cr_zmp_hi", type=float, default=0.25)
+# ---- V1.9 (B2) training-side constraint terms (all OFF by default = V1.8 behaviour; weights are penalty magnitudes > 0; see partymimic/v19.py)
+parser.add_argument("--v19_soft_pos_w", type=float, default=0.0, help="V1.9 a: smooth soft position-limit penalty weight on the PD target (+ measured q) inside [limit - margin, limit]")
+parser.add_argument("--v19_soft_pos_margin", type=float, default=0.08, help="rad")
+parser.add_argument("--v19_soft_pos_joints", type=str, default=r".*_ankle_roll_joint", help="regex of the joints under the soft limit (default: ankle rolls; .* = all)")
+parser.add_argument("--v19_soft_pos_on_q", action=ON, default=True)
+parser.add_argument("--v19_soft_sat_margin", type=float, default=0.0, help="V1.9 a: action->target tanh soft saturation margin [rad] in the simulator (0 = off). NOT deployable (C++ guard is a hard clamp)")
+parser.add_argument("--v19_soft_sat_joints", type=str, default=r".*_ankle_roll_joint")
+parser.add_argument("--v19_slip_w", type=float, default=0.0, help="V1.9 b: horizontal speed of the actually grounded sole point")
+parser.add_argument("--v19_slip_std", type=float, default=0.15)
+parser.add_argument("--v19_root_drift_w", type=float, default=0.0, help="V1.9 b: world-XY root drift vs the reference root (L1, capped)")
+parser.add_argument("--v19_root_drift_cap", type=float, default=1.0)
+parser.add_argument("--v19_pen_w", type=float, default=0.0, help="V1.9 c: sole penetration below the floor")
+parser.add_argument("--v19_pen_tol", type=float, default=0.001)
+parser.add_argument("--v19_swing_w", type=float, default=0.0, help="V1.9 c: swing-phase sole height tracking")
+parser.add_argument("--v19_swing_std", type=float, default=0.03)
+parser.add_argument("--v19_vel_w", type=float, default=0.0, help="V1.9 d: joint velocity above vel_factor x hardware limit")
+parser.add_argument("--v19_vel_factor", type=float, default=0.9)
 parser.add_argument("--fail_reset", type=float, default=0.3,
                     help="share of resets sampled one bin before recent termination points (anti-forgetting of hard clips)")
 parser.add_argument("--div_k", type=int, default=24,
@@ -428,6 +445,23 @@ if mdp.ccfg.needs_labels or mdp.ccfg.feat == "sole":
     mdp.sole_loc, mdp.sole_r = torch.tensor(motion.sole_loc, dtype=torch.float32, device=dev), motion.sole_r
     print("contact labels:", json.dumps(CONTACT_LABEL_META), "| cfg:", mdp.ccfg, flush=True)
 
+from partymimic import v19 as V19  # noqa: E402
+
+V19CFG = V19.V19Cfg(soft_pos_w=args.v19_soft_pos_w, soft_pos_margin=args.v19_soft_pos_margin, soft_pos_joints=args.v19_soft_pos_joints, soft_pos_on_q=args.v19_soft_pos_on_q,
+                    soft_sat_margin=args.v19_soft_sat_margin, soft_sat_joints=args.v19_soft_sat_joints, slip_w=args.v19_slip_w, slip_std=args.v19_slip_std,
+                    root_drift_w=args.v19_root_drift_w, root_drift_cap=args.v19_root_drift_cap, pen_w=args.v19_pen_w, pen_tol=args.v19_pen_tol, swing_w=args.v19_swing_w,
+                    swing_std=args.v19_swing_std, vel_w=args.v19_vel_w, vel_factor=args.v19_vel_factor)
+if V19CFG.needs_sole and mdp.sole_loc is None:  # foot terms need the sole sample points (label-free; --contact_feat sole already set them)
+    from partymimic.contact import sole_points
+
+    _loc, _r = sole_points(robot.mjcf_path)
+    mdp.sole_loc, mdp.sole_r = torch.tensor(_loc, dtype=torch.float32, device=dev), _r
+if V19CFG.reward_enabled:
+    assert FEET, "--v19_* foot terms need foot bodies"
+    mdp.v19 = V19.V19Terms(V19CFG, robot.joint_names, mdp)
+if V19CFG.enabled:
+    print("V1.9 B2 terms:", V19CFG, flush=True)
+
 
 def _wm_err(S_hat, s1, mask):
     std = torch.maximum(wm.inc_norm.std(), ERR_FLOOR)
@@ -457,7 +491,7 @@ def _imag_goals(f):
 
 
 def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
+    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, train=True), mdp.soft_termination(S, f)
 
 
 def _gae_targets(V, rews, dones):
@@ -876,6 +910,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=args.div_k, div_tau=args.div_tau)
+env.v19_soft_sat = V19.make_soft_sat(V19CFG, robot.joint_names, kin.q_lo, kin.q_hi)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
 PROF_T = {"collect": 0.0, "wm": 0.0, "pi": 0.0, "n": 0}

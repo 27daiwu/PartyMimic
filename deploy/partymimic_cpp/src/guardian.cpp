@@ -11,6 +11,8 @@
 // It never writes while a healthy runner owns the lock.
 #include <algorithm>
 #include <signal.h>
+#include <sys/file.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -22,6 +24,7 @@
 #include "pm/app.hpp"
 #include "pm/exit_policy.hpp"
 #include "pm/handback.hpp"
+#include "pm/identity.hpp"
 #include "pm/link.hpp"
 #include "pm/logtool.hpp"
 #include "pm/profile.hpp"
@@ -206,6 +209,20 @@ int run_guardian(int argc, char** argv, const Paths& P) {
   const std::string forced_mode = a.get("--exit-mode", "AUTO"), report = a.get("--report");
   int entry_fsm = a.kv.count("--entry-fsm") ? (int)a.num("--entry-fsm", -1) : -1;
   log_set_tag("[guardian]");
+  {  // V1.8: identity gate (package id vs files vs the service that started me) BEFORE any DDS object; rc 2 = deterministic refusal (the service does not restart-loop on it)
+    std::string why;
+    if (!identity_gate(P, sim, a.get("--expect-id"), false, why)) { logf("REFUSED: %s", why.c_str()); fprintf(stderr, "guardian: %s\n", why.c_str()); return 2; }
+  }
+  // V1.8: ONE guardian per machine. The lock is held for the whole life of the process (closed by the kernel at exit). A guardian that is still finishing ("normal end") while the service starts the next one
+  // is waited for up to 4 s; a second LIVE guardian (older build / second service) makes this one exit with rc 3 (a retry with backoff, not a configuration error).
+  static int glock_fd = -1;
+  if (!a.kv.count("--alive-file")) {
+    glock_fd = ::open(guardian_lock_path(sim).c_str(), O_RDWR | O_CREAT, 0666);
+    bool got = false;
+    for (double t_end = mono() + 4.0; glock_fd >= 0 && mono() < t_end; sleep_s(0.05)) if (::flock(glock_fd, LOCK_EX | LOCK_NB) == 0) { got = true; break; }
+    if (!got) { logf("another guardian is alive (lock %s held): this guardian exits (rc 3); two guardians would both take over the robot", guardian_lock_path(sim).c_str()); return 3; }
+    { char b[32]; int n = snprintf(b, sizeof b, "%d\n", (int)getpid()); if (::ftruncate(glock_fd, 0) == 0 && ::write(glock_fd, b, (size_t)n) < 0) {} }
+  }
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_signal;
@@ -228,7 +245,7 @@ int run_guardian(int argc, char** argv, const Paths& P) {
   Link link(iface, domain, lo);
   cx.link = &link;
   link.enable_write();  // publisher built now, silent until a take-over (no latency at take-over time)
-  cx.ga.pid = (int)getpid(); cx.ga.iface = iface; cx.ga.user_writers = 1;
+  cx.ga.pid = (int)getpid(); cx.ga.ppid = (int)getppid(); cx.ga.pkg = self_identity().package_id; cx.ga.iface = iface; cx.ga.user_writers = 1;
   if (entry_fsm < 0) {
     sleep_s(1.0);
     auto c0 = link.get_fsm();
@@ -343,7 +360,7 @@ int run_guardian(int argc, char** argv, const Paths& P) {
   if (!report.empty()) write_atomic(report, result_json);
   hb_stop = true;
   hb.join();
-  ::unlink(alive_file.c_str());
+  { GuardianAlive cur; if (!GuardianAlive::read(alive_file, cur) || cur.pid == (int)getpid()) ::unlink(alive_file.c_str()); }  // V1.8: never remove the heartbeat of ANOTHER guardian
   fast_exit(rc_out);
 }
 
@@ -357,6 +374,7 @@ int run_release(int argc, char** argv, const Paths& P) {
   int uf = (int)a.num("--user-fsm", USER_FSM_EXPECTED);
   std::string mode = a.get("--exit-mode", "AUTO");
   if (mode != "AUTO" && mode != "WALKRUN" && mode != "PASSIVE") { fprintf(stderr, "release: --exit-mode must be AUTO|WALKRUN|PASSIVE\n"); return 2; }
+  { std::string why; if (!identity_gate(P, iface == "lo", "", false, why)) { printf("REFUSED: %s\n", why.c_str()); return 2; } }  // V1.8: scripts/configs/executable of one package only
   LockInfo li = lock_probe(a.get("--lock-path", DEFAULT_LOCK));
   if (li.held) { printf("REFUSED: a runner (pid %d) holds the control lock. Stop it first (./stop.sh).\n", li.pid); return 2; }
   Ctx cx;

@@ -45,7 +45,7 @@ set(CMAKE_BUILD_RPATH "${ORT_LIB_DIR};/usr/local/lib")
 set(CMAKE_INSTALL_RPATH "${ORT_LIB_DIR};/usr/local/lib")
 
 # ---- policy core: Eigen + ONNX Runtime only (no robot SDK)
-add_library(pm_policy STATIC src/util.cpp src/policy.cpp src/fk.cpp src/runlog.cpp)
+add_library(pm_policy STATIC src/util.cpp src/policy.cpp src/fk.cpp src/runlog.cpp src/identity.cpp)
 target_include_directories(pm_policy PUBLIC include ${EIGEN3_INCLUDE_DIR} ${ORT_INCLUDE_DIR})
 target_link_libraries(pm_policy PUBLIC ${ORT_LIB} Threads::Threads)
 

@@ -56,7 +56,7 @@
 | # | 项 | 位置 | 原值 | 分类 | 结论 / 新值 / 理由 |
 |---|---|---|---|---|---|
 | R1 | `REAL_MAX_RUN_S` | `app.hpp` / runner 硬拒绝 | 硬编码 1.0 s | 过保守（硬编码） | **改为 site.conf `max_run_s`（P4 默认 12）+ 编译期绝对上限 `ABS_MAX_RUN_S`（P4：12 s；P6：**60 s**，只是天花板——默认 `max_run_s` 仍 12，不会因此放宽任何运行；比 12 s 更长的舞蹈由 `./pm package` 在该包的 `site.conf` 写入显式 `max_run_s` 覆盖并记入 `ADMISSION.json`，仍需 `--accept-unvalidated`；`site.conf max_run_s>60`、模式表 `run_s>60`、`--sim --run-s>60` 一律拒绝）**。run_s 超过旧上限 1.0 时：runner 日志 WARNING、`ready.json.exceeds_legacy_caps=true`、admission 项 `run_caps` = WARN（含 "EXCEEDS THE LEGACY CAPS"）、run_report 同名字段、service 启动日志 WARNING | P4：超出验证包络需 `--accept-unvalidated`。
-| R2 | `REAL_MAX_AUTHORITY` | 同上 | 硬编码 0.3 | 过保守（硬编码） | **改为 `max_authority`（P4 默认 1.0；真机需 `--accept-unvalidated`；0.05<a<0.9 拒绝）+ `ABS_MAX_AUTHORITY=1.0`**，标注同上 |
+| R2 | `REAL_MAX_AUTHORITY` | 同上 | 硬编码 0.3 | 过保守（硬编码） | **改为 `max_authority`（P4 默认 1.0；V1.6.1 无授权门；0.05<a<0.9 拒绝）+ `ABS_MAX_AUTHORITY=1.0`**，标注同上 |
 | R3 | `RAMP_S`（authority 0→max 的 smoothstep） | runner | 0.1 s | 过保守 / 控制律邻近 | **不动**（属控制律段，由你接手） |
 | R4 | 控制步 50 Hz、`el > run_s+1.0` 兜底 | runner | — | 通信 | 保留 |
 | R5 | 冻结文件 sha256、guardian 心跳 <1 s、iface≠lo（真机）、`--i-confirm-protection` | runner | — | HW保护 | 保留 |
@@ -95,7 +95,11 @@
 2. `target_speed_frac=1.0`：目标 slew 不再把快动作拖慢；执行器真实速度仍受硬件限制，测得 \|dq\|>0.9×限 → `JOINT_SPEED`。
 3. `pos_margin_rad=0.005`：目标可以非常靠近硬限位；测得 q 越界 0.05 rad 才是 `JOINT_LIMIT`。
 4. 以上三项在 sim_robot 里不受力矩/速度物理限制，**未做真机验证**，需要你离线验证后再调默认。
-5. P4：caps 已提高到 12 s / 1.0（P6：run_s 编译期天花板 60 s，默认 cap 不变），默认 `authority=1.0`；真机需每次键入 `I-ACCEPT-UNVALIDATED`（`--accept-unvalidated`）。若要回到旧 30% 混合做对照，必须同时加 `--allow-partial-authority`（不稳定区，仅实验）。
+5. P4：caps 已提高到 12 s / 1.0（P6：run_s 编译期天花板 60 s，默认 cap 不变），默认 `authority=1.0`（V1.6.1：不再需要任何授权口令；人工授权门已删除，只保留数值上限）。若要回到旧 30% 混合做对照，必须同时加 `--allow-partial-authority`（不稳定区，仅实验）。
 
 ## P5.1：安全裁剪的记录（阈值与行为不变）
 `SafetyGuard::filter_command` 可选返回 `FilterTrace`：每个关节在 POS（限位内缩）/ SLEW（限速）/ TORQUE（PD 力矩上限）/ POS2（力矩后再夹限位）/ KP（kp 上限）各级的值。runner 每 tick 把被改动的 (关节, 原因, 原始值, 各级值, 最终值, 限位, 力矩裁前/上限) 写入 `safety_clips.csv`，连续 tick 合并为“裁剪段”（持续时间 = 段内 tick 数 × 20 ms）写入 `run_report.json.safety_clips`，并在 `anomaly_summary.txt` 的 `SAFETY_CLIP` 中点名关节。用于后续判断哪些门真正在改变 Policy 指令（`analysis/pm_analyze.py <run> safety`）。
+
+**V1.6.1**：删除人工授权门（authorize.sh / authz.conf / 验证包络 / 口令 / 有效期 / 二次确认）与 HOLD+ack；READY 无超时。所有**自动**保护保持不变并被回环场景覆盖：G1–G* 软件门、运行时失稳判定（含参考感知）、guardian、双击 START、L2+B、e-stop 文件、入场准入（FSM / 姿态 / 锁 / guardian）。
+
+**V1.8（B 线）**：新增的全是**拒绝类**保护，不放宽任何运行限制：包身份一致性（拒绝混装/旧包遗留文件/脚本被改）、准入失败不得 READY（ready_ok 裁决 + 状态来源校验）、单 service / 单 guardian 锁、残留进程谨慎清理（控制锁被占用时不动、service 不 SIGKILL）、运行中周期扫描并拒绝新的 F1+F3/L1+A。运行时保护（guardian、失稳退出、双击 START、L2+B、88 N·m 限幅、e-stop 文件）保持不变。DDS：任何 DDS 实体都不销毁（含 AudioClient），`ChannelFactory` 第二次 Init 的不同网络被拒绝。

@@ -33,5 +33,5 @@ deploy/partymimic/tool*
 
 deploy/make_zip.sh
 
-pipeline/test*
-pipeline/ref_data
+# V1.8 dev build directory of the C++ framework
+deploy/partymimic_cpp/build/

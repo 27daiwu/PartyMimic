@@ -15,6 +15,9 @@ namespace pm {
 constexpr const char* DEFAULT_LOCK = "/tmp/partymimic_cpp_control.lock";
 constexpr const char* DEFAULT_ESTOP = "/tmp/partymimic_cpp_ESTOP";
 constexpr const char* GUARDIAN_ALIVE = "/tmp/partymimic_cpp_guardian.alive";
+// V1.8: ONE service and ONE guardian per machine (real target) / per sim universe: flock files in /tmp (NOT in logs/: a replaced logs directory used to make the lock useless, ROOT_CAUSE.md (a)(b))
+inline std::string service_lock_path(bool sim) { return sim ? "/tmp/partymimic_cpp_service_sim.lock" : "/tmp/partymimic_cpp_service.lock"; }
+inline std::string guardian_lock_path(bool sim) { return sim ? "/tmp/partymimic_cpp_guardian_sim.lock" : "/tmp/partymimic_cpp_guardian.lock"; }
 // Real-robot caps. LEGACY_* = the old hard-coded limits = the DEFAULT of the site.conf caps (max_run_s / max_authority). The site.conf caps can be raised, but never
 // above the compile-time ABS_* limits; a run above the legacy values is flagged in the log, ready.json and the admission list.
 constexpr double LEGACY_MAX_RUN_S = 1.0;
@@ -41,9 +44,9 @@ struct Paths {
 inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby"}; return s; }
 inline const std::set<std::string>& flags_runner() { static const std::set<std::string> s{"--sim", "--allow-partial-authority", "--check-only", "--torque-ff", "--no-torque-ff", "--standby"}; return s; }
 inline const std::set<std::string>& flags_guardian() { static const std::set<std::string> s{"--sim", "--allow-partial-authority"}; return s; }
-struct GuardianCmd { std::string self, iface, report, entry_fsm; int domain = 0; bool sim = false; };
+struct GuardianCmd { std::string self, iface, report, entry_fsm, expect_id; int domain = 0; bool sim = false; };
 struct RunnerCmd {
-  std::string self, iface, ref_mode, run_dir, go_file, status_file, entry_fsm, unconfirmed_hold_s, mode_name, trigger_file, announced_file, announce_wait_s;  // trigger_file (V1.5.1): standby runner (run_dir is empty then)
+  std::string self, iface, ref_mode, run_dir, go_file, status_file, entry_fsm, unconfirmed_hold_s, mode_name, trigger_file, announced_file, announce_wait_s, expect_id;  // trigger_file (V1.5.1): standby runner (run_dir is empty then)
   int domain = 0; double run_s = 1.0, authority = 1.0, ramp_s = 0.3, end_hold_s = 0.5;
   bool sim = false, allow_partial = false, check_only = false, torque_ff = false, no_torque_ff = false, standby = false;  // check_only: read-only F1+F3 check, the runner can never take control
 };
@@ -106,6 +109,8 @@ struct GuardianAlive {
   double t = 0;
   int pid = 0, user_writers = 0;
   std::string iface;
+  int ppid = 0;            // V1.8: the service that started this guardian (a runner only accepts the guardian of ITS service)
+  std::string pkg;         // V1.8: package id of the guardian executable
   std::string exit_phase = "NONE", exit_owner = "none";  // guardian-owned exit in progress (EXITING) / finished (DONE); the runner never starts a second one
   double exit_t = 0;
   static bool read(const std::string& path, GuardianAlive& g);
@@ -120,6 +125,10 @@ struct GuardianAlive {
 struct WriterVerdict { int level; std::string detail; };
 WriterVerdict oem_writer_verdict(const Writers& w, const std::map<std::string, uint64_t>& traffic, double window_s, int own_user_writers, int fsm, const Site& site);
 
+// V1.8 identity gate of every process (service / runner / guardian / release): the compiled-in package id must agree with PACKAGE_ID.json, PACKAGE.SHA256, site.conf and with the id of the process that
+// started this one (--expect-id). Returns false and fills `why` ("VERSION MISMATCH: ...") otherwise. Never touches DDS.
+bool identity_gate(const Paths& p, bool sim, const std::string& expect_id, bool include_assets, std::string& why);
+
 // flush and _exit WITHOUT running destructors: tearing down the DDS participant / reader threads can crash or hang the exit path
 [[noreturn]] void fast_exit(int rc);
 
@@ -128,6 +137,9 @@ int run_runner(int argc, char** argv, const Paths& p);
 int run_guardian(int argc, char** argv, const Paths& p);
 int run_release(int argc, char** argv, const Paths& p);
 int run_selfcheck(int argc, char** argv, const Paths& p);
+int run_version(int argc, char** argv, const Paths& p);  // `partymimic version [--json]`: the compiled-in identity
+int run_seal(int argc, char** argv, const Paths& p);     // `partymimic seal [--sim]`: identity vs the files of this directory (scripts / assets / configs); rc 0 ok, 2 mismatch
+int run_procs(int argc, char** argv, const Paths& p);    // `partymimic procs [--sim] [--cleanup]`: list / cautiously clean up OTHER partymimic framework processes of this user
 int run_logtool(int argc, char** argv, const Paths& p);  // finalize | check | replay  (offline, never touches DDS / the robot)
 
 // P5.1 manifest: program / config / artifact hashes of one run (also used by the offline tool)

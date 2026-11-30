@@ -70,10 +70,17 @@ ARGS=(--iface "$IFACE"); [ -n "$MODE" ] && ARGS+=(--mode "$MODE"); [ -n "$ENTRY"
 [ $FF -eq 1 ] && ARGS+=(--torque-ff); [ $NOFF -eq 1 ] && ARGS+=(--no-torque-ff); [ $NOSB -eq 1 ] && ARGS+=(--no-standby)
 [ $ARM -eq 1 ] && echo "READY TO USE (mode ${MODE:-custom}): F1+F3 load + check -> READY (held) -> L1+A run." || echo "CHECK MODE (mode ${MODE:-custom}): F1+F3 runs the read-only check only; L1+A does nothing."
 if [ $DRY -eq 1 ]; then echo "DRY-RUN: mode=${MODE:-custom} armed=$ARM ref=${EFF_REF:-?} run_s=${EFF_RUN:-?} service-args: ${ARGS[*]}"; exit 0; fi
+# ---- V1.8 package identity + residue (ROOT_CAUSE.md): the executable, these scripts, the assets and the configs must be ONE package, and no OLDER service / runner / guardian may still be alive.
+if true; then   # (only reached when the service is really started: --list / --dry-run / --help never get here)
+  SEALOUT="$("$BIN" seal $([ $SIM -eq 1 ] && echo --sim) 2>&1)" || { echo "ERROR: VERSION MISMATCH - refusing to start (nothing was started, the robot is not touched):"; echo "$SEALOUT" | sed 's/^/  /'; echo "  Unpack the package into a FRESH directory (or remove the old files), run ./build.sh again."; exit 2; }
+  echo "package: $SEALOUT"
+  if ! PROCOUT="$("$BIN" procs $([ $SIM -eq 1 ] && echo --sim) --cleanup 2>&1)"; then echo "ERROR: older partymimic service/runner/guardian processes are still running and could not be cleaned up safely - refusing to start:"; echo "$PROCOUT" | sed 's/^/  /'; echo "  Stop them by hand (kill the listed pids; never while the robot is under PartyMimic control), or ./stop.sh --stale"; exit 2; fi
+  echo "$PROCOUT" | grep -q "cleanup\|SIGTERM\|verified gone" && echo "$PROCOUT" | sed 's/^/stale-process cleanup: /'
+fi
 if [ $FG -eq 1 ]; then exec "$BIN" service "${ARGS[@]}"; fi
 nohup "$BIN" service "${ARGS[@]}" >> "$LOGS/service.out" 2>&1 &
 for i in $(seq 1 20); do grep -q "service starting" "$LOGS/service.log" 2>/dev/null && kill -0 "$(cat "$LOGS/service.pid" 2>/dev/null || echo 0)" 2>/dev/null && break; sleep 1; done
-if ! kill -0 "$(cat "$LOGS/service.pid" 2>/dev/null || echo 0)" 2>/dev/null; then echo "service failed to start:"; tail -n 15 "$LOGS/service.out"; exit 1; fi
+if ! kill -0 "$(cat "$LOGS/service.pid" 2>/dev/null || echo 0)" 2>/dev/null; then echo "service failed to start (version mismatch / stale processes / second instance are refused with the exact reason):"; tail -n 15 "$LOGS/service.out"; exit 1; fi
 echo "service started (pid $(cat "$LOGS/service.pid")).  Watch: tail -f $LOGS/service.log   or ./status.sh"
 # the service is only useful with a LIVE guardian (F1+F3 is refused without it). Verify it for real and say exactly why if not (no silent restart loop).
 G_OK=0

@@ -24,6 +24,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from . import seal as SEAL
 from .core import CPP, PY, REPO, Logger, Run, die, now, py_env, read_json, sh, sha256, write_json
 
 ORT_PY = REPO / ".venv/lib/python3.12/site-packages/onnxruntime/capi"
@@ -166,6 +167,30 @@ def v16_package_rules(stage: Path, dcfg: dict) -> dict:
     return out
 
 
+def v18_package_rules(stage: Path, dcfg: dict) -> dict:
+    """V1.8 (B line) packaging rules that cannot be switched off: the package must carry the identity / residue machinery and the scripts must use it.
+    A deploy config without a `v18` section (cpp_g1_v1/v2/v3/v3_1: kept as history) is refused: its package would not be sealed by the config that describes it."""
+    v = dcfg.get("v18") or {}
+    if not v.get("package_identity"):
+        die(f"deploy config {dcfg.get('name')} has no `v18` section (package identity / admission / residue rules): use --deploy-cfg cpp_g1_v3_2 (the default)", 6)
+    out = {}
+    need = {"src/identity.cpp": "package identity + process scan", "include/pm/identity.hpp": "identity header"}
+    miss = [f for f in need if not (stage / f).exists()]
+    if miss:
+        die("V1.8 package rule: framework files missing: " + ", ".join(miss), 6)
+    for f, pat in (("src/service.cpp", "identity_gate"), ("src/runner.cpp", "identity_gate"), ("src/guardian.cpp", "identity_gate"), ("src/service.cpp", "cleanup_stale"), ("src/runner.cpp", "ready_ok"), ("src/guardian.cpp", "guardian_lock_path")):
+        if pat not in (stage / f).read_text():
+            die(f"V1.8 package rule: {f} does not contain `{pat}` (identity gate / ready verdict / single guardian)", 6)
+    for f, pats in (("start.sh", ("seal", "procs")), ("stop.sh", ("--stale", "procs")), ("build.sh", ("PACKAGE.SHA256",)), ("status.sh", ("procs",))):
+        txt = (stage / f).read_text()
+        for pat in pats:
+            if pat not in txt:
+                die(f"V1.8 package rule: {f} does not call `{pat}`", 6)
+    out["scripts"] = "start.sh (seal + procs --cleanup) / stop.sh (--stale) / build.sh (PACKAGE.SHA256) / status.sh (procs) use the identity + residue checks"
+    out["sources"] = "service / runner / guardian: identity_gate; service: cleanup_stale; runner: ready_ok verdict; guardian: single-instance lock"
+    return out
+
+
 def apply_site_overrides(base: str, ov: dict) -> str:
     out, done = [], set()
     for ln in base.splitlines():
@@ -271,7 +296,7 @@ def replica_vs_golden(A: Path, hpp: Path) -> float:
     return d
 
 
-GENERATED_PER_PACKAGE = {"ADMISSION.json", "PACKAGE_INFO.md", "include/pm/frozen.hpp", "include/pm/version.hpp", "include/pm/selfcheck_golden.hpp"}  # rewritten for every package by design
+GENERATED_PER_PACKAGE = {"ADMISSION.json", "PACKAGE_INFO.md", "PACKAGE_ID.json", "PACKAGE.SHA256", "include/pm/frozen.hpp", "include/pm/version.hpp", "include/pm/selfcheck_golden.hpp"}  # rewritten for every package by design
 
 
 def _sha_bytes(b: bytes) -> str:
@@ -299,8 +324,8 @@ def framework_changes(prev: dict | None, stage: Path) -> dict:
     """What changed in the shipped package vs the previous one: framework source files (the interesting part) / per-package generated files / assets."""
     if not prev:
         return dict(previous=None, note="no previous package to compare with")
-    new = {str(p.relative_to(stage)): sha256(p) for p in sorted(stage.rglob("*")) if p.is_file() and str(p.relative_to(stage)) not in ("ADMISSION.json", "PACKAGE_INFO.md")}
-    old = {k: v for k, v in prev["files"].items() if k not in ("ADMISSION.json", "PACKAGE_INFO.md")}
+    new = {str(p.relative_to(stage)): sha256(p) for p in sorted(stage.rglob("*")) if p.is_file() and str(p.relative_to(stage)) not in ("ADMISSION.json", "PACKAGE_INFO.md", "PACKAGE_ID.json", "PACKAGE.SHA256")}
+    old = {k: v for k, v in prev["files"].items() if k not in ("ADMISSION.json", "PACKAGE_INFO.md", "PACKAGE_ID.json", "PACKAGE.SHA256")}
     changed = sorted(k for k in new if k in old and new[k] != old[k]); added = sorted(set(new) - set(old)); removed = sorted(set(old) - set(new))
     bucket = lambda ks, pred: [k for k in ks if pred(k)]
     is_asset = lambda k: k.startswith("assets/")
@@ -418,6 +443,8 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     A = Path(fin["assets"])
     it = fin["iteration"]
     dance = run.dance.name
+    clipmeta = run.meta.get("clip")          # V1.9 A: a run that plays a CLIP of the dance (pmpipe.clippack); texts name the clip, the hashes/assets are the clip's own
+    label = (clipmeta or {}).get("label", dance)
     tag = f"{dance}_{run.id}_it{it:06d}_{dcfg['name']}" + ("" if ok else "_UNADMITTED")
     pname = f"{dcfg.get('package_prefix', 'partymimic_cpp')}_{tag}"
     base = run.deploy / pname
@@ -451,9 +478,16 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     if caps["override"]:
         site_ov["max_run_s"] = f"{caps['max_run_s']:g}"
     patch_selfcheck_modes(stage, mode_seconds(dur, dcfg["modes"]), caps["max_run_s"])
-    (stage / "config/modes.conf").write_text(gen_modes((CPP / "config/modes.conf").read_text(), dance, dur, dcfg["modes"]))
+    (stage / "config/modes.conf").write_text(gen_modes((CPP / "config/modes.conf").read_text(), label, dur, dcfg["modes"]))
     (stage / "config/site.conf").write_text(apply_site_overrides((CPP / "config/site.conf").read_text(), site_ov))
     v16 = v16_package_rules(stage, dcfg) if dcfg.get("v16") else None
+    v18 = v18_package_rules(stage, dcfg)
+    # ---- V1.8 package identity: one id for executable / scripts / assets / configs / zip (written BEFORE the dev build: the binary carries it)
+    assets_sha = {n: sha256(stage / "assets" / n) for n in ("policy.onnx", "policy_params.txt", "motion.bin", "fk_chain.txt")}
+    fw_hash = SEAL.framework_hash()
+    pkg_id = SEAL.package_id(fw_hash, assets_sha, dcfg["name"], dcfg["_sha256"], (stage / "config/site.conf").read_text(), (stage / "config/modes.conf").read_text(), f"{dance}_it{it}")
+    SEAL.embed(stage, pkg_id, fw_hash, dcfg["name"])
+    log("package identity", package_id=pkg_id, framework_hash=fw_hash[:16], deploy_cfg=dcfg["name"])
     bc = dcfg.get("dev_build_check", True) if build_check is None else build_check
     rep = dev_build_check(stage, base / "devbuild/partymimic_cpp", stage / "assets", log) if bc else dict(attempted=False, reason="disabled")
     log("dev build / selfcheck", **{k: v for k, v in rep.items() if k in ("attempted", "passed", "summary", "n_pass", "n_warn", "n_fail", "reason", "python_replica_vs_cpp_max_abs")})
@@ -466,7 +500,7 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
         assert sha256(stage / "assets" / n) in frozen, f"{n}: hash not compiled into frozen.hpp"
     tc = dcfg.get("timeline") or {}
     tl = timeline_check(len(z["joint_pos"]), float(z["fps"][0]), caps["dance_window_s"], _site_default("lead_in_s"), _site_default("end_hold_s"), float(tc.get("min_failsafe_margin_s", 0.5)))
-    info = dict(package=pname, run_timeline=tl, v16_rules=v16, dance=dance, run=run.id, iteration=it, built=now(), admitted_offline=ok, unadmitted_override=bool(allow_unadmitted and not ok),
+    info = dict(clip=clipmeta, package=pname, package_id=pkg_id, framework_hash=fw_hash, framework_version=SEAL.framework_version(stage), v18_rules=v18, run_timeline=tl, v16_rules=v16, dance=dance, run=run.id, iteration=it, built=now(), admitted_offline=ok, unadmitted_override=bool(allow_unadmitted and not ok),
                 deploy_config=dict(name=dcfg["name"], sha256=dcfg["_sha256"]), framework=str(dcfg.get("framework", "deploy/partymimic_cpp")),
                 model=dict(checkpoint=fin["checkpoint"], onnx_sha256=sha256(stage / "assets/policy.onnx"), params_sha256=sha256(stage / "assets/policy_params.txt"), motion_sha256=sha256(stage / "assets/motion.bin")),
                 dance_seconds=dur, run_caps=caps, sim2sim=adm.get("sim2sim"), onnx_parity=adm.get("onnx_parity"), eval_gate=adm.get("eval_gate"), cpp_dev_selfcheck=rep,
@@ -476,12 +510,13 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     info.update(evaluator_version=prov.get("evaluator_version"), sim2sim_inits=(adm.get("sim2sim") or {}).get("inits") or prov.get("sim2sim_inits"), hard_reeval=prov.get("hard_reeval"), train_source=prov.get("train_source"),
                 admission_provenance=prov, framework_changes_since_previous_package=fc)
     write_json(stage / "ADMISSION.json", info)
-    note = [f"# PartyMimic 部署包：{dance}（{run.id} it{it}）", "", f"- 生成 {now()}；部署配置 `{dcfg['name']}`（sha256 {dcfg['_sha256'][:12]}）；C++ 框架 `deploy/partymimic_cpp`（{'V1.6.1' if dcfg.get('v16') else 'V1.5.1'}：模型/动作资产与冻结哈希按本舞蹈替换；selfcheck 7f 对 SSB 模式时长(3/8/2/4/7.1 s)的期望改成本舞蹈的模式表）",
+    note = [f"# PartyMimic 部署包：{label}（{run.id} it{it}）", "", f"- 生成 {now()}；部署配置 `{dcfg['name']}`（sha256 {dcfg['_sha256'][:12]}）；C++ 框架 `deploy/partymimic_cpp`（{SEAL.framework_version(stage)}（包 ID `{pkg_id}`，框架哈希 `{fw_hash[:12]}`）：模型/动作资产与冻结哈希按本舞蹈替换；selfcheck 7f 对 SSB 模式时长(3/8/2/4/7.1 s)的期望改成本舞蹈的模式表）",
             f"- **准入状态：{'离线准入 PASS（Sim2Sim/ONNX 一致性/评估均通过）——仅允许进入有保护的真机试验，尚无任何真机结论' if ok else '❌ UNADMITTED：离线准入未通过，禁止上机，仅供离线检查'}**",
             f"- 开发机 x86 构建 + selfcheck：{'PASS' if rep.get('passed') else ('跳过' if not rep.get('attempted') else 'FAIL')}（机载 aarch64 仍需 `./build.sh`，其内含同一套 selfcheck）",
             f"- 动作时长 {dur:.2f} s；`dance` 模式窗口 {caps['dance_window_s']:g} s（整段；runner 另在前面补 1 s 冻结首帧，不计入 run_s）。" + (f"**本包 site.conf 覆盖 `max_run_s {caps['max_run_s']:g}`（框架默认 {caps['site_default_max_run_s']:g} s，编译期上限 {caps['compile_time_ceiling_s']:g} s）：动作超过默认上限，否则会被截断。**" if caps["override"] else f"未超过框架默认 max_run_s {caps['site_default_max_run_s']:g} s，site.conf 未改。"),
             f"- 测试模式见 `./start.sh --list`（hold 的“首帧”是 {dance} 的第 0 帧，尚无真机证据）", "",
-            f"## 上机（{'V1.6.1' if dcfg.get('v16') else 'V1.5.1'}）", "",
+            f"## 上机（{SEAL.framework_version(stage)}，包 ID `{pkg_id}`）", "",
+            "0. **版本一致性（V1.8）**：可执行文件编译进唯一的包 ID；service / runner / guardian / release、脚本、资产、`config/modes.conf`、`config/site.conf`(`package_id` 行)、`PACKAGE_ID.json` 与 `PACKAGE.SHA256` 互相校验，任何不一致一律拒绝启动 / 拒绝 READY（日志 `VERSION MISMATCH`，语音“版本不一致”）。`build.sh` 先用 `PACKAGE.SHA256` 校验整个解压目录（新旧文件混装直接拒绝）。`./start.sh` 启动前**谨慎清理**本框架的旧 service/runner/guardian 残留（只处理 `partymimic service|runner|guardian`，控制锁被占用时绝不动；SIGTERM→验证；service 从不 SIGKILL），清不掉则拒绝启动（语音“存在残留进程”用于运行中发现）。**请解压到全新目录，或先 `./stop.sh --stale`。**",
             f"1. `unzip partymimic_cpp_*.zip && cd partymimic_cpp && ./build.sh`（脚本自带可执行权限；若解压工具丢了权限位，`bash build.sh` / `bash start.sh` 会给同目录脚本补 +x）。",
             f"2. `./start.sh` **默认加载完整舞蹈（dance，{caps['dance_window_s']:g} s 窗口）**，没有测试类型菜单。服务启动即后台预热 runner（模型加载、推理预热、DDS 监视），F1+F3 只做实时检查。",
             "3. **没有任何人工授权 / 确认 / 审批步骤（V1.6.1）**：`./start.sh` 不读取输入（`< /dev/null` 不阻塞），直接启动完整舞蹈服务（除只读 `--mode check` 外全部武装）。旧的 `authorize.sh` / `config/authz.conf` / `--yes` / `--accept-unvalidated` / 授权有效期已删除（旧参数被忽略并提示）。保护全部自动：F1+F3 的实时准入、guardian、运行时失稳退出、双击 START、L2+B、e-stop 文件。",
@@ -501,13 +536,30 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
                  f"- 编译期 ABS_MAX_RUN_S：{fc['compile_time_ceiling_s']['previous']} → {fc['compile_time_ceiling_s']['new']} s；框架文件变化 {len(fc['framework_files_changed'])} 个、新增 {len(fc['framework_files_added'])} 个、删除 {len(fc['framework_files_removed'])} 个"
                  + ("：`" + "`、`".join((fc['framework_files_changed'] + fc['framework_files_added'])[:25]) + "`" if fc['framework_files_changed'] or fc['framework_files_added'] else "") + "。", ""]
     (stage / "PACKAGE_INFO.md").write_text("\n".join(note))
+    if clipmeta:   # V1.9 A: one-page field instructions of a clip package (no new interaction: same chords as every package)
+        tlq = info["run_timeline"]
+        (stage / "QUICKSTART.md").write_text("\n".join([
+            f"# 操作说明（简）— {label}  包 ID `{pkg_id}`", "",
+            (f"- 内容：{dance} **完整舞蹈**（第 0–{clipmeta['end_s']:g} s，节奏与动作不变；仅对踝 Roll 贴限位段做软限位、对肩关节速度毛刺帧做局部平滑），舞蹈结束后接 {clipmeta['blend_out_frames'] / 50:.1f} s 平滑回到动作首帧姿态；模型 = {clipmeta['parent_run']} it{clipmeta['parent_iteration']}（policy.onnx 与 V1.8 / A1 包逐字节相同，只换动作）。" if clipmeta.get('full_dance') else f"- 内容：{dance} 第 {clipmeta['start_s']:g}–{clipmeta['end_s']:g} s 的连续片段（前接 {clipmeta['blend_in_frames'] / 50:.1f} s 平滑过渡、后接 {clipmeta['blend_out_frames'] / 50:.1f} s 平滑回到动作首帧姿态）；模型 = {clipmeta['parent_run']} it{clipmeta['parent_iteration']}（与上一版包的 policy.onnx 逐字节相同，只换动作）。"),
+            f"- 全程约 {tlq['planned_total_s']:.1f} s = 1 s 前导冻结 + {tlq['dance_s']:.1f} s 片段 + 0.5 s 末帧保持，随后交还 WalkRun。参考踝 Roll 已做软限位（参考最小余量 {clipmeta.get('ankle_roll_min_margin_ref') or 0:.3f} rad，原始舞蹈该段为 0）；片段参考的峰值关节速度 = {clipmeta.get('peak_vel_ratio') or 0:.2f}×硬件限速（含过渡段）。",
+            "1. 解压到**全新目录**（旧版本先 `./stop.sh --stale`），机载电脑执行 `./build.sh`（自带自检，必须全 PASS）。",
+            "2. 机器人用原厂遥控器站稳在 WalkRun（FSM 802），吊带/急停在手。",
+            "3. `./start.sh`（直接启动，无任何确认；只监听，机器人不动；会自动清理本框架的旧残留进程，清不掉则拒绝启动并说明原因）。",
+            "4. **F1+F3**：加载 + 实时检查 → 语音“准备就绪”（一直保持，无超时；“检查失败”则不要继续，看 `logs/latest/`）。",
+            "5. **L1+A**：语音“开始执行”，约 0.5 s 后接管并播放片段，结束语音“执行完成”并自动回 WalkRun。",
+            "6. **双击 START**：任何阶段中断并交还 WalkRun；**L2+B**（≥0.1 s）：紧急保护（Passive）。",
+            "7. 任何异常退出：程序自动请求 WalkRun 并保持运行；确认机器人已恢复 WalkRun、站稳后，可直接再次 F1+F3 → L1+A；仍倒地/不在 WalkRun 时 F1+F3 会被拒绝（“检查失败”）。",
+            "8. 每次运行后看 `logs/latest/field_summary.txt`（踝 Roll 余量、关节限位余量、速度、力矩、跟踪误差、根姿态、退出原因一页纸）和 `anomaly_summary.txt`；`./export_logs.sh` 打包全部日志拷回。", "",
+            f"可选的分步（同一个包）：`./start.sh --mode hold`（保持首帧 3 s）→ `--mode exit`（运动中双击 START 验证退出）→ 默认（{'完整舞蹈' if clipmeta.get('full_dance') else '片段'}）。",
+            clipmeta.get("risk_note") or "**离线结论，未上机**：Sim2Sim 15 工况×24 初态全部通过只代表离线门槛；已知风险：足底穿透 nominal 约 5–6 mm（>5 mm 门槛）、踝 Roll 闭环余量约 0.06 rad、MuJoCo≠真机。", ""]))
     if not ok:
         (stage / "UNADMITTED_DO_NOT_DEPLOY.txt").write_text("Offline admission (Sim2Sim / ONNX parity / eval gate) did NOT pass. Do not put this package on a robot.\n")
+    SEAL.write_manifest(stage, pkg_id, fw_hash, dcfg["name"], dcfg["_sha256"], f"{dance}_it{it}", assets_sha, extra=dict(dance=dance, run=run.id, iteration=it, built=now()))
     # zip (explicit file list = whitelist + generated; denylist scan)
     zpath = run.deploy / f"{pname}.zip"
     files = sorted(p for p in stage.rglob("*") if p.is_file())
     badre = re.compile(bad, re.I)
-    allowed_extra = {"ADMISSION.json", "PACKAGE_INFO.md", "UNADMITTED_DO_NOT_DEPLOY.txt"}
+    allowed_extra = {"ADMISSION.json", "PACKAGE_INFO.md", "QUICKSTART.md", "UNADMITTED_DO_NOT_DEPLOY.txt", "PACKAGE_ID.json", "PACKAGE.SHA256"}
     for p in files:
         rel = str(p.relative_to(stage))
         if rel.startswith("assets/") and rel.endswith(".onnx"):
@@ -521,8 +573,26 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     scripts = write_zip(zpath, stage, files, mode_of(zc.get("script_mode"), 0o755), mode_of(zc.get("data_mode"), 0o644))
     zperm = verify_zip_permissions(zpath, scripts, tuple(zc.get("verify_extractors", ("unzip", "bsdtar", "python"))))
     log("zip permissions verified", **{k: v for k, v in zperm["extractors"].items()})
+    # ---- V1.8: the finished ZIP is extracted and cross-checked as a whole (PACKAGE.SHA256 of every file, ids in PACKAGE_ID.json / site.conf / version.hpp) and, when the dev build exists, the sealed
+    #      executable of this very package validates the extracted tree itself (`partymimic seal`).
+    with tempfile.TemporaryDirectory() as td:
+        with zipfile.ZipFile(zpath) as zf:
+            zf.extractall(td)
+        root = Path(td) / "partymimic_cpp"
+        zbad = SEAL.verify_tree(root, pkg_id)
+        if zbad:
+            die("zip identity check FAILED: " + "; ".join(zbad[:6]), 6)
+        exe = base / "devbuild/partymimic_cpp/build/partymimic"
+        seal_run = None
+        if exe.exists():
+            r = subprocess.run([str(exe), "seal", "--sim"], capture_output=True, text=True, env={**os.environ, "PM_ROOT": str(root), "LD_LIBRARY_PATH": f"/usr/local/lib:{ORT_PY}"})
+            seal_run = (r.stdout + r.stderr).strip()
+            if r.returncode or pkg_id not in seal_run:
+                die(f"zip identity check FAILED: the sealed executable of this package rejects the extracted tree: {seal_run[:300]}", 6)
+        zident = dict(extracted_tree="OK: every file == PACKAGE.SHA256, PACKAGE_ID.json == site.conf == version.hpp == " + pkg_id, sealed_executable_seal=seal_run or "dev build not run (skipped)")
+    log("zip identity verified", **zident)
     (run.deploy / f"{pname}.zip.sha256").write_text(f"{sha256(zpath)}  {zpath.name}\n")
-    out = dict(zip=str(zpath), sha256=sha256(zpath), size=zpath.stat().st_size, stage=str(stage), admitted=ok, selfcheck=rep.get("passed"), zip_permissions=zperm, run_timeline=info.get("run_timeline"))
+    out = dict(zip=str(zpath), sha256=sha256(zpath), size=zpath.stat().st_size, package_id=pkg_id, framework_hash=fw_hash, deploy_cfg=dcfg["name"], zip_identity=zident, stage=str(stage), admitted=ok, selfcheck=rep.get("passed"), zip_permissions=zperm, run_timeline=info.get("run_timeline"))
     write_json(run.deploy / "latest.json", dict(out, info=info))
     log("package built", **out)
     return out

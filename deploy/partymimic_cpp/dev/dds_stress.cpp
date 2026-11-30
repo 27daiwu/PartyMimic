@@ -24,6 +24,7 @@ int main(int argc, char** argv) {
   double window = 0.05;
   std::string iface = "lo";
   int link_cycles = 0, mech = 0;
+  bool with_write = false, reinit = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -33,6 +34,8 @@ int main(int argc, char** argv) {
     else if (a == "--iface") iface = nx();
     else if (a == "--link-cycles") link_cycles = atoi(nx().c_str());
     else if (a == "--mechanism") mech = atoi(nx().c_str());
+    else if (a == "--write") with_write = true;    // V1.8: the Link of a guardian / runner also builds its command writer (enable_write) + RPC client every cycle
+    else if (a == "--reinit") reinit = true;      // V1.8: a second Link on ANOTHER domain must be refused loudly (ChannelFactory singleton ignores a second Init)
   }
   if (mech > 0) {  // ROOT-CAUSE DEMONSTRATION (not what the runner does any more): create + destroy a subscriber with a listener while data_available callbacks are in flight.
     // A callback that takes ~`mech` us (a loaded robot computer) makes the race window large; with the default fast callback it is hit rarely (that is why it passed on the bench before).
@@ -47,11 +50,22 @@ int main(int argc, char** argv) {
     printf("MECHANISM: no crash in %d create/destroy cycles\n", iters);
     _exit(0);
   }
+  if (reinit) {
+    pm::LinkOpts o;
+    o.rpc = false;
+    pm::Link first(iface, domain, o);
+    try { pm::Link second(iface, domain + 1, o); printf("REINIT: second Link on another domain was NOT refused\n"); fflush(stdout); _exit(3); }
+    catch (const std::exception& e) { printf("REINIT OK: refused (%s)\n", e.what()); fflush(stdout); }
+    pm::Link same(iface, domain, o);  // the same network again is fine
+    printf("REINIT SAME-NETWORK OK\n"); fflush(stdout);
+    _exit(0);
+  }
   pm::LinkOpts lo;
   lo.rpc = false; lo.observe_cmd = true; lo.state = true; lo.monitor_traffic = true;  // state=true: a hot rt/lowstate listener exists next to the traffic monitors (like the runner)
   if (link_cycles > 0) {  // whole-Link create / close / destroy cycles against hot traffic (Link::~Link parks the entities, it must never abort)
     for (int c = 0; c < link_cycles; c++) {
       pm::Link l(iface, domain, lo);
+      if (with_write) l.enable_write();
       pm::sleep_s(0.15 + 0.01 * (c % 7));
       auto t = l.measure_traffic(0.1);
       auto wr = l.discover_writers();

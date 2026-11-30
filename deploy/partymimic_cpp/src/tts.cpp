@@ -30,7 +30,7 @@ struct Tts::Impl {
 };
 
 Tts::Tts() : impl_(new Impl) {}
-Tts::~Tts() { stop(0.5); }  // impl_ is intentionally leaked: a detached worker may still be inside a blocking RPC
+Tts::~Tts() { stop(0.5); }  // impl_ (and with it the AudioClient and its DDS entities) is intentionally leaked: a detached worker may still be inside a blocking RPC; never destroyed (DDS lifecycle rule)
 
 void Tts::start(bool enabled, int volume, double est_s_per_char) {
   Impl& I = *impl_;
@@ -48,7 +48,9 @@ void Tts::start(bool enabled, int volume, double est_s_per_char) {
         logf("[tts] audio service ready (SetVolume(%d) rc=%d)", I.volume, rc);
       } catch (const std::exception& e) {
         logf("[tts] audio client init failed: %s (announcements are logged only)", e.what());
-        I.audio.reset();
+        // V1.8 DDS lifecycle rule (link.hpp / README_PIPELINE.md 16): NO DDS entity of this process is ever destroyed. The AudioClient owns an RPC reader (data_available listener) + writer:
+        // it is parked (leaked on purpose, the process ends with _exit), not reset().
+        (void)I.audio.release();
       }
     }
     for (;;) {

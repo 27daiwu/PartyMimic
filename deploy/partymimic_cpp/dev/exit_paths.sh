@@ -447,8 +447,8 @@ scn_log_complete() {
   check "logtool check: files well-formed, rows consistent, time order, frozen hashes" 'ltool check "$R" >"$LG/check.out" 2>&1; grep -q "LOGCHECK PASS" "$LG/check.out"'
   check "bit-exact policy replay: obs.bin through the ONNX model reproduces every logged action (tolerance 1e-6)" 'ltool replay "$R" > "$LG/replay.out" 2>&1; grep -q "REPLAY PASS" "$LG/replay.out"'
   echo "  [info] $(cat "$LG/replay.out" | cut -c1-200)"
-  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.site_conf "$R/manifest.json")" = "$(sha256sum "$HERE/config/site.conf" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V1.6 ] && [ "$(jq -r .policy_name "$R/manifest.json")" = robust_d_it12000 ]'
-  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V1.6 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
+  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.site_conf "$R/manifest.json")" = "$(sha256sum "$HERE/config/site.conf" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V1.8.0 ] && [ "$(jq -r .policy_name "$R/manifest.json")" = robust_d_it12000 ]'
+  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V1.8.0 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
   check "run_report timing (dt / inference / state age / send / DDS loopback), lowstate loss, log stats present; no dropped log records" '[ "$(rrj .timing.dt_ms.p99)" != null ] && [ "$(rrj .timing.infer_ms.max)" != null ] && [ "$(rrj .timing.state_age_ms.max)" != null ] && [ "$(rrj .timing.dds_loopback_ms.max)" != null ] && [ "$(rrj .timing.lowstate_lost_est)" != null ] && [ "$(rrj .logging.dropped.ticks)" = 0 ] && [ "$(rrj .logging.dropped.states)" = 0 ] && [ "$(rrj .logging.complete)" = true ]'
   check "pre-take-over state >= 3.5 s before the first tick, post-exit state >= 1.0 s after the last tick (state_stream.bin)" 'awk -v a="$(rrj .logging.state_preroll_s)" -v b="$(rrj .logging.state_post_exit_s)" "BEGIN{exit !(a>=3.5 && b>=1.0)}"'
   check "state_stream has the full lowstate rate (> 200 samples / s over the recorded span)" 'n=$(rrj .logging.rows.state_stream); span=$(awk -v a="$(rrj .logging.state_stream_t_first)" -v b="$(rrj .logging.state_stream_t_last)" "BEGIN{print b-a}"); awk -v n=$n -v s=$span "BEGIN{exit !(s>4 && n/s>200)}"'
@@ -554,7 +554,7 @@ scn_modes() {
   out=$(PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.sh" --list < /dev/null 2>&1)
   check "--list shows the history (上次FAIL) for hold, all 6 modes selectable" 'echo "$out" | grep -q "上次FAIL" && [ "$(echo "$out" | grep -c "^  [1-6]  ")" = 6 ]'
   run_start_sh --mode hold --yes; rc=$?
-  check "hold starts although its last record is FAIL; armed with YES only (validated envelope: no second phrase)" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode hold" "$LG/start.out" && grep -q "armed=1\|armed true\|NOT ARMED" /dev/null || grep -q "ARMED (mode hold, envelope validated)" "$LG/start.out"'
+  check "hold starts although its last record is FAIL; armed with YES only (validated envelope: no second phrase)" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode hold" "$LG/start.out" && grep -q "armed=1" "$LG/service.log"'
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   check "hold run finished COMPLETED (3 s window)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40'
   sleep 3.5
@@ -707,7 +707,20 @@ scn_dds() {
   out=$(timeout 300 "$ST" --iters 600 --window 0.05 --link-cycles 60 2>&1); rc=$?
   check "Link::measure_traffic / discover_writers x600 in two threads + 60 Link create/close/destroy cycles against hot traffic: no crash, entities never destroyed (rc 0)" '[ $rc -eq 0 ] && echo "$out" | grep -q "STRESS OK: 600" && echo "$out" | grep -q "LINK CYCLES OK: 60" && ! echo "$out" | grep -q "Assertion"'
   check "rolling history after warm-up reports the factory rt/lowcmd writer traffic (~500 Hz) and lowstate rate (monitors are live)" 'echo "$out" | grep -q "writers(lowcmd)=1" && echo "$out" | grep -q "lowstate [0-9]* Hz"'
+  echo "  -- V1.8 additions: the rest of the README 16 rule (no DDS entity is ever destroyed) is checked too"
+  check "static rule: no DDS entity is destroyed anywhere in src/ (no CloseChannel / dds_delete / delete of a reader|writer / AudioClient reset); Link::close parks into the process-lifetime graveyard; Tts parks its AudioClient" '! grep -nE "CloseChannel\(|dds_delete|delete +(sub|pub|reader|writer|audio|client)|audio\.reset\(\)|audio_client\.reset\(\)" "$HERE"/src/*.cpp && grep -q "graveyard().push_back" "$HERE/src/link.cpp" && grep -q "(void)I.audio.release()" "$HERE/src/tts.cpp"'
+  out=$(timeout 300 "$ST" --link-cycles 40 --write --iters 50 --window 0.05 2>&1); rc=$?
+  check "40 Link create/enable_write/close/destroy cycles (the guardian / runner pattern: command writer + RPC client every cycle) against hot traffic: no crash, no Assertion" '[ $rc -eq 0 ] && echo "$out" | grep -q "LINK CYCLES OK: 40" && ! echo "$out" | grep -q "Assertion"'
+  out=$(timeout 60 "$ST" --reinit 2>&1); rc=$?
+  check "a second Link on another DDS domain is refused loudly (the SDK singleton would silently keep the first network); the same network again is fine" '[ $rc -eq 0 ] && echo "$out" | grep -q "REINIT OK: refused" && echo "$out" | grep -q "REINIT SAME-NETWORK OK"'
   kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null
+  echo "  -- whole-process lifecycle: 4 service start/stop cycles (service + guardian + standby runner, each with its own DDS participant) against the hot loopback robot"
+  for c in 1 2 3 4; do
+    start_env ddscyc$c -- --run-s 1.0
+    [ $c -ge 3 ] && { press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; }
+    stop_env
+    check "cycle $c: service exited by itself (no kill -9 needed), no DDS Assertion / abort / SIGABRT in any process log" '! kill -0 "$SVCPID" 2>/dev/null && ! grep -rlE "Assertion|prevent_callbacks|terminate called|Aborted" "$LG" 2>/dev/null | grep -q .'
+  done
 }
 scn_timeline() {
   echo "== S37 (V1.5.1) full-clip timeline on the loopback robot: lead-in frozen first frame + the WHOLE clip + last frame held; nothing cut by the runner fail-safe (TL_RUN_S / PM_ROOT_OVERRIDE select another package)"
@@ -930,6 +943,181 @@ scn_tiltjudge() {
   fi
 }
 
-SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait tiltjudge v161)
+# ======================================================================================================================================================================================
+# V1.8 (B line) scenarios. ROOT_CAUSE.md: an old V1.6 service/guardian/standby stayed alive next to the V1.6.1 one (shared fixed files) -> mixed versions, hash failure + READY of two different runners, wrong voices.
+#   S46 identity  : package identity / version consistency (sealed tree: dev/make_sealed.py + a sealed build)       S47 admission_fail : admission failure NEVER reaches READY (hash / identity / foreign status)
+#   S48 residue   : single instance, stale-process refusal / cautious clean-up, appearing strays, single guardian
+SEALED=/tmp/pm_sealed
+ensure_sealed() {   # sealed copy of this tree (package id compiled in) + loopback simulator, rebuilt when the sources are newer than the copy
+  local py="$HERE/../../.venv/bin/python" ort; ort=$(sed -n 's/^PM_ORT_ROOT:PATH=//p' "$B/CMakeCache.txt" 2>/dev/null | head -1); ort="${ort:-/tmp/pm_ort}"
+  if [ ! -x "$SEALED/build/partymimic" ] || [ ! -x "$SEALED/build/dev/sim_robot" ] || [ -n "$(find "$HERE/src" "$HERE/include" "$HERE/config" "$HERE/start.sh" "$HERE/stop.sh" "$HERE/build.sh" "$HERE/status.sh" -newer "$SEALED/PACKAGE_ID.json" 2>/dev/null | head -1)" ]; then
+    echo "  [info] building the sealed test tree $SEALED (a few minutes the first time)"
+    { "$py" "$HERE/dev/make_sealed.py" "$SEALED" && cmake -S "$SEALED" -B "$SEALED/build" -DCMAKE_BUILD_TYPE=Release -DPM_ORT_ROOT="$ort" >/dev/null && cmake --build "$SEALED/build" -j16 --target partymimic sim_robot; } > /tmp/pm_sealed_build.log 2>&1
+  fi
+  [ -x "$SEALED/build/partymimic" ] && [ -x "$SEALED/build/dev/sim_robot" ]
+}
+mk_case() { local d=/tmp/pm_case_$1; rm -rf "$d"; mkdir -p "$d"; cp -rs "${2:-$SEALED}"/. "$d"/ 2>/dev/null; rm -rf "$d/build" "$d/logs"; echo "$d"; }   # symlink farm of a tree; edit_file makes a private copy of ONE file
+edit_file() { local t; t=$(readlink -f "$1"); rm -f "$1"; cp "$t" "$1"; }
+tamper() {   # tamper <case name> <kind> -> prints the case directory (a sealed tree with ONE thing wrong)
+  local c; c=$(mk_case "$1")
+  case "$2" in
+    script) edit_file "$c/start.sh"; echo "# edited" >> "$c/start.sh";;
+    stopsh) edit_file "$c/stop.sh"; echo "# edited" >> "$c/stop.sh";;
+    modes) edit_file "$c/config/modes.conf"; echo "# edited" >> "$c/config/modes.conf";;
+    asset) edit_file "$c/assets/motion.bin"; printf 'x' >> "$c/assets/motion.bin";;
+    site) edit_file "$c/config/site.conf"; sed -i 's/^package_id .*/package_id 0000000000000000/' "$c/config/site.conf";;
+    nosite) edit_file "$c/config/site.conf"; sed -i '/^package_id/d' "$c/config/site.conf";;
+    idjson) edit_file "$c/PACKAGE_ID.json"; sed -i 's/"package_id": "[0-9a-f]*"/"package_id": "0000000000000000"/' "$c/PACKAGE_ID.json";;
+    version) edit_file "$c/include/pm/version.hpp"; echo "// edited" >> "$c/include/pm/version.hpp";;
+    authorize) printf '#!/bin/sh\n' > "$c/authorize.sh";;
+    authzcpp) printf '//\n' > "$c/src/authz.cpp";;
+    authzconf) : > "$c/config/authz.conf";;
+    tuned) edit_file "$c/config/site.conf"; printf '\noem_lowcmd_confirmed 0\n' >> "$c/config/site.conf";;
+  esac; echo "$c"
+}
+kill_by_exe_prefix() { local p exe; for p in $(pgrep -x partymimic); do exe=$(readlink /proc/$p/exe 2>/dev/null); case "$exe" in "$1"*) kill -9 "$p" 2>/dev/null;; esac; done; return 0; }
+scn_identity() {
+  echo "== S46 (V1.8) version consistency: ONE package id in executable / PACKAGE_ID.json / PACKAGE.SHA256 (scripts, assets, configs) / site.conf / the process that starts a child; any disagreement = refusal with the exact reason; unsealed dev build refuses the real robot"
+  ensure_sealed || { bad "the sealed test tree could not be built (see /tmp/pm_sealed_build.log)"; return; }
+  local EXE_DEV="$EXE" SIM_DEV="$SIM" ROOT_DEV="$PM_ROOT" PID
+  PID=$(jq -r .package_id "$SEALED/PACKAGE_ID.json")
+  EXE="$SEALED/build/partymimic"; SIM="$SEALED/build/dev/sim_robot"; export PM_ROOT="$SEALED"
+  echo "  -- (a) a sealed package is consistent; the development build is not allowed near the real robot"
+  check "sealed tree: executable id == PACKAGE_ID.json == site.conf == manifest (seal OK, version prints the id)" 'o=$("$EXE" seal --sim 2>&1) && echo "$o" | grep -q "package $PID" && echo "$o" | grep -q "OK (sealed" && "$EXE" version --json | jq -e ".package_id == \"$PID\" and .sealed == true" >/dev/null'
+  check "the same tree also validates for the real target (sealed build, no --sim needed)" '"$EXE" seal >/dev/null 2>&1'
+  check "UNSEALED development executable: seal refuses the real target (rc 2, UNSEALED) but accepts --sim" 'o=$(PM_ROOT="$ROOT_DEV" "$EXE_DEV" seal 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q UNSEALED && PM_ROOT="$ROOT_DEV" "$EXE_DEV" seal --sim >/dev/null 2>&1'
+  check "dev executable: runner for the real interface refuses with VERSION MISMATCH / UNSEALED before any DDS object (rc 2); dev service too" 'o=$(PM_LOGS=/tmp/pm_logs_try PM_ROOT="$ROOT_DEV" "$EXE_DEV" runner --iface nonexistent_pm0 --run-s 1.0 --authority-max 1.0 --ref-mode paused 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "VERSION MISMATCH" && o2=$(PM_LOGS=/tmp/pm_logs_try PM_ROOT="$ROOT_DEV" timeout 20 "$EXE_DEV" service --iface nonexistent_pm0 2>&1); [ $? -eq 2 ] && echo "$o2" | grep -q "VERSION MISMATCH"'
+  echo "  -- (b) every kind of mixed / edited install is detected (old files, other package's config, edited script, asset, leftover V1.6 authorisation files)"
+  for k in script stopsh modes asset site nosite idjson version authorize authzcpp authzconf; do
+    check "tamper '$k': seal rc 2 MISMATCH" 'c=$(tamper t_'$k' '$k'); o=$(PM_ROOT=$c "$EXE" seal --sim 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q MISMATCH'
+  done
+  check "site.conf TUNED on site (values changed, package_id line intact) is accepted (warning only)" 'c=$(tamper t_tuned tuned); o=$(PM_ROOT=$c "$EXE" seal --sim 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "WARNING: config/site.conf was edited"'
+  for k in script authzcpp asset; do
+    check "service refuses to start on '$k' mismatch: rc 2, VERSION MISMATCH in log + stderr, never 'service starting', nothing spawned" 'c=$(tamper s_'$k' '$k'); rm -rf /tmp/pm_logs_try; mkdir -p /tmp/pm_logs_try; PM_ROOT=$c PM_LOGS=/tmp/pm_logs_try timeout 30 "$EXE" service --sim > /tmp/pm_logs_try/out.txt 2>&1; rc=$?; [ $rc -eq 2 ] && grep -q "VERSION MISMATCH" /tmp/pm_logs_try/out.txt && grep -q "REFUSED TO START" /tmp/pm_logs_try/service.log && ! grep -q "service starting" /tmp/pm_logs_try/service.log && [ ! -d /tmp/pm_logs_try/guardian ] || [ -z "$(ls /tmp/pm_logs_try/guardian 2>/dev/null)" ]'
+  done
+  echo "  -- (c) a child refuses to run for a service of another build (--expect-id), guardian and runner alike"
+  check "runner --expect-id <other>: rc 2, 'started by a process of package', REFUSED report with the reason" 'rm -rf /tmp/pm_logs_try; mkdir -p /tmp/pm_logs_try; o=$(PM_LOGS=/tmp/pm_logs_try "$EXE" runner --sim --iface lo --run-s 1.0 --authority-max 1.0 --expect-id 0000000000000000 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "started by a process of package" && jq -e ".result == \"REFUSED\" and (.exit_reason | startswith(\"VERSION MISMATCH\"))" /tmp/pm_logs_try/runs/*/run_report.json >/dev/null'
+  check "guardian --expect-id <other>: rc 2 (deterministic refusal: the service would not restart-loop on it)" 'o=$(PM_LOGS=/tmp/pm_logs_try "$EXE" guardian --sim --iface lo --expect-id 0000000000000000 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "VERSION MISMATCH"'
+  echo "  -- (d) end to end on the sealed package: identity in every log, heartbeat and report; F1+F3 -> READY -> L1+A -> COMPLETED"
+  start_env sealed -- --run-s 1.0
+  press $KEY_LOAD 0.5
+  check "sealed service: identity logged, READY reached, voice 准备就绪, state.json carries version + package id" 'waitfor "$LG/service.log" "READY: model loaded" 30 && log_has "identity: V1.8.0 package $PID" && sim_has "TTS.*准备就绪" && jq -e ".package_id == \"$PID\" and .version == \"V1.8.0\" and .blocked == \"\"" "$LG/state.json" >/dev/null'
+  check "guardian heartbeat carries its package id and parent (the service); runner admission lists package_identity PASS" 'grep -q "^pkg $PID" /tmp/partymimic_cpp_guardian.alive && grep -q "^ppid $SVCPID" /tmp/partymimic_cpp_guardian.alive && jq -e "[.[]|select(.item==\"package_identity\" and .pass==true)]|length==1" "$(latest_report)/admission.json" >/dev/null'
+  press $KEY_GO 0.5
+  waitfor "$LG/service.log" "RUN FINISHED rc=0" 40; sleep 3.5; R=$(latest_report)
+  check "run_report + manifest: package_id, framework_hash, deploy_cfg, runner_pid recorded; result COMPLETED" '[ "$(rrj .result)" = COMPLETED ] && [ "$(rrj .package_id)" = "$PID" ] && [ "$(rrj .runner_pid)" != null ] && [ "$(jq -r .package_id "$(latest_report)/manifest.json")" = "$PID" ] && [ "$(jq -r .deploy_cfg "$(latest_report)/manifest.json")" = cpp_g1_v3_2 ] && [ "$(jq -r .framework_hash "$(latest_report)/manifest.json")" = "$(jq -r .framework_hash "$SEALED/PACKAGE_ID.json")" ]'
+  stop_env
+  echo "  -- (e) a file changes AFTER the service started (older/other files copied in): F1+F3 must end BLOCKED, never READY, and say 版本不一致"
+  C=$(mk_case mut)
+  PM_ROOT="$C" start_env idmut -- --run-s 1.0
+  edit_file "$C/config/modes.conf"; echo "# edited after start" >> "$C/config/modes.conf"
+  press $KEY_LOAD 0.5
+  check "F1+F3: admission BLOCKED (package_identity + artifact rehash FAIL), service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "\"item\":\"package_identity\",\"pass\":false" "$LG/service.log" && grep -q "artifact_rehash_at_trigger" "$LG/service.log"'
+  check "NEVER READY: no 'READY: model loaded' line, no 准备就绪 voice, no take-over command; the voice said 版本不一致" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && sim_has "TTS.*版本不一致"'
+  sleep 4
+  press $KEY_LOAD 0.5
+  check "the next F1+F3 is refused as well (the new standby runner / the service latched the VERSION MISMATCH): still no READY, still 版本不一致" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && [ "$(sim_count "TTS.*版本不一致")" -ge 2 ]'
+  stop_env
+  PM_ROOT="$SEALED"
+  echo "  -- (f) the service executable is REPLACED on disk while it runs (an older service over newer files): detected, F1+F3 refused, 版本不一致"
+  rm -rf /tmp/pm_exe_x; mkdir -p /tmp/pm_exe_x; cp "$SEALED/build/partymimic" /tmp/pm_exe_x/partymimic
+  EXE=/tmp/pm_exe_x/partymimic
+  start_env exerepl -- --run-s 1.0
+  cp "$SEALED/build/partymimic" /tmp/pm_exe_x/partymimic.new; mv -f /tmp/pm_exe_x/partymimic.new /tmp/pm_exe_x/partymimic   # new inode, same path
+  check "within a few seconds: CRITICAL 'executable ... changed on disk', voice 版本不一致" 'waitfor "$LG/service.log" "changed on disk after this service started" 12 && sleep 0.5 && sim_has "TTS.*版本不一致"'
+  press $KEY_LOAD 0.5
+  check "F1+F3 REFUSED with the reason, no READY, state.json 'blocked' names it, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && jq -e ".blocked | startswith(\"VERSION MISMATCH\")" "$LG/state.json" >/dev/null && ! sim_has "SwitchToUserCtrl"'
+  kill -TERM "$SVCPID" 2>/dev/null; sleep 2; kill_by_exe_prefix /tmp/pm_exe_x; stop_env
+  EXE="$EXE_DEV"; SIM="$SIM_DEV"; export PM_ROOT="$ROOT_DEV"; kill_test_procs -9
+}
+
+scn_admission_fail() {
+  echo "== S47 (V1.8) admission failure (hash / identity / foreign status) never reaches READY, never takes over, and never plays 准备就绪"
+  local C D
+  echo "  -- (a) assets already differ from the compiled-in frozen hashes when the standby runner starts: REFUSED at once, no restart loop, F1+F3 refused"
+  C=/tmp/pm_case_hash1; rm -rf "$C"; mkdir -p "$C/assets"; for f in "$HERE"/*; do [ "$(basename "$f")" = assets ] || [ "$(basename "$f")" = build ] || ln -s "$f" "$C/$(basename "$f")"; done; for f in "$HERE"/assets/*; do ln -s "$f" "$C/assets/$(basename "$f")"; done
+  rm -f "$C/assets/policy_params.txt"; cp "$HERE/assets/policy_params.txt" "$C/assets/policy_params.txt"; echo "# edited: hash differs from the frozen value" >> "$C/assets/policy_params.txt"
+  PM_ROOT="$C" start_env hash1 -- --run-s 1.0
+  sleep 4
+  check "standby runner REFUSED 'ARTIFACT MISMATCH' (status + service log), identity latched (CRITICAL), exactly ONE standby spawn (no restart loop)" 'log_has "runner REFUSED: ARTIFACT MISMATCH" && log_has "CRITICAL: VERSION MISMATCH: ARTIFACT MISMATCH" && [ "$(grep -c "standby runner started" "$LG/service.log")" -eq 1 ] && sim_has "TTS.*版本不一致"'
+  press $KEY_LOAD 0.5; sleep 1
+  check "F1+F3 REFUSED (reason in the log), no runner started, no READY, no 准备就绪, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && ! log_has "pre-warmed runner" && ! log_has "runner started (cold" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl"'
+  stop_env
+  echo "  -- (b) a hash changes AFTER the standby runner started (the V1.6.1 field case): admission BLOCKED; (c) + rogue READY statuses written by ANOTHER pid meanwhile are ignored"
+  D=/tmp/pm_case_hash2; rm -rf "$D"; mkdir -p "$D/assets"; for f in "$HERE"/*; do [ "$(basename "$f")" = assets ] || [ "$(basename "$f")" = build ] || ln -s "$f" "$D/$(basename "$f")"; done; for f in "$HERE"/assets/*; do ln -s "$f" "$D/assets/$(basename "$f")"; done
+  rm -f "$D/assets/policy_params.txt"; cp "$HERE/assets/policy_params.txt" "$D/assets/policy_params.txt"
+  PM_ROOT="$D" start_env hash2 -- --run-s 1.0
+  echo "# edited after the standby runner started" >> "$D/assets/policy_params.txt"
+  ( while true; do printf '{"phase":"READY","tm":1.0,"time":1.0,"pid":99999,"pkg":"%s","ver":"V1.8.0","ready_ok":true,"n_fail":0}' "rogue" > "$LG/runner_status.json.tmp"; mv -f "$LG/runner_status.json.tmp" "$LG/runner_status.json"; sleep 0.03; done ) & ROGUE=$!
+  press $KEY_LOAD 0.5
+  check "BLOCKED: artifact_rehash_at_trigger / frozen hash FAIL reported; service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "artifact_rehash_at_trigger\|artifact_policy_params" "$LG/service.log"'
+  sleep 2; kill $ROGUE 2>/dev/null; wait $ROGUE 2>/dev/null
+  check "NEVER READY: no READY line, no 准备就绪 voice, no take-over / stiff frame; voice 版本不一致 (hash problems are named)" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && sim_has "TTS.*版本不一致"'
+  check "the rogue status of another pid was seen and IGNORED (CRITICAL ... IGNORED), never believed" 'log_has "runner_status.json is written by pid 99999" && log_has "IGNORED"'
+  check "run_report of the blocked run: result BLOCKED, runner_pid of the real runner, exit code 6; admission.json has the failing item" '[ "$(rj .result)" = BLOCKED ] && [ "$(rj .runner_pid)" != null ] && jq -e "[.[]|select(.pass==false)]|length>=1" "$(latest_report)/admission.json" >/dev/null && jq -e ".ready == false and .n_fail >= 1" "$(latest_report)/ready.json" >/dev/null'
+  stop_env
+  echo "  -- (d) the normal path still reaches READY only with a passed admission (ready_ok carried by the status of the service's own runner)"
+  start_env adm_ok -- --run-s 1.0
+  press $KEY_LOAD 0.5
+  check "clean tree: READY reached; ready.json says ready=true n_fail=0 with the runner pid + package id; status carried ready_ok" 'waitfor "$LG/service.log" "READY: model loaded" 30 && jq -e ".ready == true and .n_fail == 0 and .runner_pid > 0" "$(latest_report)/ready.json" >/dev/null && grep -q "\"ready_ok\":true" "$LG/runner_status.json"'
+  stop_env
+}
+
+scn_residue() {
+  echo "== S48 (V1.8) stale / foreign framework processes: one service per machine, refusal or cautious clean-up before start, detection while running, single guardian, only OUR processes are ever touched"
+  local H P1 P2 DEC1 DEC2 FH
+  stray_runner() {   # a standby runner that does NOT belong to the service (like the old V1.6 one): same exe name, role runner, same logs dir
+    PM_LOGS="$LG" "${1:-$EXE}" runner --sim --iface lo --run-s 1.0 --authority-max 1.0 --ref-mode paused --standby --trigger-file "$LG/TRIGGER_stray" --status-file "$LG/stray_status.json" --wait-go "$LG/GO_stray" > "$LG/stray_$2.out" 2>&1 &
+    echo $!
+  }
+  echo "  -- (a) only ONE service per machine: a second service (same or other logs dir) is refused by the /tmp lock; the first keeps working"
+  start_env res1 -- --run-s 1.0
+  check "second service, same logs: refused (rc 2, 'already holds ... lock' + pid of the first)" 'o=$(PM_LOGS="$LG" "$EXE" service --sim 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "already holds" && echo "$o" | grep -q "pid $SVCPID"'
+  check "second service with ANOTHER logs dir (a replaced logs/ used to defeat the old lock): refused too" 'mkdir -p /tmp/pm_logs_other; o=$(PM_LOGS=/tmp/pm_logs_other "$EXE" service --sim 2>&1); [ $? -eq 2 ] && echo "$o" | grep -q "already holds /tmp/partymimic_cpp_service_sim.lock"'
+  press $KEY_LOAD 0.5
+  check "the first service is unharmed: F1+F3 -> READY" 'waitfor "$LG/service.log" "READY: model loaded" 30 && kill -0 "$SVCPID"'
+  echo "  -- (g) one guardian: a second guardian exits with rc 3 and leaves the heartbeat of the service's guardian alone"
+  GP=$(awk '$1=="pid"{print $2}' /tmp/partymimic_cpp_guardian.alive)
+  o=$(PM_LOGS="$LG" "$EXE" guardian --sim --iface lo 2>&1); rc=$?
+  check "second guardian: rc 3 'another guardian is alive'; heartbeat file still belongs to the service's guardian (pid $GP)" '[ $rc -eq 3 ] && echo "$o" | grep -q "another guardian is alive" && [ "$(awk "\$1==\"pid\"{print \$2}" /tmp/partymimic_cpp_guardian.alive)" = "$GP" ] && kill -0 "$GP"'
+  stop_env
+  echo "  -- (b) stale processes before the service starts: direct start REFUSES (lists them), start.sh cleans up cautiously and starts; decoys are never touched"
+  start_sim_only res2
+  rm -rf /tmp/pm_old_exe; mkdir -p /tmp/pm_old_exe; cp "$EXE" /tmp/pm_old_exe/partymimic
+  P1=$(stray_runner /tmp/pm_old_exe/partymimic old); sleep 3; rm -f /tmp/pm_old_exe/partymimic     # an OLDER BUILD: its executable is gone from disk (replaced) while it runs
+  PM_LOGS="$LG" "$EXE" guardian --sim --iface lo --report "$LG/stray_guardian.json" > "$LG/stray_g.out" 2>&1 & P2=$!; sleep 2
+  bash -c 'exec -a "partymimic runner --sim --standby" sleep 300' & DEC1=$!               # decoy: argv looks like ours, the executable is sleep
+  mkdir -p /tmp/pm_decoy; cp /bin/sleep /tmp/pm_decoy/partymimic; /tmp/pm_decoy/partymimic 300 & DEC2=$!   # decoy: executable name partymimic, but no framework sub-command
+  sleep 0.5
+  check "procs lists the stray runner (marked: executable replaced on disk) and the stray guardian, and NOT the decoys" 'o=$(PM_LOGS="$LG" "$EXE" procs --sim 2>&1); [ $? -eq 3 ] && echo "$o" | grep -q "pid $P1 .*runner" && echo "$o" | grep -q "EXECUTABLE REPLACED ON DISK" && echo "$o" | grep -q "pid $P2 .*guardian" && ! echo "$o" | grep -q "pid $DEC1 " && ! echo "$o" | grep -q "pid $DEC2 "'
+  check "service started directly (no clean-up): REFUSED TO START (rc 2), the stale pids listed, never 'service starting', strays untouched" 'o=$(PM_LOGS="$LG" "$EXE" service --sim 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "stale partymimic processes" && echo "$o" | grep -q "pid $P1 " && grep -q "REFUSED TO START" "$LG/service.log" && ! grep -q "service starting" "$LG/service.log" && kill -0 $P1 && kill -0 $P2'
+  run_start_sh; rc=$?
+  check "./start.sh --sim: cautious clean-up (SIGTERM, verified gone), then the service starts; guardian alive OK" '[ $rc -eq 0 ] && grep -q "SIGTERM -> runner pid $P1" "$LG/start.out" && grep -q "verified gone: runner pid $P1" "$LG/start.out" && grep -q "verified gone: guardian pid $P2" "$LG/start.out" && grep -q "guardian alive: OK" "$LG/start.out"'
+  check "the stray processes are really gone; the decoys are alive (only our own framework processes are ever touched)" '! kill -0 $P1 2>/dev/null && ! kill -0 $P2 2>/dev/null && kill -0 $DEC1 && kill -0 $DEC2'
+  echo "  -- (e) a stray appears while the service runs: detected within ~4 s, voice 存在残留进程, F1+F3 refused, cancelled READY runner; gone -> allowed again"
+  stop_sh
+  kill $DEC1 $DEC2 2>/dev/null; kill_test_procs -9; sleep 0.5
+  start_env res3 -- --run-s 1.0
+  press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30
+  P1=$(stray_runner "$EXE" late); sleep 0.5
+  check "while READY: CRITICAL stale/foreign process, voice 存在残留进程, the READY runner is cancelled (nothing was sent), state back to IDLE" 'waitfor "$LG/service.log" "CRITICAL: STALE / FOREIGN framework process" 10 && waitfor "$LG/service.log" "READY cancelled" 10 && sim_has "TTS.*存在残留进程" && ! sim_has "SwitchToUserCtrl" && waitfor "$LG/service.log" "ended before taking control" 10'
+  press $KEY_LOAD 0.5; sleep 0.5
+  check "F1+F3 REFUSED with the reason while the stray lives (no READY again), voice 存在残留进程" 'log_has "F1+F3 REFUSED" && [ "$(grep -c "READY: model loaded" "$LG/service.log")" -eq 1 ] && jq -e ".blocked | startswith(\"STALE\")" "$LG/state.json" >/dev/null'
+  press $KEY_GO 0.5
+  check "L1+A does nothing dangerous (not READY: ignored); still nothing sent" '! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff"'
+  kill -TERM "$P1"; wait "$P1" 2>/dev/null
+  check "stray gone: 'F1+F3 allowed again' logged, F1+F3 -> READY again" 'waitfor "$LG/service.log" "are gone: F1+F3 allowed again" 10 && press $KEY_LOAD 0.5 && waitn "$LG/service.log" "READY: model loaded" 2 30'
+  stop_env
+  echo "  -- (c) the control lock is HELD (a runner may be driving the robot): the clean-up touches NOTHING; once released it cleans"
+  start_sim_only res4
+  P1=$(stray_runner "$EXE" held); sleep 3
+  flock -n /tmp/partymimic_cpp_control.lock -c "sleep 40" & FH=$!; sleep 0.5
+  check "procs --cleanup with the lock held: REFUSED ('control lock is HELD'), rc 3, the stray is still alive (never kill while possibly in control)" 'o=$(PM_LOGS="$LG" "$EXE" procs --sim --cleanup 2>&1); rc=$?; [ $rc -eq 3 ] && echo "$o" | grep -q "control lock is HELD" && kill -0 $P1'
+  kill $FH 2>/dev/null; pkill -f "sleep 40" 2>/dev/null; sleep 0.5
+  check "lock released: the same command cleans up (SIGTERM, verified gone), rc 0" 'o=$(PM_LOGS="$LG" "$EXE" procs --sim --cleanup 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "verified gone: runner pid $P1" && ! kill -0 $P1 2>/dev/null'
+  kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_control.lock /tmp/partymimic_cpp_guardian.alive
+}
+
+SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait tiltjudge v161 identity admission_fail residue)
 for s in "${SCN[@]}"; do "scn_$s"; done
 echo; echo "exit-path checks: $PASS passed, $FAILN failed"; [ $FAILN -eq 0 ]

@@ -65,12 +65,12 @@ Sim2Sim 不通过则**不打包**、准入记为 `FAILED`。已有同配方训�
 ## 6. Sim2Sim 与真机准入
 - Sim2Sim = C++ guard 等价控制链 + 200 Hz PD + MuJoCo，初态取自真机 WalkRun 站姿（`pipeline/ref_data/walkrun_real_runs`），15 种工况（延迟/摩擦/KP/推力/噪声）；**每工况 24 个初态 = 10 个真机站姿 + 14 个插值采样**（详见 V1.2「Sim2Sim 口径」）。
 - 准入记录 `pm/admission.json`：`real_robot_admission` 仅当 评估合格 ∧ ONNX 一致性 ∧ Sim2Sim 门槛 全部通过才为 `PASS`；否则为 `FAILED / NOT_ELIGIBLE`，`./pm package` 直接拒绝（返回码 5）。
-- **`PASS` 只表示“离线门槛通过，允许进入有保护的真机试验”，不是真机结论**——部署框架的授权口令（`YES` / `I-ACCEPT-UNVALIDATED`）仍然必须现场输入。
+- **`PASS` 只表示“离线门槛通过，允许进入有保护的真机试验”，不是真机结论**——V1.6.1 起部署框架**没有任何人工授权 / 确认口令**，`./start.sh` 直接启动；上机前的保护靠自动的实时准入、guardian、失稳退出、双击 START、L2+B，以及现场的吊带/急停等物理措施。
 - 仅供离线检查可用 `--allow-unadmitted`：包名带 `_UNADMITTED`，内含 `UNADMITTED_DO_NOT_DEPLOY.txt`。
 
 ## 7. 部署包（C++ Sim2Real）
 ```bash
-./pm package <舞蹈名>      # → results/<舞蹈>/…/deploy/partymimic_cpp_<舞蹈>_<run>_it<N>_cpp_g1_v1.zip (+ .sha256)
+./pm package <舞蹈名>      # → results/<舞蹈>/…/deploy/partymimic_cpp_<舞蹈>_<run>_it<N>_cpp_g1_v3_2.zip (+ .sha256)；默认部署配置 cpp_g1_v3_2（V1.8.0），--deploy-cfg 可改
 ```
 - 直接复用最新 `deploy/partymimic_cpp`（遥控器 F1+F3 / L1+A / 双击 START / L2+B、可恢复退出自动回 IDLE、guardian、日志系统）；文件白名单/黑名单读取自框架自己的 `dev/make_zip.sh`。
 - 只替换资产：`policy.onnx / policy_params.txt / motion.bin / fk_chain.txt`、编译进二进制的 sha256 常量、selfcheck 黄金动作、`modes.conf`（按舞蹈时长生成）。唯一的源码改动：暂存副本里 selfcheck 7f 对 SSB 模式时长的期望改成本舞蹈的模式表。
@@ -198,3 +198,34 @@ results/<舞蹈>/
 - `./pm finetune <舞蹈> --from-ckpt 40000 --motion-dir <padded 目录> --run-id <名> --iters N [--seed S] [--lr X] [--mode resume|init] [--after <run>]`：把起点 run 的**完整状态** `last.pt`（`ckpt_*.pt` 只含权重，不能续训）复制进新 run（源 run 只读），resume 式微调（保留优化器/EMA/迭代数/lr 调度；`--mode init` 仅载权重、重置优化器），`--iters` = 追加轮数；tmux 监督器（崩溃/NaN 回滚）+ 评估守护（在该 run 自己的参考上评）+ GPU 监控；写 `pm/finetune.json`、冻结训练配置、repro 快照。运行的参考动作写进 run meta（`Run.motion_padded_dir/motion_padded_npz/motion_npz`），硬复评/导出/Sim2Sim/打包都用它而不是舞蹈的原始动作。
 - `./pm ftcompare <舞蹈> --a <对照run> --b <实验run> [--a-extra …] [--b-extra …]`：协议预登记于 `results/<舞蹈>/v16/B_train/FT_PROTOCOL.md`（2×2 参考矩阵、第三方指标、显著性、G0–G4 GO/NO-GO）；全部结果缓存于 `v16/B_train/ftc/`；报告 `FT_COMPARE_REPORT.md`。`rollout_batch.py` 每个 rollout 重建仿真模型（避免 `get_model` 缓存被摩擦工况污染——冒烟测试中发现并修复，已验证逐位可复现）。
 - `./pm v16-export <舞蹈> --run-id <实验run>`：仅当 ftcompare=GO、该 run 属于实验组且 ckpt 哈希未变、其参考带 `qa_verdict.json`=PASS 时，才对**被验收的那个 checkpoint**做硬复评→ONNX→Sim2Sim→（准入 PASS 才）C++ 包（默认 deploy cfg `cpp_g1_v3`，无则 v2）；否则返回码 5 拒绝，无人工放行开关。
+
+## 18. V1.6.1：部署热修复（取消人工授权门 / READY 无超时 / 结束后自动回 IDLE）
+来源：V1.6 实机三次加载检查均 PASS，但人工授权机制（`authorize.sh` + `config/authz.conf`）阻断策略执行（未授权时服务只起只读 check runner，约 1.5 s 后退出，表现为 READY 提前退出）。**只改部署端（`deploy/partymimic_cpp` + 打包器），不训练，模型/数据/控制律不变。**
+- **删除**：`authorize.sh`、`config/authz.conf`、`src/authz.cpp`、`authz`/`envelope` 子命令、口令、`--confirm-protection`/`--i-confirm-protection`/`--accept-unvalidated`/`--yes`、授权有效期、“未授权”语音、验证包络判定、runner/service 的 READY 超时、`HOLD` 状态与 `ack.sh` 提问。**不新增任何人工确认/审批/授权机制。**
+- **行为**：`./start.sh` 直接启动完整舞蹈服务（除只读 `--mode check` 外全部武装）；F1+F3 加载并检查策略，成功后持续保持 READY 等 L1+A；L1+A 播报“开始执行”后再延迟 0.5 s 接管并执行完整舞蹈；双击 START 交还 WalkRun、L2+B 急停、运行时失稳保护、Guardian 全部保留；正常或异常结束后（含倒地/急停/恢复失败）服务经 SETTLE 自动回 IDLE，可重复执行，下一次 F1+F3 的实时准入负责拒绝不安全状态。
+- **打包流水线**：新部署配置 `pipeline/configs/deploy/cpp_g1_v3_1.yaml`（`./pm package` / `./pm v16-export` 默认使用；v1/v2/v3 配置文件保留作历史，但 v3 配置因描述已删除的授权设计会被打包器拒绝）。`package.v16_package_rules` 的不可关闭规则改为：包内不得有授权文件、脚本不得含授权/确认措辞或交互 `read`、`ack.sh` 不得提问、runner/service 不得有 READY 超时、`announce_wait_s`=0.5 且在 [0,5]。`dev/make_zip.sh` 白名单同步去掉 `authorize.sh` / `config/authz.conf`。
+- **测试**：`./pm-test`（`TestV16Deploy` 重写：start.sh 直接武装各模式、旧参数被忽略、授权设计已从框架删除、打包规则对每种违规都拒绝）；`partymimic selfcheck`（7i 无授权标志、7l 无授权设计）；`deploy/partymimic_cpp/dev/exit_paths.sh <build_dir> v161`（新场景 S45：普通 `./start.sh --sim`、READY 保持 135 s、L1+A 整段舞蹈、重复运行、START×2、runner 被杀后自动回 IDLE 再运行）；已删除的旧场景 `unvalidated_gate` / `authorisation` / `authz_once`。全程只用 loopback，**未连接真机**。
+
+## 19. V1.8：B 线部署修复（包 ID 版本一致性 / 准入失败不得 READY / 残留进程 / 错误语音 / DDS 生命周期）
+来源：V1.6.1 实机 `logs.zip` 的根因分析 `results/v18_baseline/B_deploy_fix/ROOT_CAUSE.md`：板上同时跑着 16:19 起常驻的旧 V1.6 service/guardian/standby 和 17:36 新起的 V1.6.1，共用固定状态文件。**只改部署端 + 打包器，不训练，模型/数据/控制律不变。** 新部署配置 `pipeline/configs/deploy/cpp_g1_v3_2.yaml`（`./pm package` / `./pm v16-export` 默认；v1/v2/v3/v3_1 保留，但没有 `v18` 段的配置会被打包器拒绝）。
+- **包 ID**：`pmpipe/seal.py`：`framework_hash`（框架源码/脚本/文档，不含每包生成文件）+ 四个资产哈希 + 部署配置 + 生成的 site/modes + 策略名 → `package_id`（16 hex）。打包时写入 `version.hpp`（编译进可执行文件）、`config/site.conf`（`package_id` 行）、`PACKAGE_ID.json`、`PACKAGE.SHA256`（整包文件清单，不含 site.conf）。出包后**把 zip 解压再整体校验**，并用该包自己编出的二进制执行 `partymimic seal` 校验解压目录，失败拒绝出包。`python -m pmpipe.seal framework-hash` 打印当前框架哈希。
+- **运行期互校**：service / runner / guardian / release 启动即校验（可执行文件 ↔ PACKAGE_ID.json ↔ PACKAGE.SHA256 ↔ site.conf ↔ 启动者 `--expect-id`；旧包遗留文件如 `authorize.sh`/`src/authz.cpp`/`config/authz.conf` 也算混装）；不一致 = 拒绝（rc 2，`VERSION MISMATCH`，语音“版本不一致”）。`build.sh` 先校验整包并拒绝混装。未封装的开发构建只能 `--sim`。
+- **准入失败 ≠ READY**：`ready_ok`（n_fail=0）才是 READY；service 只采信本 runner（pid + 包 ID）的状态与报告；本次加载一旦 BLOCKED/REFUSED，之后的 READY 忽略；standby 启动即校验冻结哈希；TRIGGER/GO 带 `runner_pid`。
+- **残留进程**：`/tmp` 单实例锁（service、guardian）；启动前扫描 `/proc`，只处理 `partymimic service|runner|guardian|release`（同用户；真机=所有非 sim，`--sim`=同 logs 目录）；`start.sh`（`partymimic procs --cleanup`）/`stop.sh --stale` 谨慎清理（控制锁被占用时绝不动；SIGTERM→/proc 复核；service 不 SIGKILL；清不掉则拒绝启动）；运行中每 3 s 复扫，发现残留/可执行文件被替换 → 拒绝 F1+F3/L1+A、取消 READY runner，语音“存在残留进程”/“版本不一致”。
+- **DDS（§16 规则）**：AudioClient 不再 `reset()`；`Link` 拒绝第二个不同 domain/iface；S36 增静态规则 + 写者周期压力 + 整进程 4 轮启停。
+- **测试**：`./pm-test`（新增 `TestV18Deploy`）；`partymimic selfcheck`（7m）；`dev/exit_paths.sh <build> identity admission_fail residue dds`（S46/S47/S48 + S36；`dev/make_sealed.py` 造封装测试树）；全部 loopback/`--sim`。**上机：请解压到全新目录。**
+
+## 20. V1.9 B1：参考预处理（`./pm refprep`）
+- 模块 `pipeline/pmpipe/refprep/`（与舞蹈无关；每项可独立开关；`./pm prepare` 默认行为不变）：`./pm refprep <舞蹈> --tag <名> [--ankle-margin 0.08] [--vel-limit 0.9] [--ground curve|static] [--fix-root xy|xyz|repair|pin-ik]`。
+  顺序：限速 → 踝 roll 软限位 → 根/接触修正 → 地面标定（根修正已定 Z 时跳过）→ 末道无穿透抬升；之后 body 状态/速度用 prepare 同一转换器重算（帧数/fps/根朝向不变，已断言）。
+- 输出（只写新文件）：`results/<舞蹈>/motions/<舞蹈>_<tag>{,_padded}/`（与 prepare 产物同格式，`_padded` 可直接作 run 的 `motion_dir`）与 `results/<舞蹈>/v19/B_ref/refprep/<tag>/{metrics.json, REFPREP_<tag>.md, refprep_<tag>.png}`（前后对比指标 + 相对源的改动 + 图）。
+- 各项要点：**踝 roll 软限位** = tanh 软饱和到 ±(限位−margin)（C1、斜率≤1，不增速、不产生毛刺；足底朝向/高度副作用实测写入报告，不做髋/踝 pitch 联动补偿）；**限速** = 对超 ratio×vel_lim（默认读内置部署表，`--params` 可给 policy_params.txt）的帧做局部高斯混合平滑，验证无新增超限、报告末端偏移；**地面标定** = contact_refine 的 ALS 下包络（静立锚定，不用全片最低样本），只平移根 Z，摆动脚不压低；**根/接触** = 复用 `repair.py`/`contact_refine`（`xy`/`xyz` 只改根平移；`pin-ik` 为探索性，改腿关节、根锚定原位）。**局限（shuo_ai_ni 实测）**：只改根平移会把参考根重建成“净位移≈1.2 m”（落脚隐含），自洽但不能让策略不漂；要不漂必须改腿关节（`pin-ik`，最大改动 ≈8.5°）。
+- 训练：`robust_d_v19.yaml` = `robust_d_v1` 的逐字副本（仅改名，配方不变）；短程消融用 `python -m pmpipe.refprep.abrun --dance D --run-id R --motion-dir <..._padded> --launch`（与基线 run 同一 init.pt，训练命令自动包 `flock /tmp/pm_gpu.lock`）；闭环评估 `python -m pmpipe.refprep.clcompare`，评估器网格 `flock /tmp/pm_gpu.lock python -m pmpipe.refprep.evalgrid`，预登记判据落实 `pmpipe.refprep.decide`。
+- 结论与 GO/NO-GO：`results/shuo_ai_ni/v19/B_ref/B1_REPORT.md`（预登记 `PREREG.md`，sha256 见 `PREREG.sha256`）。测试：`./pm-test`（新增 `test_refprep.py`）。以上均为离线仿真结论，非真机结论。
+
+## 21. V1.9 B2：训练侧约束（`src/partymimic/v19.py`；`train.py --v19_*`；默认全部关闭）
+- **机制（权重>0=惩罚强度，只进训练奖励 `MDP.reward(train=True)`，评估/仿真奖励不变；0=关闭=V1.8 逐位不变）**：`--v19_soft_pos_w/_margin/_joints` 目标+实测关节进入 [限位−margin, 限位] 区的平滑二次惩罚（默认两踝 roll，`.*`=全关节）；`--v19_slip_w/_std` 实际着地足底点滑移（自身足底高度判接地，不依赖参考标签）；`--v19_root_drift_w/_cap` 世界 XY 根相对参考根漂移（L1 截断，无标签）；`--v19_pen_w/_tol` 足底穿透；`--v19_swing_w/_std` 摆动期足底高度跟踪；`--v19_vel_w/_factor` 关节速度>0.9×硬件限速；`--v19_soft_sat_margin` 动作→目标 tanh 软饱和（**不可部署**：C++ guard 只硬钳位，仅诊断）。
+- **配置**：`pipeline/configs/train/robust_d_v19_{ankle,slip,pen,vel,all,asv,penonly,swingonly,sat,ctrl}.yaml`（复制自 `robust_d_v1.yaml`，只在末尾追加 `--v19_*`；v1 未改，`pm-test` 校验 sha256）。用法：`flock /tmp/pm_gpu.lock ./pm train <舞蹈> --run-id v19_tr_<x> --train-cfg robust_d_v19_<x> --iters 2000 --foreground --no-eval --no-tb --allow-concurrent`（新 run 会把 `pm/index.json` 的 `default_run` 改掉，训完请恢复）。
+- **默认关闭等价**：`results/shuo_ai_ni/v19/B_train/equiv_check.py head|work`（`git show HEAD` 版 vs 工作区 reward/terms/obs/termination 逐位哈希）与 `pipeline/tests/test_v19_b2.py`（含黄金哈希、各项机制行为、配置与 v1 逐项一致、train 默认值=0）。
+- **闭环对比工具**：`python -m pmpipe.v19b2 roll|grid|report`（同参考、同批扰动初态、部署控制链 MuJoCo；GPU 评估器网格须 `flock /tmp/pm_gpu.lock`）；预登记/报告见 `results/shuo_ai_ni/v19/B_train/{PREREG.md,B2_REPORT.md}`。
+- **结论（2000 轮单 seed 消融，离线）**：踝软限位 + 足滑/根漂移惩罚（`robust_d_v19_asv`）有益；穿透/摆动高度项在本配置下**有害**（穿透更大、根漂移更大）；速度项无可测效应（基线从未接近限速）。详见报告；是否上长程由主智能体决定，本节不含长程承诺。

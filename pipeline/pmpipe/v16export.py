@@ -5,7 +5,7 @@ The chain REFUSES (exit code 5, no model/ONNX/package is produced) unless ALL of
   2. the requested run is in the treatment group (B) of that comparison and the checkpoint on disk is byte-identical (sha12) to the one that was compared;
   3. the run's reference motion carries a qa_verdict.json == PASS (contact_refine QA) next to the padded npz;
 then: hard re-evaluation of THAT checkpoint (no re-selection) -> ONNX export + parity -> Sim2Sim (admission rules of the eval config, never bypassed) -> only on admission PASS: C++ package
-(deploy config cpp_g1_v3_1 if it exists, else cpp_g1_v3 / cpp_g1_v2; the run id is part of the package name, historical packages are never overwritten).  No manual override exists.
+(deploy config cpp_g1_v3_2 if it exists, else cpp_g1_v3_1, else cpp_g1_v3 / cpp_g1_v2; the run id is part of the package name, historical packages are never overwritten).  No manual override exists.
 """
 from __future__ import annotations
 
@@ -41,7 +41,10 @@ def check_acceptance(dance: Dance, run_id: str, compare_json: Path | None = None
 
 
 def default_deploy_cfg() -> str:
-    return "cpp_g1_v3_1" if (CONFIGS / "deploy/cpp_g1_v3_1.yaml").exists() else ("cpp_g1_v3" if (CONFIGS / "deploy/cpp_g1_v3.yaml").exists() else "cpp_g1_v2")
+    for n in ("cpp_g1_v3_2", "cpp_g1_v3_1", "cpp_g1_v3", "cpp_g1_v2"):
+        if (CONFIGS / f"deploy/{n}.yaml").exists():
+            return n
+    return "cpp_g1_v2"
 
 
 def v16_export(dance: Dance, run_id: str, compare_json=None, deploy_cfg: str | None = None, procs: int = 16, dry_run: bool = False) -> dict:

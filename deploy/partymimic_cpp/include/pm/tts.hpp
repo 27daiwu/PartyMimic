@@ -15,7 +15,8 @@ inline const std::vector<std::string>& tts_phrases() {
                                              "紧急被动",     // emergency PASSIVE channel (ESTOP file / remote L2+B)
                                              // P5.1: the selected test mode, said once after "服务已启动" (config/modes.conf column 'voice')
                                              "仅检查", "保持测试", "退出测试", "舞蹈二秒", "舞蹈四秒", "完整舞蹈",
-                                             "可再次开始"};  // P5.3: said when a recoverable run has settled (WalkRun / attitude / lock / guardian confirmed) and the service is IDLE again - no ack needed. (V1.6.1: the 未授权 phrase is gone with the authorisation gate)
+                                             "可再次开始",
+                                             "版本不一致", "存在残留进程"};  // V1.8: version/package mismatch / stale framework processes: said INSTEAD of a generic 检查失败 so the cause is audible. 可再次开始 (P5.3): a recoverable run has settled -> IDLE, no ack needed
   return p;
 }
 inline bool tts_known(const std::string& s) { for (auto& p : tts_phrases()) if (p == s) return true; return false; }

@@ -84,3 +84,13 @@ guardian 接管时另写 `logs/guardian/takeover_<时间>/`（events、每个 HO
 **(e) `run_report.tracking_segments`**：`lead_in / dance / end_hold / paused_reference / takeover_first_tick`，各段 tick 数、关节 vs 参考 rms/max、vs 指令 rms、最大倾角、参考倾角最大值、重力方向偏差（最大/均值）、倾角−参考倾角。接管首 tick（authority 斜坡起点，|q−ref| 最大）单列，不并入任何段。`tracking`（总体）仍保留旧口径（全部 tick 混合）并注明；`pm_analyze.py tracking` 同样分段，`error_vs_time` 带 `dance_t / seg`，根姿态误差分段。yaw 对齐用 `policy_reset.yaw_offset`（SSB 首帧）：前导期参考恒为该首帧（实测 `ref_rq` 前导恒定且等于舞蹈第 0 帧），所以前导与舞蹈之间没有 yaw 偏置，无需修改。
 **(f) 参考感知的 `TILT`（日志摘要侧；运行时判定由 A1 实现）。** 报告：实测最大倾角、同一时刻的参考倾角、重力方向偏差（yaw 无关）、有效参考样本内的最大偏差和倾角−参考。FAIL 仅当：偏差 > `ref_dev_rad` 且倾角 > `ref_dev_min_tilt_rad`；或倾角 > `unstable_hard_tilt_rad` 绝对硬上限；或无有效参考阶段（前导/末帧保持/暂停/旧日志）倾角 > 固定 `unstable_tilt_rad`。阈值读自 `events.jsonl tilt_judge_config`（V1.6 runner 写入）；旧日志用 A1 默认值（0.70 / 0.35 / 0.25 / 0.40）。真机三次日志重判：全部由 FAIL 变为 INFO（倾角 0.42 与参考 0.40 一致，偏差 0.02 rad）。
 
+
+## 9. V1.9：实机运行摘要 `field_summary.txt` / `run_report.json.field_summary`
+每次运行结束（含异常退出、guardian 补写）`logtool finalize` 在 `run_report.json` 里新增 `field_summary`，并在 run 目录写一页纸 `field_summary.txt`（中文，现场可直接看）：
+- **逐关节**（29 个）：测得位置距硬限位的最小余量（负 = 越限）及时刻；最大 |dq| / 速度限；最大 |tau_est| / 力矩限；对参考的跟踪误差 rms / 最大（只统计 `seg==1` 的舞蹈段）及时刻。时刻用 `t_rel`（接管起算，含 1 s 前导）。
+- **重点项**：踝 Roll 最小余量（左/右，哪一侧、何时）；肩关节最大速度比；全关节最大速度比；最接近限位的关节；力矩估计比最大的关节。
+- **根姿态**：最大倾角及时刻、|roll| / |pitch| 最大、yaw 变化范围（倾角 vs 参考的判据仍在 `attitude_vs_reference`）。
+- **退出**：`result` / `reason` / `fault` / `mode`。
+- 异常摘要新增 `ANKLE_ROLL_MARGIN`（踝 Roll 余量 < 0.05 INFO、< 0.02 WARN）、`SHOULDER_SPEED`（肩速度比 > 0.9 WARN）、`JOINT_BEYOND_LIMIT`（测得越过硬限位 WARN）。
+- 已用 DIY 真机日志（`results/v18_baseline/C_ankle/real_logs/20261127_173814`，右踝 roll 越限事件）复算：摘要给出右踝 roll 余量 −0.045 rad（t=8.98 s）、肩速度比 0.33，与既有诊断一致。
+- 原有的 `tracking` / `tracking_segments` / `safety_clips` / `attitude_extremes` / `exit_detail` 不变。

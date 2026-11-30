@@ -26,11 +26,14 @@
 #include <thread>
 
 #include "pm/app.hpp"
+#include "pm/identity.hpp"
 #include "pm/link.hpp"
 #include "pm/logtool.hpp"
 #include "pm/remote.hpp"
 #include "pm/tts.hpp"
 #include "pm/exit_policy.hpp"
+#include "pm/version.hpp"
+#include <sys/stat.h>
 
 extern char** environ;
 
@@ -59,7 +62,7 @@ using Acts = std::vector<Act>;
 
 struct MachineCfg { double load_timeout_s = 90, run_max_s = 90, abort_escalate_s = 2.5, settle_stable_s = 1.0, settle_timeout_s = 20.0; };
 // what the service observes after a run (all read-only): fed to Machine::tick every loop
-struct Settle { bool fsm_ok = false; double stable_s = 0; bool lock_free = false, guardian_ok = false; };
+struct Settle { bool fsm_ok = false; double stable_s = 0; bool lock_free = false, guardian_ok = false, guardian_done = true; };  // guardian_done: no guardian take-over result is pending (the runner died in control)
 
 // Pure state machine (no I/O): inputs are events, outputs are actions. (Port of fasttrack/supervisor.py Machine.)
 class Machine {
@@ -71,6 +74,10 @@ class Machine {
   double since = 0, deadline = -1, abort_deadline = -1;
   std::string settle_note, detail, guardian_why;  // guardian_why: set by the service (why the guardian is not alive: exact cause, not a generic text)
   bool user_abort = false, escalated = false, g_warned = false;
+  // V1.8: while block_why is set (version mismatch / older build running / stale framework processes) F1+F3 and L1+A are refused with block_voice; a READY runner is cancelled (nothing was sent).
+  std::string block_why, block_voice;
+  bool loading_blocked = false;   // the runner of this load reported BLOCKED/REFUSED/REPORTED: a later READY (from anything) is NOT accepted
+  bool block_cancelled = false;
   bool exit_recoverable = false;  // set by the service from run_report.json before runner_exit(): WalkRun confirmed, no untrusted/emergency/fallen cause
   std::string settle_why;
   int last_rc = -1;
@@ -79,8 +86,9 @@ class Machine {
   Acts chord_load(double now, bool guardian_ok) {
     if (state == St::SETTLE) return {{Act::NOTE, "F1+F3 ignored: the last run just ended, waiting until " + settle_why + " (no ack needed, a few seconds)"}};
     if (state != St::IDLE) return {{Act::NOTE, std::string("F1+F3 ignored in state ") + st_name(state)}};
+    if (!block_why.empty()) return {{Act::NOTE, "F1+F3 REFUSED (nothing was loaded, the robot is not touched): " + block_why}, {Act::SAY, block_voice.empty() ? "检查失败" : block_voice}};
     if (!guardian_ok) return {{Act::NOTE, "guardian not alive: F1+F3 ignored - " + (guardian_why.empty() ? std::string("it is restarted automatically; try again in a few seconds") : guardian_why)}, {Act::SAY, "检查失败"}};
-    user_abort = false;
+    user_abort = false; loading_blocked = false; block_cancelled = false;
     go(St::LOADING, now);
     deadline = now + cfg.load_timeout_s;
     return {{Act::SAY, "正在加载"}, {Act::SPAWN, ""}};
@@ -88,6 +96,7 @@ class Machine {
   Acts chord_go(double now, bool guardian_ok) {
     if (!armed) return {{Act::NOTE, "service is in check mode (read-only): L1+A ignored, the robot is not touched"}, {Act::SAY, "检查失败"}};
     if (state != St::READY) return {{Act::NOTE, std::string("L1+A ignored in state ") + st_name(state) + " (needs READY: press F1+F3 first)"}};
+    if (!block_why.empty()) { user_abort = true; return {{Act::NOTE, "L1+A REFUSED, the prepared runner is cancelled (nothing was sent): " + block_why}, {Act::SAY, block_voice.empty() ? "检查失败" : block_voice}, {Act::TERMINATE, "blocked at GO"}}; }
     if (!guardian_ok) { user_abort = true; return {{Act::NOTE, "guardian not alive: refusing GO, aborting the prepared runner"}, {Act::SAY, "检查失败"}, {Act::TERMINATE, "guardian dead at GO"}}; }
     go(St::RUNNING, now);
     deadline = now + cfg.run_max_s;
@@ -106,7 +115,10 @@ class Machine {
     }
     return {{Act::NOTE, std::string("START x2 in ") + st_name(state) + ": nothing to stop"}};
   }
-  Acts runner_status(const std::string& phase, double now) {
+  Acts runner_status(const std::string& phase, double now, bool ready_ok = true) {
+    if (state == St::LOADING && (phase == "REPORTED" || phase == "REFUSED")) loading_blocked = true;  // V1.8: the admission of THIS load ended in a verdict: nothing may turn it into READY any more
+    if (state == St::LOADING && phase == "READY" && (loading_blocked || !ready_ok))
+      return {{Act::NOTE, loading_blocked ? "READY status IGNORED: this load already ended with a BLOCKED/REFUSED verdict (a status that does not belong to the admission result is never READY)" : "READY status IGNORED: it carries no passed-admission verdict (ready_ok)"}};
     if (state == St::LOADING && phase == "READY") {
       go(St::READY, now);
       deadline = -1;  // V1.6.1: READY has NO timeout: it is held until L1+A (run) or START x2 (cancel)
@@ -126,6 +138,7 @@ class Machine {
         if (!sx.fsm_ok) miss += "WalkRun (fsm 500/801/802) is confirmed; ";
         if (sx.stable_s < cfg.settle_stable_s) { char b[96]; snprintf(b, sizeof b, "the attitude is quiet for %.1f s (now %.1f s); ", cfg.settle_stable_s, std::max(0.0, sx.stable_s)); miss += b; }
       }
+      if (!sx.guardian_done) miss += "the guardian take-over of the dead runner is finished; ";
       if (!sx.lock_free) miss += "the control lock is released; ";
       if (!sx.guardian_ok) miss += "the guardian is ready; ";
       settle_why = miss.empty() ? "ready" : miss;
@@ -145,6 +158,12 @@ class Machine {
         a.push_back({Act::CLEAN, ""});
       }
       return a;
+    }
+    if (state == St::READY && !block_why.empty() && runner_alive && !block_cancelled) {  // V1.8: a block appeared while READY (stale process / replaced file): cancel the prepared runner, nothing was sent
+      block_cancelled = true; user_abort = true;
+      a.push_back({Act::NOTE, "READY cancelled (nothing was sent): " + block_why});
+      a.push_back({Act::SAY, block_voice.empty() ? "检查失败" : block_voice});
+      a.push_back({Act::TERMINATE, "blocked while READY"});
     }
     if ((state == St::LOADING || state == St::READY) && deadline >= 0 && now > deadline && runner_alive) {
       a.push_back({Act::NOTE, std::string(st_name(state)) + " timed out"});
@@ -372,18 +391,79 @@ class Service {
   // V1.6 announce_wait: GO file written -> runner in phase GO_WAIT (monitoring, NOT in control) -> announcement -> ANNOUNCED file -> runner waits announce_wait_s -> re-verification -> take-over
   struct GoPhase { bool on = false; uint64_t ticket = 0; double t0 = 0; } go_ph_;
   std::string announced_file_;
+  // ---- V1.8 identity / residue guards
+  std::string guardian_last_ts_;
+  std::string identity_fatal_;            // latched: version / artifact mismatch (restart needed after the files are fixed)
+  bool binary_replaced_ = false;
+  std::string conflict_why_, exe_sig0_, pkgfile0_;
+  double next_scan_t_ = 0;
+  int cur_runner_pid_ = 0;
+  bool summary_logged_ = false;
+  std::set<int> foreign_status_pids_;
+  std::string exe_sig() const;
+  void scan_environment(double now);
+  void refresh_block();
+  void latch_identity(const std::string& why, bool say_it);
 };
 
+std::string Service::exe_sig() const {
+  struct stat sb;
+  char b[96];
+  if (::stat(self_.c_str(), &sb) != 0) return "missing";
+  snprintf(b, sizeof b, "%llu:%lld:%lld", (unsigned long long)sb.st_ino, (long long)sb.st_size, (long long)sb.st_mtime);
+  return b;
+}
+void Service::latch_identity(const std::string& why, bool say_it) {
+  if (identity_fatal_.empty()) {
+    identity_fatal_ = why;
+    logf("CRITICAL: %s", why.c_str());
+    logf("The service refuses F1+F3 / L1+A from now on (nothing is taken over). Fix the installation (one package only), then ./stop.sh && ./start.sh.");
+    svc_event("identity_mismatch", jstr("why", why));
+    if (say_it) say_(why.rfind("VERSION MISMATCH", 0) == 0 ? "版本不一致" : "检查失败", "identity");
+  }
+  refresh_block();
+}
+void Service::refresh_block() {
+  std::string why, voice;
+  if (!identity_fatal_.empty()) { why = identity_fatal_; voice = identity_fatal_.rfind("VERSION MISMATCH", 0) == 0 ? "版本不一致" : "检查失败"; }
+  else if (binary_replaced_) { why = "VERSION MISMATCH: the executable / PACKAGE_ID.json on disk changed after this service started: this is an OLDER service running over newer files. Stop it (./stop.sh) and start the installed one"; voice = "版本不一致"; }
+  else if (!conflict_why_.empty()) { why = conflict_why_; voice = "存在残留进程"; }
+  m_->block_why = why; m_->block_voice = voice;
+}
+// every 3 s (not while a run is in control): is another framework process around (an older service / guardian / runner), did our own files change under us?
+void Service::scan_environment(double now) {
+  if (now < next_scan_t_) return;
+  next_scan_t_ = now + 3.0;
+  if (m_->state == St::RUNNING) return;
+  std::string cw;
+  std::vector<ProcInfo> v = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
+  if (!v.empty()) cw = "STALE / FOREIGN framework process(es) are running next to this service (two frameworks share the remote controller, the control lock and the guardian heartbeat):\n" + procs_text(v) + "  -> ./stop.sh --stale (cautious clean-up), or stop them by hand";
+  if (cw != conflict_why_) {
+    const bool appeared = conflict_why_.empty() && !cw.empty();
+    conflict_why_ = cw;
+    if (!cw.empty()) { logf("CRITICAL: %s", cw.c_str()); svc_event("foreign_processes", jstr("detail", cw)); if (appeared) say_("存在残留进程", "residue"); }
+    else logf("the foreign / stale framework processes are gone: F1+F3 allowed again");
+  }
+  const bool rep = exe_sig() != exe_sig0_ || [&] { std::string d; return read_file(P_.root + "/PACKAGE_ID.json", d) ? json_find_string(d, "package_id") != pkgfile0_ : !pkgfile0_.empty(); }();
+  if (rep && !binary_replaced_) {
+    binary_replaced_ = true;
+    logf("CRITICAL: the executable (%s) or PACKAGE_ID.json changed on disk after this service started (older service over newer files)", self_.c_str());
+    svc_event("binary_replaced", jstr("exe", self_));
+    say_("版本不一致", "binary_replaced");
+  }
+  refresh_block();
+}
+
 void Service::write_state() {
-  char b[2048];
+  char b[2600];
   double age = last_lowstate_.load() > 0 ? mono() - last_lowstate_.load() : -1;
   snprintf(b, sizeof b,
            "{\"state\":\"%s\",\"since\":%.3f,\"time\":%.3f,\"settle_why\":\"%s\",\"armed\":%s,\"target\":\"%s\",\"interface\":\"%s\",\"guardian_alive\":%s,\"lowstate_age_s\":%.3f,\"last_rc\":%d,\"pressed\":\"%s\",\"pid\":%d,"
-           "\"last_result\":\"%s\",\"last_final_mode\":\"%s\",\"last_final_fsm\":%d,\"last_recovery_ok\":%s,\"guardian_fatal\":%s,\"guardian_why\":\"%s\",\"mode\":\"%s\",\"run_s\":%.2f,\"ref_mode\":\"%s\",\"standby\":\"%s\"}",
+           "\"last_result\":\"%s\",\"last_final_mode\":\"%s\",\"last_final_fsm\":%d,\"last_recovery_ok\":%s,\"guardian_fatal\":%s,\"guardian_why\":\"%s\",\"mode\":\"%s\",\"run_s\":%.2f,\"ref_mode\":\"%s\",\"standby\":\"%s\",\"version\":\"%s\",\"package_id\":\"%s\",\"blocked\":\"%s\"}",
            st_name(m_->state), m_->since, wall(), json_escape(m_->state == St::SETTLE ? m_->settle_why : std::string()).c_str(), armed_ ? "true" : "false", sim_ ? "sim" : "real", iface_.c_str(), guardian_ok() ? "true" : "false", age, m_->last_rc,
            keys_text(last_keys_.load()).c_str(), (int)getpid(), json_escape(last_result_).c_str(), json_escape(last_final_mode_).c_str(), last_final_fsm_, last_recovery_ok_ ? "true" : "false", guardian_fatal_ ? "true" : "false", json_escape(guardian_why_).c_str(),
            have_mode_ ? mode_.name.c_str() : "custom", run_s_, ref_mode_.c_str(),
-           !runner_.alive() || !standby_proc_ ? (standby_disabled_ ? "disabled" : "none") : (runner_phase_ == "STANDBY" ? "ready" : "loading"));
+           !runner_.alive() || !standby_proc_ ? (standby_disabled_ ? "disabled" : "none") : (runner_phase_ == "STANDBY" ? "ready" : "loading"), PM_VERSION, PM_PACKAGE_ID, json_escape(m_->block_why.substr(0, 160)).c_str());
   write_atomic(state_file_, b);
 }
 
@@ -411,12 +491,12 @@ void Service::on_lowstate(const LinkState& st) {  // DDS reader thread: cheap, n
 bool Service::guardian_ok() {
   GuardianAlive g;
   if (!GuardianAlive::read(GUARDIAN_ALIVE, g)) return false;
-  return wall() - g.t < GUARDIAN_MAX_AGE_S && guardian_.alive() && g.iface == iface_;
+  return wall() - g.t < GUARDIAN_MAX_AGE_S && guardian_.alive() && g.iface == iface_ && g.pid == (int)guardian_.pid && (g.pkg.empty() || g.pkg == "-" || g.pkg == PM_PACKAGE_ID);  // V1.8: only MY guardian counts
 }
 bool Service::guardian_ok_running() {  // tolerant liveness for the in-control phase: process alive and heartbeat < 3 s old
   GuardianAlive g;
   if (!GuardianAlive::read(GUARDIAN_ALIVE, g)) return false;
-  return guardian_.alive() && wall() - g.t < 3.0;
+  return guardian_.alive() && wall() - g.t < 3.0 && g.pid == (int)guardian_.pid;
 }
 
 // P4.1: the guardian is restarted with a BACKOFF and never in an endless 1 Hz loop. A guardian that exits with rc 2 (bad arguments / configuration: deterministic, a restart
@@ -429,10 +509,12 @@ void Service::ensure_guardian() {
   guardian_last_restart_ = now;
   guardian_.name = "guardian";
   std::string ts = timestamp_compact();
+  if (ts == guardian_last_ts_) ts += "_b";  // V1.8: two guardians started within one second must never share a log file
+  guardian_last_ts_ = ts;
   guardian_report_ = P_.logs + "/guardian/guardian_" + ts + ".json";
   guardian_log_ = P_.logs + "/guardian/guardian_" + ts + ".log";
   GuardianCmd gc;
-  gc.self = self_; gc.iface = iface_; gc.domain = domain_; gc.report = guardian_report_; gc.sim = sim_;
+  gc.self = self_; gc.iface = iface_; gc.domain = domain_; gc.report = guardian_report_; gc.sim = sim_; gc.expect_id = PM_PACKAGE_ID;
   if (a_.kv.count("--entry-fsm")) gc.entry_fsm = a_.get("--entry-fsm");
   std::vector<std::string> args = guardian_cmdline(gc);
   if (sim_ && getenv("PM_TEST_GUARDIAN_ARGS")) {  // DEV ONLY (--sim): extra raw guardian arguments, to test the failure path of the start-up
@@ -469,7 +551,7 @@ void Service::on_guardian_ended() {
 
 RunnerCmd Service::runner_cmd() const {
   RunnerCmd rc;
-  rc.self = self_; rc.iface = iface_; rc.domain = domain_; rc.run_s = run_s_; rc.ref_mode = ref_mode_; rc.authority = authority_; rc.ramp_s = ramp_s_; rc.end_hold_s = end_hold_s_;
+  rc.expect_id = PM_PACKAGE_ID; rc.self = self_; rc.iface = iface_; rc.domain = domain_; rc.run_s = run_s_; rc.ref_mode = ref_mode_; rc.authority = authority_; rc.ramp_s = ramp_s_; rc.end_hold_s = end_hold_s_;
   rc.go_file = go_file_; rc.status_file = status_file_; rc.sim = sim_; rc.allow_partial = allow_partial_;
   if (have_mode_) rc.mode_name = mode_.name;
   rc.announced_file = announced_file_;
@@ -482,7 +564,7 @@ RunnerCmd Service::runner_cmd() const {
 
 // V1.5.1: a pre-warmed runner (see the top of this file and runner.cpp). It never takes control by itself: it idles until the trigger file exists.
 void Service::spawn_standby() {
-  if (standby_disabled_ || runner_.alive() || guardian_fatal_) return;
+  if (standby_disabled_ || runner_.alive() || guardian_fatal_ || !identity_fatal_.empty()) return;
   const double now = mono();
   if (now < next_standby_t_) return;
   ::unlink(go_file_.c_str());
@@ -497,7 +579,7 @@ void Service::spawn_standby() {
   struct stat sb;
   if (::stat(out.c_str(), &sb) == 0 && sb.st_size > (4 << 20)) ::unlink(out.c_str());  // bounded
   if (!spawn_child(runner_, runner_cmdline(rc), out, P_.root)) { next_standby_t_ = now + 10; return; }
-  standby_proc_ = true; run_active_ = false; standby_spawn_t_ = now;
+  standby_proc_ = true; run_active_ = false; standby_spawn_t_ = now; cur_runner_pid_ = (int)runner_.pid; foreign_status_pids_.clear();
   svc_event("standby_spawn", jnum("pid", runner_.pid));
   logf("standby runner started pid %d (model load + warm-up + DDS monitors happen now, before any F1+F3) -> logs/standby.out", (int)runner_.pid);
 }
@@ -513,9 +595,9 @@ void Service::spawn_runner() {
   if (runner_.alive() && standby_proc_) {  // F1+F3 on a pre-warmed runner: only the trigger (the run directory travels in it)
     ::unlink(latest.c_str());
     if (symlink(run_dir_.c_str(), latest.c_str()) != 0) {}
-    reported_voiced_ = false; run_active_ = true; standby_proc_ = false;
+    reported_voiced_ = false; run_active_ = true; standby_proc_ = false; summary_logged_ = false;
     svc_event("runner_spawn", jstr("run_dir", run_dir_) + "," + jstr("mode", have_mode_ ? mode_.name : "custom") + "," + jstr("via", "standby_trigger") + "," + jstr("standby_phase", runner_phase_));
-    write_atomic(trigger_file_, "{" + jstr("run_dir", run_dir_) + "," + jnum("wall", wall()) + "," + jnum("t_mono", mono()) + "}\n");
+    write_atomic(trigger_file_, "{" + jstr("run_dir", run_dir_) + "," + jnum("runner_pid", (double)runner_.pid) + "," + jnum("wall", wall()) + "," + jnum("t_mono", mono()) + "}\n");
     logf("pre-warmed runner pid %d triggered -> logs/runs/%s/ (standby phase was %s)", (int)runner_.pid, ts.c_str(), runner_phase_.empty() ? "?" : runner_phase_.c_str());
     return;
   }
@@ -524,10 +606,11 @@ void Service::spawn_runner() {
   runner_.name = "runner";
   RunnerCmd rc = runner_cmd();
   rc.run_dir = run_dir_;
-  run_active_ = true; reported_voiced_ = false; standby_proc_ = false;
+  run_active_ = true; reported_voiced_ = false; standby_proc_ = false; summary_logged_ = false; foreign_status_pids_.clear();
   svc_event("runner_spawn", jstr("run_dir", run_dir_) + "," + jstr("mode", have_mode_ ? mode_.name : "custom") + "," + jstr("via", "cold_start"));
   std::vector<std::string> args = runner_cmdline(rc);
   if (!spawn_child(runner_, args, run_dir_ + "/runner.out", P_.root)) { m_->state = St::IDLE; run_active_ = false; return; }
+  cur_runner_pid_ = (int)runner_.pid;
   ::unlink(latest.c_str());
   if (symlink(run_dir_.c_str(), latest.c_str()) != 0) {}
   logf("runner started (cold: no pre-warmed runner available) pid %d -> logs/runs/%s/", (int)runner_.pid, ts.c_str());
@@ -575,6 +658,7 @@ Settle Service::settle_status() {
   x.stable_s = (age < 0.3 && quiet_since_.load() > 0) ? mono() - quiet_since_.load() : 0;
   x.lock_free = !lock_probe(DEFAULT_LOCK).held;
   x.guardian_ok = guardian_ok() && !guardian_fatal_;
+  x.guardian_done = !pending_guardian_report_;
   return x;
 }
 
@@ -586,7 +670,7 @@ void Service::reset_run_state() {
   ::unlink(status_file_.c_str());
   runner_phase_.clear();
   pending_go_ = false; pending_go_t0_ = 0; keys_free_since_ = 0;
-  pending_guardian_report_ = false;
+  pending_guardian_report_ = false; summary_logged_ = false;
   if (escalation_latched_ && !runner_.alive()) {  // the latch the SERVICE wrote at an escalation is removed once the run has settled; an operator latch (./stop.sh --estop) is never touched
     std::string d;
     if (read_file(DEFAULT_ESTOP, d) && d.rfind("service escalation", 0) == 0) { ::unlink(DEFAULT_ESTOP); logf("e-stop latch written by the service escalation removed (run settled)"); }
@@ -615,23 +699,39 @@ void Service::report_summary(int rc, bool user_abort, St was) {
     }
     return;
   }
+  {  // V1.8: the report must be the one of MY runner (a shared run directory used to mix two runners' files: BLOCKED + READY of different processes)
+    const std::string rp = json_find_raw(doc, "runner_pid"), pk = json_find_string(doc, "package_id");
+    if ((!rp.empty() && atoi(rp.c_str()) != cur_runner_pid_) || (!pk.empty() && pk != PM_PACKAGE_ID)) {
+      logf("CRITICAL: run_report.json in %s was written by runner pid %s package %s, not by my runner (pid %d, package %s): IGNORED (two framework instances share this directory)", run_dir_.c_str(), rp.c_str(), pk.c_str(), cur_runner_pid_, PM_PACKAGE_ID);
+      return;
+    }
+  }
   std::string result = json_find_string(doc, "result"), reason = json_find_string(doc, "exit_reason"), fault = json_find_string(doc, "fault"), mode = json_find_string(doc, "requested_mode");
   bool confirmed = json_find_raw(doc, "exit_confirmed") == "true", took = json_find_raw(doc, "took_control") == "true", rec_ok = json_find_raw(doc, "recovery_ok") == "true";
   m_->exit_recoverable = took && rec_ok && (result == "COMPLETED" || result == "EXITED_WALKRUN") && fault_recoverable(fault);
   last_result_ = result; last_final_mode_ = json_find_string(doc, "final_mode"); last_final_fsm_ = atoi(json_find_raw(doc, "final_fsm").c_str()); last_recovery_ok_ = rec_ok;
-  logf("run result=%s reason=%s fault=%s requested_mode=%s final_mode=%s final_fsm=%d recovery_ok=%d entry_fsm=%s", result.c_str(), reason.c_str(), fault.c_str(), mode.c_str(), last_final_mode_.c_str(), last_final_fsm_,
-       (int)rec_ok, json_find_raw(doc, "entry_fsm").c_str());
+  const bool first_summary = !summary_logged_;
+  if (!summary_logged_) {  // logged once per run (the report is read at REPORTED and again at the runner exit)
+    summary_logged_ = true;
+    logf("run result=%s reason=%s fault=%s requested_mode=%s final_mode=%s final_fsm=%d recovery_ok=%d entry_fsm=%s", result.c_str(), reason.c_str(), fault.c_str(), mode.c_str(), last_final_mode_.c_str(), last_final_fsm_,
+         (int)rec_ok, json_find_raw(doc, "entry_fsm").c_str());
+  }
   m_->detail = "result " + result + ", final_fsm " + std::to_string(last_final_fsm_) + ", final_mode " + last_final_mode_ + ", recovery_ok " + (rec_ok ? "true" : "false");
   if (took && !rec_ok && result != "EMERGENCY_PASSIVE" && result != "COMPLETED")
     logf("!!! RECOVERY NOT CONFIRMED (%s): the OEM is in fsm %d (%s), not the requested %s. Check the robot, read logs/runs/*/run_report.json, the next F1+F3 admission decides (no ack needed)", result.c_str(), last_final_fsm_, last_final_mode_.c_str(), mode.c_str());
   size_t pos = 0;
-  while ((pos = doc.find("\"pass\":false", pos)) != std::string::npos) {  // BLOCKED items
+  while (first_summary && (pos = doc.find("\"pass\":false", pos)) != std::string::npos) {  // BLOCKED items (logged once per run, like the result line)
     size_t s = doc.rfind("{\"item\":\"", pos);
     if (s != std::string::npos) logf("  BLOCKED item: %s", doc.substr(s, doc.find('}', pos) - s).c_str());
     pos += 12;
   }
   // voice: short phrases only, the reasons are in the log
-  if (rc == 6 || result == "BLOCKED" || result == "GO_REFUSED" || result == "REFUSED") { if (!reported_voiced_) say_("检查失败", "blocked"); reported_voiced_ = true; return; }
+  if (rc == 6 || result == "BLOCKED" || result == "GO_REFUSED" || result == "REFUSED") {
+    auto item_failed = [&](const char* name) { return doc.find(std::string("\"item\":\"") + name + "\",\"pass\":false") != std::string::npos; };
+    const bool ident = reason.rfind("VERSION MISMATCH", 0) == 0 || reason.rfind("ARTIFACT MISMATCH", 0) == 0 || item_failed("package_identity") || item_failed("artifact_policy.onnx_frozen") || item_failed("artifact_policy_params.txt_frozen") || item_failed("artifact_motion.bin_frozen") || item_failed("artifact_rehash_at_trigger");
+    if (!reported_voiced_) say_(ident ? "版本不一致" : "检查失败", "blocked");  // V1.8: a version / hash problem is announced as such, not as a generic check failure
+    reported_voiced_ = true; return;
+  }
   if (!took && result == "CANCELLED_BEFORE_TAKEOVER") {  // V1.6: cancelled while waiting to take over: said once, from the runner's own classification (operator cancel = 已退出, anything else = 检查失败)
     if (!reported_voiced_) say_(json_find_string(doc, "voice") == "已退出" ? "已退出" : "检查失败", "cancel_wait");
     reported_voiced_ = true; return;
@@ -679,7 +779,7 @@ void Service::release_gate() {
       go_ph_ = GoPhase();
       go_ph_.on = true; go_ph_.t0 = now;
       char b[160];
-      snprintf(b, sizeof b, "{\"wall\":%.3f,\"announce\":1,\"announce_max_s\":%.2f}\n", wall(), site_.announce_max_s);
+      snprintf(b, sizeof b, "{\"wall\":%.3f,\"runner_pid\":%d,\"announce\":1,\"announce_max_s\":%.2f}\n", wall(), (int)runner_.pid, site_.announce_max_s);
       write_atomic(go_file_, b);
       pending_go_ = false;
       log_state("GO issued: announcing 开始执行; the runner takes control only after the announcement finished + announce_wait_s (ARM -> take-over -> motion window -> hand-back)");
@@ -724,10 +824,25 @@ void Service::tick_children() {
     std::string st;
     if (read_file(status_file_, st)) {
       std::string ph = json_find_string(st, "phase");
+      // V1.8: a status that does not come from MY runner (pid) or from my package is never used (the old design trusted whatever file was there: a second framework instance could turn a BLOCKED into READY)
+      const int spid = atoi(json_find_raw(st, "pid").c_str());
+      const std::string spkg = json_find_string(st, "pkg");
+      if (!ph.empty() && ((spid != 0 && spid != (int)runner_.pid) || (!spkg.empty() && spkg != PM_PACKAGE_ID))) {
+        if (foreign_status_pids_.insert(spid).second) {
+          logf("CRITICAL: runner_status.json is written by pid %d (package %s) but my runner is pid %d (package %s): IGNORED. Another framework instance is writing the same files (./stop.sh --stale)", spid, spkg.empty() ? "?" : spkg.c_str(), (int)runner_.pid, PM_PACKAGE_ID);
+          svc_event("foreign_status", jnum("pid", spid) + "," + jstr("pkg", spkg) + "," + jstr("phase", ph));
+        }
+        ph.clear();
+      }
       if (!ph.empty() && ph != runner_phase_) {
         runner_phase_ = ph;
         svc_event("runner_phase", jstr("phase", ph));
-        do_acts(m_->runner_status(ph, now));
+        if (ph == "REFUSED") {
+          const std::string why = json_find_string(st, "reason");
+          logf("runner REFUSED: %s", why.c_str());
+          if (why.rfind("VERSION MISMATCH", 0) == 0 || why.rfind("ARTIFACT MISMATCH", 0) == 0) latch_identity(why.rfind("VERSION", 0) == 0 ? why : "VERSION MISMATCH: " + why, !reported_voiced_);
+        }
+        do_acts(m_->runner_status(ph, now, json_find_raw(st, "ready_ok") == "true"));
         if (ph == "REPORTED" && !reported_voiced_) report_summary(-1, m_->user_abort, m_->state);  // P5.1: announce the REAL result as soon as the report exists (the runner keeps recording the post-exit state for a few more seconds)
       }
     }
@@ -797,10 +912,46 @@ int Service::run() {
   for (const char* d : {"/runs", "/guardian"}) ::mkdir((P_.logs + d).c_str(), 0775);
   state_file_ = P_.logs + "/state.json"; status_file_ = P_.logs + "/runner_status.json"; go_file_ = P_.logs + "/GO"; trigger_file_ = P_.logs + "/TRIGGER"; announced_file_ = P_.logs + "/ANNOUNCED";
   int lockfd = ::open((P_.logs + "/service.lock").c_str(), O_RDWR | O_CREAT, 0664);
-  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { fprintf(stderr, "another service instance holds logs/service.lock\n"); return 2; }
+  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { std::string who; read_file(P_.logs + "/service.pid", who); fprintf(stderr, "another partymimic service (pid %s) already holds %s/service.lock: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), P_.logs.c_str()); return 2; }
+  // V1.8: ONE service per machine (real) / sim universe, locked in /tmp (a replaced logs/ directory used to make logs/service.lock useless: an old V1.6 service and the new one ran side by side)
+  static int lock2 = -1;
+  lock2 = ::open(service_lock_path(sim_).c_str(), O_RDWR | O_CREAT, 0666);
+  if (lock2 < 0 || ::flock(lock2, LOCK_EX | LOCK_NB) != 0) {
+    std::string who; read_file(service_lock_path(sim_), who);
+    fprintf(stderr, "another partymimic service (pid %s) already holds %s: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), service_lock_path(sim_).c_str());
+    return 2;
+  }
+  { char b[32]; int n = snprintf(b, sizeof b, "%d\n", (int)getpid()); if (::ftruncate(lock2, 0) == 0 && ::write(lock2, b, (size_t)n) < 0) {} }
   { char b[32]; snprintf(b, sizeof b, "%d", (int)getpid()); write_atomic(P_.logs + "/service.pid", b); }
   log_set_file(P_.logs + "/service.log");
   log_set_tag("");
+  {  // V1.8 identity gate: executable <-> PACKAGE_ID.json <-> PACKAGE.SHA256 (scripts / assets / configs) <-> site.conf. Mismatch = refuse to start (nothing is spawned, nothing is sent).
+    std::string why;
+    logf("identity: %s", identity_line().c_str());
+    if (!identity_gate(P_, sim_, "", true, why)) {
+      logf("REFUSED TO START: %s", why.c_str());
+      fprintf(stderr, "service: %s\n", why.c_str());
+      return 2;
+    }
+    std::vector<ProcInfo> st = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
+    if (!st.empty()) {
+      logf("WARNING: %zu other partymimic framework process(es) of this user are alive (an older service/guardian/runner left over?):\n%s", st.size(), procs_text(st).c_str());
+      if (a_.has("--cleanup-stale")) {
+        CleanupResult c = cleanup_stale(st, [] { return lock_probe(DEFAULT_LOCK).held; });
+        for (auto& x : c.actions) logf("cleanup: %s", x.c_str());
+        if (!c.refused.empty()) logf("cleanup REFUSED: %s", c.refused.c_str());
+        st = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
+      }
+      if (!st.empty()) {
+        logf("REFUSED TO START: stale framework processes remain (listed above). Two frameworks on one robot share the remote controller, TRIGGER/GO files, the control lock and the guardian heartbeat. Stop them: ./stop.sh --stale");
+        fprintf(stderr, "service: stale partymimic processes are running:\n%s  -> ./stop.sh --stale (or ./start.sh, which does the cautious clean-up itself)\n", procs_text(st).c_str());
+        return 2;
+      }
+      logf("cleanup done: no other framework process remains");
+    }
+    exe_sig0_ = exe_sig();
+    { std::string d; if (read_file(P_.root + "/PACKAGE_ID.json", d)) pkgfile0_ = json_find_string(d, "package_id"); }
+  }
   keysf_ = fopen((P_.logs + "/keys.log").c_str(), "a");
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
@@ -836,6 +987,7 @@ int Service::run() {
   svc_event("service_start", jstr("mode", have_mode_ ? mode_.name : "custom") + "," + jstr("iface", iface_) + "," + jbool("armed", armed_) + "," + jnum("run_s", run_s_) + "," + jstr("ref_mode", ref_mode_));
 
   double t_state = 0, t_g = 0;
+  scan_environment(0);
   ensure_guardian();
   while (!g_stop) {
     {
@@ -850,6 +1002,7 @@ int Service::run() {
       }
     }
     double now = mono();
+    scan_environment(now);
     tick_children();
     release_gate();
     announce_gate();

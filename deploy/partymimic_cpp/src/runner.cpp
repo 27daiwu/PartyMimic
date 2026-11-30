@@ -28,6 +28,7 @@
 #include "pm/app.hpp"
 #include "pm/frozen.hpp"
 #include "pm/guard.hpp"
+#include "pm/identity.hpp"
 #include "pm/link.hpp"
 #include "pm/logtool.hpp"
 #include "pm/policy.hpp"
@@ -128,7 +129,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
   const std::string trigger_file = a.get("--trigger-file");
   const bool check_only = a.has("--check-only");  // P5.2: read-only F1+F3 check: no motion gates apply because this process can NEVER take control
   const std::string lock_path = a.get("--lock-path", DEFAULT_LOCK), estop_file = a.get("--estop-file", DEFAULT_ESTOP);
-  const std::string wait_go = a.get("--wait-go"), status_file = a.get("--status-file"), announced_file = a.get("--announced-file");
+  const std::string wait_go = a.get("--wait-go"), status_file = a.get("--status-file"), announced_file = a.get("--announced-file"), expect_id = a.get("--expect-id");
   const int warmup_n = (int)a.num("--warmup-n", 8);
   std::string run_dir = standby ? std::string() : a.get("--run-dir", P.logs + "/runs/" + timestamp_compact());  // standby: the run directory arrives with the trigger
   ::mkdir(P.logs.c_str(), 0775);
@@ -145,23 +146,24 @@ int run_runner(int argc, char** argv, const Paths& P) {
     if (rlog.is_open()) rlog.event(kind, fields);
     else pending_ev.emplace_back(mono(), kind, fields);
   };
-  auto status = [&](const std::string& phase) {
+  // V1.8: every status carries the runner pid + package id (the service ignores a status of another pid / package) and, for READY, the admission verdict the service must see (ready_ok / n_fail).
+  auto status = [&](const std::string& phase, const std::string& extra = std::string()) {
     ev_write("phase", jstr("phase", phase) + "," + jnum("t_mono", mono()));
     if (status_file.empty()) return;
-    char b[256];
-    snprintf(b, sizeof b, "{\"phase\":\"%s\",\"tm\":%.6f,\"time\":%.6f,\"pid\":%d}", phase.c_str(), mono(), wall(), (int)getpid());
-    write_atomic(status_file, b);
+    char b[160];
+    snprintf(b, sizeof b, "{\"phase\":\"%s\",\"tm\":%.6f,\"time\":%.6f,\"pid\":%d,", phase.c_str(), mono(), wall(), (int)getpid());
+    write_atomic(status_file, std::string(b) + jstr("pkg", PM_PACKAGE_ID) + "," + jstr("ver", PM_VERSION) + (extra.empty() ? "" : "," + extra) + "}");
   };
   status("STARTING");
   const std::string mode_arg = a.get("--mode", "");
   // P5.2: a refusal is a RESULT, not a crash: run_report.json (result REFUSED + the exact reason) + anomaly summary, so the service never has to "salvage" it as CRASH_NO_REPORT
   auto refuse = [&](const std::string& why) {
     logf("REFUSED: %s", why.c_str());
-    if (run_dir.empty()) { status("REFUSED"); return 2; }  // standby before the trigger: no run exists yet; F1+F3 then starts a cold runner, which writes the REFUSED report
+    if (run_dir.empty()) { status("REFUSED", jstr("reason", why)); return 2; }  // standby before the trigger: no run exists yet; F1+F3 then starts a cold runner, which writes the REFUSED report
     std::string rep = "{\"summary\":{" + jstr("result", "REFUSED") + "," + jstr("exit_reason", why) + "," + jbool("took_control", false) + "," + jnum("exit_code", 2) + "}," + jstr("result", "REFUSED") + "," + jstr("exit_reason", why) + "," + jnum("exit_code_planned", 2) + "," +
-                      jstr("mode", mode_arg.empty() ? "custom" : mode_arg) + "," + jstr("target", sim ? "sim" : "real") + "," + jbool("check_only", check_only) + "," + jstr("program_version", PM_VERSION) + "," + jbool("took_control", false) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "}";
+                      jstr("mode", mode_arg.empty() ? "custom" : mode_arg) + "," + jstr("target", sim ? "sim" : "real") + "," + jbool("check_only", check_only) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jnum("runner_pid", (double)getpid()) + "," + jbool("took_control", false) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "}";
     finalize_run(run_dir, rep, "runner refusal");
-    status("REFUSED");
+    status("REFUSED", jstr("reason", why));
     return 2;
   };
 
@@ -195,6 +197,15 @@ int run_runner(int argc, char** argv, const Paths& P) {
     return refuse("sustained authority " + std::to_string(amax) + " is in the partial-authority regime (0.05, 0.9): in Sim2Sim (real-log initial states) q_cmd = q_hold + a*(q_target - q_hold) with a<0.9 does NOT balance (a=0: falls in 1.0-1.7 s; a=0.3: falls in 1.2-2.0 s, reproducing the 2 real falls). "
                   "Use authority 1.0 (ramped by --ramp-s) or pass --allow-partial-authority for a deliberate experiment.");
 
+  {  // V1.8: package identity (executable <-> PACKAGE_ID.json <-> PACKAGE.SHA256 <-> site.conf <-> scripts <-> assets <-> the service that started me). A mismatch is a REFUSAL, never a READY.
+    std::string why;
+    if (!identity_gate(P, sim, expect_id, true, why)) return refuse(why);
+    if (standby) {  // a standby runner whose artifacts already differ from the compiled-in frozen hashes can never be READY: refuse NOW (the service then does not pre-warm / says so at F1+F3)
+      ArtifactHashes h0 = hash_artifacts(P);
+      if (!(h0.policy_ok && h0.params_ok && h0.motion_ok)) return refuse(std::string("ARTIFACT MISMATCH: assets differ from the hashes compiled into this executable (policy ") + (h0.policy_ok ? "ok" : "MISMATCH") + ", params " + (h0.params_ok ? "ok" : "MISMATCH") + ", motion " + (h0.motion_ok ? "ok" : "MISMATCH") + "): the package is mixed or edited");
+    }
+    logf("identity: %s", identity_line().c_str());
+  }
   Params params;
   Motion motion;
   if (!Params::load(P.asset("policy_params.txt"), params, err) || !Motion::load(P.asset("motion.bin"), motion, err)) return refuse(err);
@@ -307,6 +318,8 @@ int run_runner(int argc, char** argv, const Paths& P) {
     double age = wall() - g.t;
     if (age > GUARDIAN_MAX_AGE_S) return {"guardian_alive", L_FAIL, "heartbeat " + std::to_string(age) + " s old (> 1 s)"};
     if (g.iface != iface) return {"guardian_alive", L_FAIL, "guardian watches " + g.iface + ", not " + iface};
+    if (!g.pkg.empty() && g.pkg != "-" && g.pkg != PM_PACKAGE_ID) return {"guardian_alive", L_FAIL, "guardian is package " + g.pkg + " but this runner is " + PM_PACKAGE_ID + " (older/newer guardian still running: ./stop.sh --stale)"};
+    if (g.ppid > 1 && getppid() > 1 && g.ppid != getppid()) return {"guardian_alive", L_FAIL, "guardian belongs to another service (its parent pid " + std::to_string(g.ppid) + ", mine " + std::to_string((int)getppid()) + "): two framework instances"};
     if (g.pid <= 0 || (kill(g.pid, 0) != 0 && errno != EPERM)) return {"guardian_alive", L_FAIL, "guardian pid not running"};
     return {"guardian_alive", L_PASS, "heartbeat " + std::to_string((int)(age * 1e3)) + " ms old, pid " + std::to_string(g.pid)};
   };
@@ -369,13 +382,25 @@ int run_runner(int argc, char** argv, const Paths& P) {
       logf("STANDBY: model loaded + warm-up done %.2f s after start, DDS monitors %s (age %.2f s); waiting for the F1+F3 trigger (%s). No lock, no command writer, no RPC in this phase.", t_ready_sb - t_start_mono,
            link.monitors_ready() ? "armed" : "arming", link.monitor_age_s(), trigger_file.c_str());
       goto_phase("STANDBY");
-      while (!file_exists(trigger_file)) {
-        if (g_quit) { logf("standby: signal received before any trigger: exit (nothing was sent)"); fast_exit(0); }
-        sleep_s(0.01);
-      }
-      const double t_trig = mono();
       std::string tdoc;
-      read_file(trigger_file, tdoc);
+      double t_trig = 0;
+      int foreign_trigger = 0;
+      for (;;) {  // V1.8: a TRIGGER file addressed to ANOTHER runner pid (a second framework instance) is neither used nor deleted
+        while (!file_exists(trigger_file)) {
+          if (g_quit) { logf("standby: signal received before any trigger: exit (nothing was sent)"); fast_exit(0); }
+          sleep_s(0.01);
+        }
+        tdoc.clear();
+        read_file(trigger_file, tdoc);
+        const std::string rp = json_find_raw(tdoc, "runner_pid");
+        if (!rp.empty() && atoi(rp.c_str()) != (int)getpid()) {
+          if (foreign_trigger++ == 0) logf("WARNING: TRIGGER file is addressed to runner pid %s, not to me (pid %d): ignored and left alone (another framework instance is running?)", rp.c_str(), (int)getpid());
+          sleep_s(0.05);
+          continue;
+        }
+        break;
+      }
+      t_trig = mono();
       ::unlink(trigger_file.c_str());
       run_dir = json_find_string(tdoc, "run_dir");
       if (run_dir.empty()) run_dir = P.logs + "/runs/" + timestamp_compact();
@@ -401,9 +426,14 @@ int run_runner(int argc, char** argv, const Paths& P) {
     if (g_quit) { result = "ABORTED_BEFORE_ARM"; exit_reason = "signal before checks"; throw 0; }
     {  // frozen artifacts (+ everything else that identifies this run: executable, config; recorded in manifest.json)
       hashes = standby ? hashes_pre : hash_artifacts(P);  // standby: the verdict below is taken from a FRESH full hash (hash_fut), joined after the other checks
-      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? "sha256 == frozen value (robust_d it12000, see frozen.hpp)" : "MISMATCH policy.onnx " + hashes.policy});
+      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? std::string("sha256 == frozen value (policy ") + PM_POLICY_NAME + ", see frozen.hpp)" : "MISMATCH policy.onnx " + hashes.policy});
       items.push_back({"artifact_policy_params.txt_frozen", hashes.params_ok ? L_PASS : L_FAIL, hashes.params_ok ? "sha256 == frozen value" : "MISMATCH policy_params.txt"});
       items.push_back({"artifact_motion.bin_frozen", hashes.motion_ok ? L_PASS : L_FAIL, hashes.motion_ok ? "sha256 == frozen value" : "MISMATCH motion.bin"});
+      {  // V1.8: package identity re-checked at every F1+F3 (a file replaced while a standby runner waited = FAIL, never READY)
+        std::string why;
+        const bool idok = identity_gate(P, sim, expect_id, true, why);
+        items.push_back({"package_identity", idok ? L_PASS : L_FAIL, idok ? identity_line() + " == PACKAGE_ID.json == PACKAGE.SHA256 == site.conf" : why});
+      }
       struct statvfs vf;  // the run must be recordable: free space in the log directory
       if (statvfs(run_dir.c_str(), &vf) == 0) {
         double mb = (double)vf.f_bavail * (double)vf.f_frsize / 1048576.0;
@@ -478,7 +508,9 @@ int run_runner(int argc, char** argv, const Paths& P) {
     }
     sess.set_expected_entry_fsm(ready_fsm);  // acquire() refuses if the factory fsm changed between READY and the take-over
     auto st_ready = sess.state();
-    ready_state_json = "{" + jbool("exceeds_legacy_caps", exceeds_legacy) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "," + jnum("max_run_s", site.max_run_s) + "," + jnum("max_authority", site.max_authority) + "," + jnum("legacy_max_run_s", LEGACY_MAX_RUN_S) + "," + jnum("legacy_max_authority", LEGACY_MAX_AUTHORITY) + "," + jnum("fsm", cf.second) + "," + jnum("rpc_code", cf.first) + "," + jnum("traffic_window_s", scan.window) + ",\"writers\":{" + (writers_dump.empty() ? "" : writers_dump.substr(0, writers_dump.size() - 1)) + "},\"admission\":" + items_json(items) +
+    int n_fail_items = 0;
+    for (auto& i : items) if (!i.pass()) n_fail_items++;
+    ready_state_json = "{" + jbool("ready", n_fail_items == 0) + "," + jnum("n_fail", n_fail_items) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jnum("runner_pid", (double)getpid()) + "," + jbool("exceeds_legacy_caps", exceeds_legacy) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "," + jnum("max_run_s", site.max_run_s) + "," + jnum("max_authority", site.max_authority) + "," + jnum("legacy_max_run_s", LEGACY_MAX_RUN_S) + "," + jnum("legacy_max_authority", LEGACY_MAX_AUTHORITY) + "," + jnum("fsm", cf.second) + "," + jnum("rpc_code", cf.first) + "," + jnum("traffic_window_s", scan.window) + ",\"writers\":{" + (writers_dump.empty() ? "" : writers_dump.substr(0, writers_dump.size() - 1)) + "},\"admission\":" + items_json(items) +
                        ",\"state\":" + (st_ready ? "{\"q\":" + vec_json(st_ready->q) + ",\"dq\":" + vec_json(st_ready->dq) + ",\"tau_est\":" + vec_json(st_ready->tau) + "," + jnum("mode_machine", st_ready->mode_machine) + "}" : "null") + "}";
     write_atomic(run_dir + "/ready.json", ready_state_json);
     write_atomic(run_dir + "/admission.json", items_json(items));
@@ -491,18 +523,20 @@ int run_runner(int argc, char** argv, const Paths& P) {
       result = "BLOCKED"; exit_code = 6; throw 0;
     }
     admitted = true;
+    const std::string ready_extra = jbool("ready_ok", true) + "," + jnum("n_fail", 0);  // V1.8: the ONLY way to a READY status: every admission item passed (n_fail 0) in THIS process
     if (check_only) {  // P5.2: read-only check done. This process never reaches ARM: no lock, no command writer, no RPC that moves anything.
       logf("CHECK ONLY: real-time admission passed (nothing was sent, control is never taken in this mode).");
       ev_write("check_only_passed", jstr("note", "read-only check; no motion authorisation needed or used"));
-      status("READY");
+      status("READY", ready_extra);
       sleep_s(1.5);  // the service announces 准备就绪 from this phase
       result = "CHECK_PASSED"; exit_reason = "check only; admission passed; robot untouched"; throw 0;
     }
     // ---- READY / GO
     if (!wait_go.empty()) {
       logf("READY: model loaded, checks passed. Waiting for GO (L1+A) / abort (START x2, SIGTERM).");
-      status("READY");
-      while (!file_exists(wait_go)) {
+      status("READY", ready_extra);
+      std::string go_peek;
+      while (!file_exists(wait_go) || (read_file(wait_go, go_peek) && [&] { const std::string rp = json_find_raw(go_peek, "runner_pid"); return !rp.empty() && atoi(rp.c_str()) != (int)getpid(); }())) {  // V1.8: a GO file addressed to another runner pid is ignored
         if (g_quit) { logf("ABORTED before ARM (signal): control was never taken."); result = "ABORTED_BEFORE_ARM"; exit_reason = "signal before ARM"; throw 0; }
         if (sess.remote_fired()) { logf("ABORTED before ARM by remote START double-click: control was never taken."); result = "ABORTED_BEFORE_ARM"; exit_reason = "START x2 before ARM"; throw 0; }
         sleep_s(0.02);
@@ -823,7 +857,7 @@ int run_runner(int argc, char** argv, const Paths& P) {
          jbool("confirmed", took && eo.confirmed) + "," + jstr("confirmed_via", er.confirmed_via) + "," + jbool("mode_matched", took && eo.confirmed) + "," + jstr("note", er.note) + "},";
   rep += std::string("\"exit_detail\":") + (took ? exit_outcome_json(er.req, eo) : "null") + ",";
   rep += jbool("exceeds_legacy_caps", exceeds_legacy) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + ",";
-  rep += jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("policy_name", PM_POLICY_NAME) + "," + jstr("mode", mode_name.empty() ? "custom" : mode_name) + "," + jstr("target", sim ? "sim" : "real") + "," +
+  rep += jstr("schema", PM_LOG_SCHEMA) + "," + jstr("program_version", PM_VERSION) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jstr("framework_hash", PM_FRAMEWORK_HASH) + "," + jstr("deploy_cfg", PM_DEPLOY_CFG) + "," + jnum("runner_pid", (double)getpid()) + "," + jstr("policy_name", PM_POLICY_NAME) + "," + jstr("mode", mode_name.empty() ? "custom" : mode_name) + "," + jstr("target", sim ? "sim" : "real") + "," +
          jstr("ref_mode", ref_mode) + "," + jbool("check_only", check_only) + "," + jstr("run_dir", run_dir) + "," +
          "\"sha256\":{" + jstr("executable", hashes.exe) + "," + jstr("policy_onnx", hashes.policy) + "," + jstr("policy_params", hashes.params) + "," + jstr("motion_bin", hashes.motion) + "," + jstr("site_conf", hashes.site_conf) + "," + jstr("modes_conf", hashes.modes_conf) + "}," +
          "\"handover\":{\"pre_takeover_state\":" + pre_state_json + ",\"take_over_state\":" + take_state_json + "}," +

@@ -121,10 +121,10 @@ requested_mode, final_mode, final_fsm, recovery_ok, walkrun_recovered, confirmed
 |---|---|---|---|---|
 | `COMPLETED` | 正常结束，WALKRUN 请求，FSM 在 WalkRun 族并稳定 | 0 | 执行完成 | IDLE |
 | `EXITED_WALKRUN` | 异常/中断，WALKRUN 请求并确认 | 10 | 异常已交还（操作员中断：已退出） | 操作员双击 START → IDLE；其余 HOLD |
-| `WALKRUN_RECOVERY_FAILED` | WALKRUN 未确认（FSM=1 / 异物 FSM / 仍用户 FSM 后 PASSIVE 兜底） | 11 | 恢复失败 | HOLD（`state.json` 记 `last_final_fsm`、`last_recovery_ok=false`） |
-| `FALLEN_PASSIVE` | 决策即 PASSIVE（倒地/状态不可信）且确认 | 13 | 恢复失败 | HOLD |
-| `EMERGENCY_PASSIVE` | ESTOP 文件 / L2+B（含退出中升级）且 PASSIVE 确认 | 12 | 紧急被动 | HOLD |
-| `HANDBACK_UNCONFIRMED` | 请求模式与 PASSIVE 兜底都未确认 | 5 | 检查失败 | HOLD |
+| `WALKRUN_RECOVERY_FAILED` | WALKRUN 未确认（FSM=1 / 异物 FSM / 仍用户 FSM 后 PASSIVE 兜底） | 11 | 恢复失败 | SETTLE→IDLE（V1.6.1 无 HOLD；`state.json` 记 `last_final_fsm`、`last_recovery_ok=false`） |
+| `FALLEN_PASSIVE` | 决策即 PASSIVE（倒地/状态不可信）且确认 | 13 | 恢复失败 | SETTLE→IDLE |
+| `EMERGENCY_PASSIVE` | ESTOP 文件 / L2+B（含退出中升级）且 PASSIVE 确认 | 12 | 紧急被动 | SETTLE→IDLE |
+| `HANDBACK_UNCONFIRMED` | 请求模式与 PASSIVE 兜底都未确认 | 5 | 检查失败 | SETTLE→IDLE |
 | `ARM_FAILED` 等接管前后失败 | 沿用名称；退出判定仍走同一策略（FSM 仍在入场 WalkRun → 不发 RPC，只确认） | 4 … | 检查失败 | HOLD |
 
 `run_report.json` 新字段：`final_fsm`、`requested_mode`、`final_mode`、`recovery_ok`（= 请求的模式被确认）、`exit_class`、`voice`、`exit_detail`。guardian 报告同名字段。runner 被 kill -9 时，service 等待 guardian 的报告并按其 `result` 播报（`GUARDIAN_<result>` 记入 state.json）。
@@ -204,3 +204,10 @@ requested_mode, final_mode, final_fsm, recovery_ok, walkrun_recovered, confirmed
 
 ## P5.1：退出过程的完整记录（不改变任何退出规则）
 同一套 `ExitExecutor` 在 `events.jsonl` 里逐步留痕（runner 与 guardian 接管日志相同）：`EXIT_TRIGGER` → `exit_submit`（决策模式/类别/姿态）→ `exit_rpc_attempt` / `exit_rpc_result`（每次 RPC 的 mode、rc、耗时）→ `exit_frames_stopped`（FSM 离开用户 FSM，停止 HOLD 帧）→ `exit_fsm_matched` → `exit_stable_confirmed` / `exit_fsm_dropped_after_match` → `exit_escalate_passive` → `exit_result`；`run_report.json` 的 `exit_detail` 增加决策/RPC 发出/FSM 确认三个时刻的姿态（tilt、gyro_xy）与 `t_frames_stopped`；退出期每个 HOLD/DAMP 帧在 `exit_frames.csv`，退出前后的全速率 lowstate 在 `state_stream.bin`。离线用 `analysis/pm_analyze.py <run> exit` 得到时间线和交还瞬态。
+
+> **V1.6.1**：服务不再有 HOLD / `ack.sh` 确认：上表所有结果（含 11/13/12/5）都经 `SETTLE`（runner 退出 + 锁释放 + guardian 就绪；可恢复结果另需 WalkRun 确认与姿态安静）后自动回 `IDLE`；下一次 F1+F3 的实时准入负责拒绝不安全状态。退出策略本身（决策表、ExitExecutor、guardian）未改。
+
+## V1.8（B 线）：与退出策略相关的部署加固（退出策略本身未改）
+* 退出相关进程只允许**一个** guardian（`/tmp/partymimic_cpp_guardian[_sim].lock`，第二个 guardian rc 3 退出）；`guardian_ok()` 只认 service 自己启动的 guardian（pid + 包 ID）；guardian 退出只删除**自己**的心跳文件。旧版本曾出现 V1.6 与 V1.6.1 两个 guardian 同时守同一把控制锁、runner 死亡时双写 `rt/user_lowcmd` 的风险。
+* 发现残留/外来框架进程或自身可执行文件被替换时：service 拒绝 F1+F3 / L1+A，取消处于 READY 的 runner（尚未接管，未下发任何指令）；**运行中（RUNNING）不扫描、不动任何进程**，退出路径不受影响。清理只在控制锁空闲时进行。
+* 准入失败（哈希 / 版本 / 自检）→ runner `BLOCKED`/`REFUSED`，永不 READY，永不接管；语音“版本不一致”或“检查失败”。
