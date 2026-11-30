@@ -35,7 +35,7 @@ def _deploy_cfg(a, run: Run | None = None) -> dict:
     if name:
         return load_cfg("deploy", name)
     m = run.manifest() if run else {}
-    return load_cfg("deploy", m.get("deploy_cfg") or "cpp_g1_v3_2")
+    return load_cfg("deploy", m.get("deploy_cfg") or "cpp_g1_v4")
 
 
 def smoke_eval_cfg(e: dict) -> dict:
@@ -407,12 +407,42 @@ def cmd_package(a):
     d = _dance(a)
     run = d.run(getattr(a, "run_id", None))
     # V1.8: packaging defaults to the V1.8 deploy config cpp_g1_v3_2 (V1.6.1 behaviour + package identity / admission / residue guards) (no authorisation gate, READY without timeout, auto-IDLE) regardless of the config the run was TRAINED with (v1/v2 in older run manifests); --deploy-cfg overrides
-    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v3_2")
+    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
     from .package import grade_package
     grade, why = grade_package(run, dcfg, force_experimental=getattr(a, "experimental", False))
     out = package(run, dcfg, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None, compare_to=getattr(a, "compare_to", None), grade=grade, grade_reasons=why)
     print(f"[pm] package grade: {grade.upper()}" + ("  (" + "; ".join(why) + ")" if why else ""))
     print(f"[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
+
+
+def cmd_register(a):
+    """V2.3: copy the admitted final model of a run into the model registry (results/_registry/<name>/) for template packages."""
+    from . import registry as REG
+    from .package import grade_package
+    d = _dance(a)
+    run = d.run(getattr(a, "run_id", None))
+    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
+    grade, why = grade_package(run, dcfg, force_experimental=a.experimental)
+    m = REG.register(run, name=a.name, grade=grade, grade_reasons=why, allow_unadmitted=a.allow_unadmitted, force=a.force)
+    print(f"[pm] registered '{m['name']}' ({m['grade'].upper()}, admitted={m['admitted']}): {m['dir']}  window {m['window_s']:g} s" + ("  (" + "; ".join(m["grade_reasons"]) + ")" if m["grade_reasons"] else ""))
+
+
+def cmd_bundle(a):
+    """V2.3: one template package (config.yaml with several dances) from registered models; `name:F1+X` sets that dance's load chord."""
+    from .package import bundle
+    dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
+    out = bundle(a.names, dcfg, out_dir=Path(a.out) if a.out else None, pname=a.pkg_name, experimental=a.experimental, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None)
+    print(f"[pm] bundle grade: {out['grade'].upper()}  dances: {', '.join(out['dances'])}\n[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
+
+
+def cmd_models(a):
+    from . import registry as REG
+    ms = REG.list_models()
+    print(f"registry: {REG.registry_root()}")
+    for m in ms:
+        print(f"  {m['name']:<28} {m['grade'] or '?':<13} admitted={m['admitted']}  window {m['window_s']}s  <- {m['dance']}/{m['run']} it{m['iteration']}  {m['registered']}")
+    if not ms:
+        print("  (empty)")
 
 
 def cmd_quality(a):
@@ -814,7 +844,13 @@ def build_parser():
     s = add("export", cmd_export, "导出选定 checkpoint 的 ONNX + 一致性校验 + 部署资产"); s.add_argument("--it", type=int, default=None); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录)")
     s.add_argument("--procs", type=int, default=16); s.add_argument("--n", type=int, default=None, help="Sim2Sim 采样初态数（默认取评估配置 sim2sim.n=14）；每工况总初态 = n + 10 个真机站姿"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
-    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v3_2（V1.8.0）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
+    s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v4（V2.3 固定模板 + config.yaml）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
+    s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（results/_registry/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
+    s.add_argument("--force", action="store_true"); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--deploy-cfg", default=None)
+    s = sub.add_parser("bundle", help="V2.3：已登记模型 -> 一个多舞蹈模板包（name 或 name:F1+X 指定加载键；第一个=默认 F1+F3）"); s.set_defaults(fn=cmd_bundle)
+    s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true")
+    s.add_argument("--deploy-cfg", default=None); s.add_argument("--no-build-check", action="store_true")
+    sub.add_parser("models", help="V2.3：列出模型注册表").set_defaults(fn=cmd_models)
     s = add("analyze", cmd_analyze, "训练评估分析；--logs 分析真机/Sim2Real 日志（目录或 export_logs 的 tar.gz）"); s.add_argument("--logs", default=None); s.add_argument("--onnx", default=None); s.add_argument("--mode", default="all")
     s = add("snapshot", cmd_snapshot, "保存复现训练所需的一切（git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + 时间线 + REPRODUCE.md）；--verify 在临时目录重建并校验")
     s.add_argument("--verify", action="store_true"); s.add_argument("--force", action="store_true"); s.add_argument("--keep", action="store_true", help="--verify: 保留临时重建目录")

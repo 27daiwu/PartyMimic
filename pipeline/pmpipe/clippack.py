@@ -7,7 +7,7 @@
  2. creates a PSEUDO run `v19_clip_<tag>` (NOT registered in pm/index.json: the default run of the dance is untouched) that points at the clip as its motion and re-uses the parent's model byte for byte
  3. regenerates the deploy assets from (parent ONNX + parent yaml + clip) and checks policy.onnx / policy_params.txt are identical to the parent's (only motion.bin differs)
  4. runs the pipeline's own Sim2Sim (15 conditions x 24 initial states, same gate as every dance) on the clip -> pm/admission.json (hard re-evaluation / ONNX parity are INHERITED from the parent: same checkpoint, same ONNX hash)
- 5. `./pm package`'s packager (cpp_g1_v3_2) -> zip (admission must be PASS)
+ 5. `./pm package`'s packager (cpp_g1_v4) -> zip (admission must be PASS)
 Nothing connects to a robot. The parent run, the dance's own motion files and every DIY product are only read.
 """
 from __future__ import annotations
@@ -88,7 +88,7 @@ def main():
     ap.add_argument("--start", type=float, default=0.0); ap.add_argument("--end", type=float, required=True)
     ap.add_argument("--blend-in", type=float, default=None); ap.add_argument("--blend-out", type=float, default=None)
     ap.add_argument("--ankle-margin", type=float, default=None); ap.add_argument("--vel-frac", type=float, default=None); ap.add_argument("--soft-joints", default=None); ap.add_argument("--soft-margin", type=float, default=None)
-    ap.add_argument("--procs", type=int, default=16); ap.add_argument("--no-package", action="store_true"); ap.add_argument("--deploy-cfg", default="cpp_g1_v3_2"); ap.add_argument("--eval-cfg", default="balance_first_v1")
+    ap.add_argument("--procs", type=int, default=16); ap.add_argument("--no-package", action="store_true"); ap.add_argument("--deploy-cfg", default="cpp_g1_v4"); ap.add_argument("--eval-cfg", default="balance_first_v1")
     ap.add_argument("--risk-note", default=None, help="text of the last line of QUICKSTART.md (offline caveats)")
     ap.add_argument("--compare-to", default=None, help="previous package zip for the framework-diff section")
     a = ap.parse_args()

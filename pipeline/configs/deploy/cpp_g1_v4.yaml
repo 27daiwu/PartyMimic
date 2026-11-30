@@ -1,0 +1,36 @@
+# 部署配置 cpp_g1_v4（V2.3：固定 C++ 模板 + config.yaml 多舞蹈；默认部署配置，同时是“正式包”判据之一）
+# 只描述“怎么打包”：框架 deploy/partymimic_cpp 是唯一固定模板，模型/动作/按键/运行参数全部在包内 config.yaml（见框架 config.base.yaml）。
+# 打包不再编译任何东西：不再有每包生成的 frozen.hpp / selfcheck_golden.hpp / version.hpp，也没有 PACKAGE_ID / PACKAGE.SHA256；完整性 = config.yaml 里每个舞蹈的 sha256。
+name: cpp_g1_v4
+description: "V2.3：固定 C++ 模板 + config.yaml（舞蹈/按键/模型路径/运行参数）；加舞蹈 = 加模型文件 + 改 YAML，无需重编译"
+template: true
+framework: deploy/partymimic_cpp
+package_prefix: partymimic_cpp
+site_overrides: {}          # 覆盖 config.yaml runtime 段的键（例如 tts: 0）；max_run_s 由打包器按舞蹈时长写入
+admission:
+  require_sim2sim_pass: true
+  require_onnx_parity: true
+  require_eval_gate: true
+  require_cpp_selfcheck: true
+onnx_parity_max_abs: 1.0e-3
+cpp_parity_max_abs: 1.0e-2  # C++ PolicyStack vs Python 复刻（pm_stack）在 3 个确定性合成状态上的最大动作差（float32 / fp16 数值差；SSB、V1.9 A1、kun 三个模型实测 2.5e-3 ~ 4.4e-3）
+dev_build_check: true
+zip:
+  script_mode: 0o755        # 所有带 #! 的文件 / *.sh / *.so
+  data_mode: 0o644
+  verify_extractors: [unzip, bsdtar, python]
+timeline:
+  lead_in_s: 1.0            # = config.yaml runtime.lead_in_s（打包器按模板核对）
+  end_hold_s: 0.5
+  min_failsafe_margin_s: 0.5
+# 打包规则（不能被命令行关闭，违反即中止）：无人工授权/确认/交互输入，READY 无超时，announce_wait_s 在 [0,5]，
+# 脚本使用 check + procs 清理，框架含 identity 门 / 残留清理 / READY 裁决 / 单 guardian。
+rules:
+  announce_wait_s: 0.5
+  no_authorisation: true
+  ready_no_timeout: true
+  start_sh_no_prompt: true
+  package_identity: true
+  ready_requires_admission_pass: true
+  stale_process_cleanup: true
+  chords_fixed: [START x2, L2+B]
