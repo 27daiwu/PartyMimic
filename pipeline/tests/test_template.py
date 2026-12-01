@@ -117,10 +117,10 @@ class TestRules(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
             (st / "PACKAGE.SHA256").unlink()
-            (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 0.5", "announce_wait_s: 9"))
+            (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 1.0", "announce_wait_s: 9"))
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
-        self.assertEqual(P.framework_version(), "V2.3.0")
+        self.assertEqual(P.framework_version(), "V2.5.0")
         files = P.framework_files()
         for need in ("start.sh", "src/runner.cpp", "include/pm/guard.hpp", "include/pm/config.hpp", "src/yamlmini.cpp", "EXIT_POLICY.md"):
             self.assertIn(need, files)

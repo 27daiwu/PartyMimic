@@ -26,7 +26,7 @@ timeline:
 # 打包规则（不能被命令行关闭，违反即中止）：无人工授权/确认/交互输入，READY 无超时，announce_wait_s 在 [0,5]，
 # 脚本使用 check + procs 清理，框架含 identity 门 / 残留清理 / READY 裁决 / 单 guardian。
 rules:
-  announce_wait_s: 0.5
+  announce_wait_s: 1.0
   no_authorisation: true
   ready_no_timeout: true
   start_sh_no_prompt: true

@@ -14,7 +14,7 @@
 | `exit_frames.csv` | 不在 trace 里的下发帧：接管握手帧 `ACQUIRE`、退出期 `HOLD`/`DAMP`（100 Hz），含实测 q 与下发 q/kp/kd | 异步 |
 | `safety_clips.csv` | **每个被裁剪的 (tick, 关节) 一行**：原因、原始值、各级裁剪后的值、最终值、关节限位、速度步长、力矩（裁前/上限）、实测 q | 异步 |
 | `events.jsonl` | 时间线（见 §3）：阶段、RPC 请求+响应、FSM 变化、遥控器事件、退出各步、policy_reset、log_stats | 异步 |
-| `service_events.jsonl` | 服务侧：按键、状态机提示、每句语音、runner 阶段 | 同步小文件 |
+| `service_events.jsonl` | 服务侧：按键、状态机提示、每句语音（仅 6 句）、runner / 各舞蹈 standby 阶段 | 同步小文件 |
 | `run_report.json` | 结果、退出原因、故障、退出时序、哈希、接管前/接管瞬间状态、**timing / safety_clips / logging / timeline / anomaly** | 结束时 |
 | `anomaly_summary.{txt,json}` | 异常摘要（中文），`level` = OK/WARN/FAIL | 结束时 |
 | `ready.json` `admission.json` `console.log` `runner.out` | 准入明细、控制台 | |
@@ -94,3 +94,18 @@ guardian 接管时另写 `logs/guardian/takeover_<时间>/`（events、每个 HO
 - 异常摘要新增 `ANKLE_ROLL_MARGIN`（踝 Roll 余量 < 0.05 INFO、< 0.02 WARN）、`SHOULDER_SPEED`（肩速度比 > 0.9 WARN）、`JOINT_BEYOND_LIMIT`（测得越过硬限位 WARN）。
 - 已用 DIY 真机日志（`results/v18_baseline/C_ankle/real_logs/20261127_173814`，右踝 roll 越限事件）复算：摘要给出右踝 roll 余量 −0.045 rad（t=8.98 s）、肩速度比 0.33，与既有诊断一致。
 - 原有的 `tracking` / `tracking_segments` / `safety_clips` / `attitude_extremes` / `exit_detail` 不变。
+
+## 10. V2.5：逐 tick 派生量、一页摘要增项、体积
+**trace.csv 末尾新增 6 列**（`pm-run-log-4`；按名字取列的读者不受影响）。全部在**写线程**里由已记录的 q / ref / quat / tau 计算，控制 tick 只拷贝记录（selfcheck 的异步写保证不变）：
+| 列 | 含义 |
+|---|---|
+| `trk_ref_rms` | 29 关节 (测得 q − 参考 ref_jp) 的 RMS [rad]（Policy 对参考的跟踪误差，逐 tick 一个标量） |
+| `trk_cmd_rms` | 29 关节 (测得 q − 下发指令 q_cmd) 的 RMS [rad]（没有下发的 tick 为 nan） |
+| `grav_err` | 测得骨盆与**参考**骨盆“上向量”（在骨盆系）的夹角 [rad]：与 yaw 无关的根姿态跟踪误差（即运行期失稳判据用的量） |
+| `sat_n` | 指令 PD 力矩 \|tau_pd\| 达到限幅 98 % 的关节数（饱和标志） |
+| `tau_ratio_max` / `tau_cmd_ratio_max` | max \|tau_est\|/限幅（实测估计）/ max \|tau_pd\|/限幅（指令） |
+原有逐 tick 内容不变：q/dq/tau_est（29 关节）、action、q_policy、q_cmd、tau_pd、kp/kd、ref_jp/ref_jv/ref_rq、`quat`/`roll`/`pitch`/`tilt`、`clip_n`/`clip_mask`（护栏改写，原因逐关节见 `safety_clips.csv`）、时序列；退出原因与 WalkRun 恢复（请求/最终模式、fsm、确认、时序、稳定窗）在 `run_report.json`（`summary` / `exit_detail` / `field_summary.walkrun_recovery`）与 `events.jsonl`（`EXIT_TRIGGER`、`exit_*`）。
+
+**`field_summary.txt` / `run_report.json.field_summary` 增项**：`dance`（舞蹈名）、`walkrun_recovery`（接管与否、请求/最终模式、最终 fsm、是否确认）、`exit.exit_class`、`dance_tracking`（舞蹈段逐 tick 关节 RMS 的均值 / p95 / 最大及时刻，重力方向误差 vs 参考的均值 / p95 / 最大）、`torque_by_group`（腿 / 腰 / 臂：实测力矩比峰值及关节与时刻、指令力矩比峰值）、`saturation`（指令力矩达限幅 98 % 的 tick 占比，总体与分组）、`guard_rewrite`（有关节指令被安全门改写的 tick 占比、平均每个被改写 tick 的关节数）。最大倾角与时刻、各关节限位余量、速度比等原有项不变。
+
+**体积（回环实测，50 Hz 控制 + 500 Hz lowstate；真机 lowstate 约 1 kHz）**：trace.csv 约 5.0 KB/tick = 0.25 MB/s，obs.bin 5.8 KB/tick = 0.29 MB/s，state_stream.bin 452 B × lowstate 速率 = 0.23 MB/s（500 Hz）/ 0.45 MB/s（1 kHz），合计约 **0.8–1.0 MB/s ≈ 50–60 MB/min**（新增 6 列只多约 45 B/tick，< 1 %）。接管前 pre-roll 5 s 与退出后约 2 s 另计。`log_min_free_mb` 与 READY 检查按此估算磁盘余量。

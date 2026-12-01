@@ -22,7 +22,7 @@ runner（`ControlSession`）、guardian（`take_over`）、`partymimic release` 
 | 遥控双击 START / SIGINT·SIGTERM（stop.sh、service 停止） | tilt ≤ 1.0 | **WALKRUN** | OPERATOR | → `EXITED_WALKRUN`，语音“已退出” |
 | Policy 异常：INFERENCE（含 NaN/非法输出 → CMD_INVALID）、LOOP_OVERRUN、WATCHDOG、NO_RESPONSE、CMD_INVALID、JOINT_SPEED、TORQUE_SUSTAINED、JOINT_LIMIT、GYRO、LOCK_LOST、FSM_CHANGED、SWITCH_FAILED… | tilt ≤ 1.0 且姿态可信 | **WALKRUN** | POLICY | 语音“异常已交还”（确认后） |
 | **失稳** `UNSTABLE`（见 §3） | tilt ≤ 1.0 | **WALKRUN（立即）** | UNSTABLE | 3 ms 线程检测 |
-| 倒地 `TILT`（tilt > 1.0 rad）/ 任何触发时 tilt > 1.0 | — | **PASSIVE** | FALLEN | → `FALLEN_PASSIVE`，语音“恢复失败” |
+| 倒地 `TILT`（tilt > 1.0 rad）/ 任何触发时 tilt > 1.0 | — | **PASSIVE** | FALLEN | → `FALLEN_PASSIVE`（不播报，记日志） |
 | 状态不可信：STATE_INVALID / STATE_FROZEN / COMM_TIMEOUT，或姿态过期/未知（**P4 修改**） | 立即 WALKRUN（厂家估计器自带状态） | WALKRUN，失败则 PASSIVE | UNTRUSTED | 已知倒地(tilt>fallen)仍直接 PASSIVE；其余先请求 WalkRun，FSM 不匹配即升级 PASSIVE |
 | **ESTOP 文件** | — | **PASSIVE** | EMERGENCY | 阻尼帧 + `SwitchToInternalCtrl(PASSIVE)`，→ `EMERGENCY_PASSIVE`，“紧急被动” |
 | **遥控 L2+B**（仅运行期） | — | **PASSIVE** | EMERGENCY | 同上，fault = `REMOTE_DAMP` |
@@ -113,21 +113,21 @@ timing_ms_from_detect: {t_event, t_detect=0, t_rpc_sent, t_rpc_returned, t_fsm_c
 detect_to_rpc_sent_ms, event_to_rpc_sent_ms, rpc_latency_ms, fsm_trace[[ms,fsm],...], rpc_codes, rpc_modes,
 requested_mode, final_mode, final_fsm, recovery_ok, walkrun_recovered, confirmed, settled, escalated_to_passive, ...
 ```
-语音与 service.log 在 RPC **之后**、按 `run_report.json` 的真实结果发（异步线程）。
+service.log 在 RPC **之后**、按 `run_report.json` 的真实结果记录（V2.5：结果**不再播报**，只有“急停”（双击 START）和“阻尼模式”（L2+B）在检测到按键时播报，见 README）。
 
 ## 6. 结果分类 / 退出码 / 语音 / 服务动作
 
-| result | 条件 | exit code | 语音 | service |
+| result | 条件 | exit code | 语音（V2.5：均不播报，仅日志） | service |
 |---|---|---|---|---|
-| `COMPLETED` | 正常结束，WALKRUN 请求，FSM 在 WalkRun 族并稳定 | 0 | 执行完成 | IDLE |
-| `EXITED_WALKRUN` | 异常/中断，WALKRUN 请求并确认 | 10 | 异常已交还（操作员中断：已退出） | 操作员双击 START → IDLE；其余 HOLD |
-| `WALKRUN_RECOVERY_FAILED` | WALKRUN 未确认（FSM=1 / 异物 FSM / 仍用户 FSM 后 PASSIVE 兜底） | 11 | 恢复失败 | SETTLE→IDLE（V1.6.1 无 HOLD；`state.json` 记 `last_final_fsm`、`last_recovery_ok=false`） |
-| `FALLEN_PASSIVE` | 决策即 PASSIVE（倒地/状态不可信）且确认 | 13 | 恢复失败 | SETTLE→IDLE |
-| `EMERGENCY_PASSIVE` | ESTOP 文件 / L2+B（含退出中升级）且 PASSIVE 确认 | 12 | 紧急被动 | SETTLE→IDLE |
-| `HANDBACK_UNCONFIRMED` | 请求模式与 PASSIVE 兜底都未确认 | 5 | 检查失败 | SETTLE→IDLE |
-| `ARM_FAILED` 等接管前后失败 | 沿用名称；退出判定仍走同一策略（FSM 仍在入场 WalkRun → 不发 RPC，只确认） | 4 … | 检查失败 | HOLD |
+| `COMPLETED` | 正常结束，WALKRUN 请求，FSM 在 WalkRun 族并稳定 | 0 | — | IDLE |
+| `EXITED_WALKRUN` | 异常/中断，WALKRUN 请求并确认 | 10 | — | 操作员双击 START → IDLE；其余 HOLD |
+| `WALKRUN_RECOVERY_FAILED` | WALKRUN 未确认（FSM=1 / 异物 FSM / 仍用户 FSM 后 PASSIVE 兜底） | 11 | — | SETTLE→IDLE（V1.6.1 无 HOLD；`state.json` 记 `last_final_fsm`、`last_recovery_ok=false`） |
+| `FALLEN_PASSIVE` | 决策即 PASSIVE（倒地/状态不可信）且确认 | 13 | — | SETTLE→IDLE |
+| `EMERGENCY_PASSIVE` | ESTOP 文件 / L2+B（含退出中升级）且 PASSIVE 确认 | 12 | —（L2+B 在检测时已播“阻尼模式”） | SETTLE→IDLE |
+| `HANDBACK_UNCONFIRMED` | 请求模式与 PASSIVE 兜底都未确认 | 5 | — | SETTLE→IDLE |
+| `ARM_FAILED` 等接管前后失败 | 沿用名称；退出判定仍走同一策略（FSM 仍在入场 WalkRun → 不发 RPC，只确认） | 4 … | — | HOLD |
 
-`run_report.json` 新字段：`final_fsm`、`requested_mode`、`final_mode`、`recovery_ok`（= 请求的模式被确认）、`exit_class`、`voice`、`exit_detail`。guardian 报告同名字段。runner 被 kill -9 时，service 等待 guardian 的报告并按其 `result` 播报（`GUARDIAN_<result>` 记入 state.json）。
+`run_report.json` 新字段：`final_fsm`、`requested_mode`、`final_mode`、`recovery_ok`（= 请求的模式被确认）、`exit_class`、`exit_detail`（V2.5 起没有 `voice` 字段）。guardian 报告同名字段。runner 被 kill -9 时，service 等待 guardian 的报告并按其 `result` 播报（`GUARDIAN_<result>` 记入 state.json）。
 
 ## 7. 紧急通道
 
@@ -210,4 +210,4 @@ requested_mode, final_mode, final_fsm, recovery_ok, walkrun_recovered, confirmed
 ## V1.8（B 线）：与退出策略相关的部署加固（退出策略本身未改）
 * 退出相关进程只允许**一个** guardian（`/tmp/partymimic_cpp_guardian[_sim].lock`，第二个 guardian rc 3 退出）；`guardian_ok()` 只认 service 自己启动的 guardian（pid + 包 ID）；guardian 退出只删除**自己**的心跳文件。旧版本曾出现 V1.6 与 V1.6.1 两个 guardian 同时守同一把控制锁、runner 死亡时双写 `rt/user_lowcmd` 的风险。
 * 发现残留/外来框架进程或自身可执行文件被替换时：service 拒绝 F1+F3 / L1+A，取消处于 READY 的 runner（尚未接管，未下发任何指令）；**运行中（RUNNING）不扫描、不动任何进程**，退出路径不受影响。清理只在控制锁空闲时进行。
-* 准入失败（哈希 / 版本 / 自检）→ runner `BLOCKED`/`REFUSED`，永不 READY，永不接管；语音“版本不一致”或“检查失败”。
+* 准入失败（哈希 / 版本 / 自检）→ runner `BLOCKED`/`REFUSED`，永不 READY，永不接管；原因只写日志（service.log / run_report.json），不播报。
