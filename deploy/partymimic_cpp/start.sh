@@ -41,7 +41,9 @@ show_modes() {
     printf "  %d  %-6s %-8s %5ss  %-9s %s%s\n" "$i" "$name" "$ref" "$rs" "$(last_of "$name")" "$desc" "$ev"
   done < <(mode_lines | awk '{d=""; for(i=6;i<=NF;i++) d=d" "$i; print $1,$2,$3,$4,$5,d}')
 }
-if [ $LIST -eq 1 ]; then show_modes; echo "dances (config.yaml; load chord -> dance, then the go chord runs it):"; "$BIN" cfg dances | awk '{printf "  %-14s load %-10s window %5ss\n",$1,$2,$3}'; exit 0; fi
+if [ $LIST -eq 1 ]; then show_modes; echo; echo "遥控器按键表（舞蹈不会语音报名，靠加载键区分；./status.sh 显示最近加载的舞蹈）："
+  echo "  加载键 -> 舞蹈（加载 + 实时检查，机器人不动；通过后语音“舞蹈准备就绪”）"; "$BIN" cfg dances | awk '{printf "    %-10s -> %-18s 窗口 %5ss\n",$2,$1,$3}'
+  echo "  执行键  $("$BIN" check 2>/dev/null | sed -n "s/^ *go: \([^ ]*\) .*/\1/p" | head -1)  -> 执行已加载的舞蹈（语音“开始舞蹈，请保持安全距离”）    双击 START -> 交还 WalkRun    L2+B -> 阻尼（紧急 PASSIVE）"; exit 0; fi
 # No interactive test-type menu. The default is the FULL dance (explicit expert options --run-s/--ref/--authority leave the named modes).
 if [ -z "$MODE" ] && [ $EXPLICIT -eq 0 ]; then MODE=dance; [ -n "$(mode_field dance 1)" ] || MODE=check; fi
 M_REF=""; M_RUN=""

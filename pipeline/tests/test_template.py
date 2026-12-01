@@ -149,5 +149,69 @@ class TestBundleGrade(unittest.TestCase):
             R.load, P.build_package = orig_load, orig_build
 
 
+class TestV25Docs(unittest.TestCase):
+    """V2.5: generated on-robot docs (6 voice phrases, no dance names), size report, chord rules, dance-entry / pack-info."""
+    def _stage(self, t):
+        from pmpipe import package as P
+        ents = [_entry("a"), _entry("b", window=45.5)]
+        cfgtxt, ci = P.render_config(ents, "pk")
+        pk, qs = P._notes(ents, ci, dict(name="cpp_g1_v4"), dict(passed=True, attempted=True), "experimental", ["x"], True, {"r": "ok"}, "pk", P.size_table([("assets/a/policy.onnx", 100, 90), ("third_party/onnxruntime/lib/libonnxruntime.so.1", 50, 20), ("start.sh", 10, 5)]))
+        return ents, cfgtxt, pk, qs
+
+    def test_quickstart_has_six_voice_phrases_and_arm64_commands(self):
+        with tempfile.TemporaryDirectory() as t:
+            ents, cfgtxt, pk, qs = self._stage(t)
+        for ph in ("程序启动成功", "检查中", "舞蹈准备就绪", "开始舞蹈，请保持安全距离", "急停", "阻尼模式"):
+            self.assertIn(f"“{ph}”", qs)
+        for old in ("开始执行", "执行完成", "紧急被动", "正在加载", "准备就绪”"):
+            self.assertNotIn(old, qs.replace("舞蹈准备就绪", ""))
+        for need in ("sha256sum -c", "./build.sh --jobs", "./start.sh --list", "./export_logs.sh", "dance-entry", "F1+F3", "F1+X", "--mode check", "--mode hold", "--mode exit", "./stop.sh --estop"):
+            self.assertIn(need, qs)
+        self.assertIn("EXPERIMENTAL", qs); self.assertNotIn("授权码", qs)
+        self.assertIn("包体积", pk)
+
+    def test_size_table_exact_and_per_dance(self):
+        from pmpipe import package as P
+        t = P.size_table([("partymimic_cpp/assets/a/policy.onnx", 1000, 900), ("partymimic_cpp/assets/a/motion.bin", 10, 8), ("partymimic_cpp/assets/b/policy.onnx", 2000, 1800),
+                          ("partymimic_cpp/third_party/onnxruntime/lib/libonnxruntime.so.1.22.0", 500, 200), ("partymimic_cpp/src/x.cpp", 40, 10), ("partymimic_cpp/start.sh", 5, 3), ("partymimic_cpp/README.md", 7, 4)])
+        self.assertEqual(t["total"], dict(files=7, raw=3562, zip=2925))
+        self.assertEqual(t["per_dance"]["a"], dict(files=2, raw=1010, zip=908)); self.assertEqual(t["fixed"]["raw"], 3562 - 1010 - 2000)
+        self.assertIn("| **合计** | 7 |", P.size_md(t).replace("\n", " ").replace("| **合计** | 7 |", "| **合计** | 7 |"))
+
+    def test_chord_rules_match_the_binary_rules(self):
+        from pmpipe import package as P
+        self.assertEqual(P.chord_problems("F3+X", {"a": "F1+F3"}), [])
+        for bad in ("F1", "START+X", "L2+B+X", "L1+A", "L1+A+X", "F1+Foo", "F1+F1"):
+            self.assertTrue(P.chord_problems(bad, {}), bad)
+        self.assertTrue(P.chord_problems("F1+F3+X", {"a": "F1+F3"}))      # contains another dance's chord
+
+    def test_dance_entry_apply_and_pack_info(self):
+        from pmpipe import package as P, registry as REG
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            reg = t / "reg" / "newdance"; reg.mkdir(parents=True)
+            for f in REG.FILES:
+                shutil.copy2(SSB / f, reg / f)
+            from pmpipe.core import sha256, write_json
+            write_json(reg / "meta.json", dict(name="newdance", dance="n", run="r", iteration=1, grade="experimental", admitted=True, window_s=9.0, onnx_sha256=sha256(reg / "policy.onnx"),
+                                               params_sha256=sha256(reg / "policy_params.txt"), motion_sha256=sha256(reg / "motion.bin")))
+            os.environ["PM_REGISTRY"] = str(t / "reg")
+            try:
+                pk = t / "pkg"; (pk / "assets").mkdir(parents=True)
+                ents = [_entry("a")]
+                cfg, _ = P.render_config(ents, "pk"); (pk / "config.yaml").write_text(cfg)
+                shutil.copytree(SSB, pk / "assets/a")
+                r = P.dance_entry("newdance", apply_dir=pk)
+                self.assertEqual(r["load"], "F1+X"); self.assertTrue((pk / "assets/newdance/policy.onnx").is_file())
+                self.assertIn("name: newdance", (pk / "config.yaml").read_text())
+                with self.assertRaises(SystemExit):
+                    P.dance_entry("newdance", apply_dir=pk)                       # already there
+                with self.assertRaises(SystemExit):
+                    P.dance_entry("newdance", load="F1+F3", config=pk / "config.yaml")  # (name clash is reported first) / chord clash
+            finally:
+                os.environ.pop("PM_REGISTRY", None)
+        self.assertTrue(callable(P.pack_info))
+
+
 if __name__ == "__main__":
     unittest.main()

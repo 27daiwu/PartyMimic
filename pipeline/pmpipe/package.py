@@ -360,35 +360,273 @@ def timeline_check(dance_frames: int, fps: float, run_s: float, lead_in_s: float
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- build
+# ----------------------------------------------------------------------------------------------------------------------------- V2.5 size report, chord rules, pack-info
+SIZE_GROUPS = ("policy.onnx (per dance)", "policy_params.txt + motion.bin (per dance)", "ONNX Runtime aarch64 .so", "ONNX Runtime headers", "C++ sources + headers", "scripts + CMake + config.yaml", "docs / info files")
+
+
+def _size_group(rel: str) -> str:
+    rel = rel.replace("partymimic_cpp/", "", 1)
+    if rel.startswith("assets/"):
+        return SIZE_GROUPS[0] if rel.endswith("policy.onnx") else SIZE_GROUPS[1]
+    if rel.startswith("third_party/onnxruntime/lib"):
+        return SIZE_GROUPS[2]
+    if rel.startswith("third_party/"):
+        return SIZE_GROUPS[3]
+    if rel.startswith(("src/", "include/")):
+        return SIZE_GROUPS[4]
+    if rel.endswith(".sh") or rel in ("CMakeLists.txt", "config.yaml"):
+        return SIZE_GROUPS[5]
+    return SIZE_GROUPS[6]
+
+
+def size_table(items) -> dict:
+    """items = iterable of (relative path, raw bytes, deflate bytes). Exact per file-group table + the per-dance cost (3 model files) and the fixed cost (everything else)."""
+    g = {k: [0, 0, 0] for k in SIZE_GROUPS}
+    per: dict[str, list[int]] = {}
+    for rel, raw, zc in items:
+        rel = rel.replace("partymimic_cpp/", "", 1)
+        if rel.endswith("/"):
+            continue
+        k = g[_size_group(rel)]
+        k[0] += 1; k[1] += raw; k[2] += zc
+        if rel.startswith("assets/"):
+            d = per.setdefault(rel.split("/")[1], [0, 0, 0])
+            d[0] += 1; d[1] += raw; d[2] += zc
+    tot = [sum(v[i] for v in g.values()) for i in range(3)]
+    dances = {n: dict(files=v[0], raw=v[1], zip=v[2]) for n, v in per.items()}
+    fixed = dict(files=tot[0] - sum(v["files"] for v in dances.values()), raw=tot[1] - sum(v["raw"] for v in dances.values()), zip=tot[2] - sum(v["zip"] for v in dances.values()))
+    return dict(groups={k: dict(files=v[0], raw=v[1], zip=v[2]) for k, v in g.items()}, total=dict(files=tot[0], raw=tot[1], zip=tot[2]), per_dance=dances, fixed=fixed)
+
+
+def size_md(t: dict) -> str:
+    mb = lambda b: f"{b / 1e6:.2f}"
+    L = ["| 文件组 | 文件数 | 解压后 MB | zip 内 MB |", "|---|---:|---:|---:|"]
+    L += [f"| {k} | {v['files']} | {mb(v['raw'])} | {mb(v['zip'])} |" for k, v in t["groups"].items() if v["files"]]
+    L += [f"| **合计** | {t['total']['files']} | **{mb(t['total']['raw'])}** | **{mb(t['total']['zip'])}** |", ""]
+    L += [f"- 每多一个舞蹈 ≈ 其三件套大小（下表）；固定部分（ORT 库 + 源码 + 脚本 + 文档）解压 {mb(t['fixed']['raw'])} MB / zip {mb(t['fixed']['zip'])} MB。",
+          "- " + "；".join(f"`{n}` {mb(v['raw'])} MB（zip {mb(v['zip'])}）" for n, v in t["per_dance"].items()),
+          "- 体积主要由 fp32 的 policy.onnx 权重决定（每个约 35 MB，deflate 只能压到约 92%），不改变数值就无法再小；加舞蹈到已安装的机器人只需拷贝该舞蹈的 `assets/<名>/` + 改 YAML（`./partymimic.sh dance-entry`），不必重发整个包。"]
+    return "\n".join(L)
+
+
+def zip_size_table(zpath: Path) -> dict:
+    with zipfile.ZipFile(zpath) as zf:
+        return size_table((i.filename, i.file_size, i.compress_size) for i in zf.infolist() if not i.filename.endswith("/"))
+
+
+def stage_size_table(stage: Path, files: list[Path] | None = None) -> dict:
+    import zlib
+    items = []
+    for p in sorted(files or [q for q in stage.rglob("*") if q.is_file()]):
+        b = p.read_bytes()
+        items.append((str(p.relative_to(stage)), len(b), len(zlib.compress(b, 9)) if len(b) < (1 << 20) else int(len(b) * (0.923 if p.suffix == ".onnx" else 0.38))))
+    return size_table(items)
+
+
+CHORD_KEYS = ("R1", "L1", "START", "SELECT", "R2", "L2", "F1", "F3", "A", "B", "X", "Y", "UP", "RIGHT", "DOWN", "LEFT")
+
+
+def chord_problems(chord: str, others: dict[str, str], go: str = "L1+A") -> list[str]:
+    """Rules of config.yaml key bindings (same as the C++ validator): >= 2 known keys, no START, not L2+B together, no equal / containing / contained chord of another dance or of `go`."""
+    ks = chord.split("+")
+    bad = []
+    if len(ks) < 2:
+        bad.append("a load chord needs >= 2 keys")
+    if len(set(ks)) != len(ks):
+        bad.append("duplicate key in the chord")
+    for k in ks:
+        if k not in CHORD_KEYS:
+            bad.append(f"unknown key '{k}' (known: {' '.join(CHORD_KEYS)})")
+    if "START" in ks:
+        bad.append("START is reserved (double START = hand back)")
+    if "L2" in ks and "B" in ks:
+        bad.append("L2 and B together are reserved (emergency PASSIVE)")
+    for n, o in {**others, "<go>": go}.items():
+        oks = set(o.split("+"))
+        if set(ks) <= oks or oks <= set(ks):
+            bad.append(f"chord {chord} equals / contains / is contained in {o} ({'the go chord' if n == '<go>' else 'dance ' + n})")
+    return bad
+
+
+def _yaml_cfg(text: str) -> dict:
+    import yaml
+    return yaml.safe_load(text) or {}
+
+
+def dance_block(m: dict, chord: str) -> str:
+    n = m["name"]
+    return (f"  - name: {n}\n    load: {chord}\n    run_s: {m['window_s']:g}\n    onnx: assets/{n}/policy.onnx\n    params: assets/{n}/policy_params.txt\n    motion: assets/{n}/motion.bin\n"
+            f"    sha256:\n      onnx: {m['onnx_sha256']}\n      params: {m['params_sha256']}\n      motion: {m['motion_sha256']}\n")
+
+
+def dance_entry(name: str, load: str | None = None, config: Path | None = None, apply_dir: Path | None = None) -> dict:
+    """`./partymimic.sh dance-entry <registry-name> [--load CHORD] [--config config.yaml | --apply <unzipped package dir>]`: the YAML block (with sha256) + exact copy commands for adding
+    a registered model to an installed package WITHOUT recompiling. --apply edits an unzipped package directory on the PC (copies assets/<name>/, appends the block, raises runtime.max_run_s
+    when the new dance window needs it) and refuses on any conflict; the robot then only needs the changed files."""
+    m = REG.load(name)
+    cfgp = (Path(apply_dir) / "config.yaml") if apply_dir else (Path(config) if config else None)
+    cfg = _yaml_cfg(cfgp.read_text()) if cfgp else {}
+    ex = {d["name"]: d["load"] for d in cfg.get("dances", [])}
+    go = (cfg.get("keys") or {}).get("go", "L1+A")
+    if name in ex:
+        die(f"dance '{name}' is already in {cfgp}", 6)
+    if len(ex) >= 8:
+        die("at most 8 dances per config.yaml", 6)
+    if not load:
+        free = [c for c in CHORDS if not chord_problems(c, ex, go)]
+        if not free:
+            die("no free default load chord left: give --load KEY+KEY", 6)
+        load = free[0]
+    bad = chord_problems(load, ex, go)
+    if bad:
+        die(f"load chord {load}: " + "; ".join(bad), 6)
+    mx = float(((cfg.get("runtime") or {}).get("max_run_s", base_runtime_default("max_run_s"))))
+    need = max([float(m["window_s"])] + [float(d.get("run_s", 0)) for d in cfg.get("dances", [])])   # runtime.max_run_s must cover EVERY dance of the config
+    notes = []
+    if need > mx + 1e-9:
+        if need > _cpp_const("ABS_MAX_RUN_S") + 1e-9:
+            die(f"dance window {need:g} s exceeds the compile-time ceiling {_cpp_const('ABS_MAX_RUN_S'):g} s: it would be truncated (refused)", 6)
+        notes.append(f"runtime.max_run_s {mx:g} < window {need:g}: set `max_run_s: {need:g}` in the runtime section of config.yaml (<= 60)")
+    if cfg and cfg.get("dances"):  # robot-level parameters must be shared by every dance of one config.yaml (one guardian parameter set)
+        d0 = cfg["dances"][0]["params"]
+        base = (cfgp.parent / d0)
+        if base.is_file():
+            def robot_lines(t):
+                return [l for l in t.splitlines() if l.split(" ")[0] in ("joint_names", "kp", "kd", "pos_lo", "pos_hi", "vel_lim", "effort_lim")]
+            if robot_lines(base.read_text()) != robot_lines((Path(m["dir"]) / "policy_params.txt").read_text()):
+                die(f"'{name}' has different robot-level parameters (kp / kd / joint limits / velocity + effort limits) than {cfg['dances'][0]['name']}: all dances of one config.yaml must share them (the guardian holds the robot with ONE parameter set)", 6)
+    blk = dance_block(m, load)
+    cmds = [f"# 1) on the PC: the model files   ({m['dir']})",
+            f"scp -r {m['dir']}/policy.onnx {m['dir']}/policy_params.txt {m['dir']}/motion.bin   unitree@<robot-ip>:~/<package dir>/assets/{name}/      # create the directory first: ssh ... mkdir -p",
+            "# 2) on the robot: append the block below to the `dances:` list of config.yaml (before the line `modes:`)" + (f", and set runtime.max_run_s to {need:g}" if notes else ""),
+            "# 3) on the robot: verify (no compile), then restart the service", "./build/partymimic check", "./stop.sh && ./start.sh"]
+    out = dict(name=name, load=load, block=blk, commands=cmds, notes=notes, window_s=float(m["window_s"]), grade=m.get("grade"), admitted=m.get("admitted"))
+    if apply_dir:
+        d = Path(apply_dir)
+        dst = d / "assets" / name
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in REG.FILES:
+            shutil.copy2(Path(m["dir"]) / f, dst / f)
+        t = cfgp.read_text()
+        i = re.search(r"^modes:\s*$", t, re.M)
+        if not i:
+            die(f"{cfgp}: no `modes:` section found (not a package config.yaml)", 6)
+        t = t[:i.start()].rstrip("\n") + "\n" + blk + "\n" + t[i.start():]
+        if notes:
+            t = _set_runtime(t, "max_run_s", f"{need:g}")
+        cfgp.write_text(t)
+        out["applied"] = str(cfgp)
+    return out
+
+
+def pack_info(zpath: Path) -> dict:
+    """What is inside a package zip (no extraction): grade, dances / chords / windows / model sha256, exact size table, per-file hash check of config.yaml vs the model files."""
+    zpath = Path(zpath)
+    with zipfile.ZipFile(zpath) as zf:
+        names = set(zf.namelist())
+        cfg = _yaml_cfg(zf.read("partymimic_cpp/config.yaml").decode())
+        adm = json.loads(zf.read("partymimic_cpp/ADMISSION.json")) if "partymimic_cpp/ADMISSION.json" in names else {}
+        exp = zf.read("partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt").decode() if "partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt" in names else None
+        bad = []
+        for d in cfg.get("dances", []):
+            for k, f in (("onnx", "onnx"), ("params", "params"), ("motion", "motion")):
+                p = "partymimic_cpp/" + d[f]
+                if p not in names:
+                    bad.append(f"{d['name']}: {d[f]} missing")
+                elif hashlib.sha256(zf.read(p)).hexdigest() != d["sha256"][k]:
+                    bad.append(f"{d['name']}: {d[f]} sha256 differs from config.yaml")
+        unadm = "partymimic_cpp/UNADMITTED_DO_NOT_DEPLOY.txt" in names
+    return dict(zip=str(zpath), sha256=sha256(zpath), bytes=zpath.stat().st_size, package=cfg.get("package"), framework=cfg.get("framework"), grade=("UNADMITTED" if unadm else ("EXPERIMENTAL" if exp else "FORMAL")),
+                experimental_reasons=exp, dances=[dict(name=d["name"], load=d["load"], window_s=d["run_s"], onnx_sha256=d["sha256"]["onnx"]) for d in cfg.get("dances", [])], go=(cfg.get("keys") or {}).get("go"),
+                max_run_s=(cfg.get("runtime") or {}).get("max_run_s"), problems=bad, size=zip_size_table(zpath), built=adm.get("built"))
+
+
+def pack_info_text(i: dict) -> str:
+    L = [f"package   : {i['package']}  (framework {i['framework']})  grade {i['grade']}", f"zip       : {i['zip']}", f"            {i['bytes'] / 1e6:.2f} MB  sha256 {i['sha256']}",
+         f"go chord  : {i['go']}   runtime.max_run_s {i['max_run_s']}", "dances    :"]
+    L += [f"  {d['name']:<22s} load {d['load']:<8s} window {d['window_s']} s  onnx sha256 {d['onnx_sha256'][:12]}…" for d in i["dances"]]
+    if i["experimental_reasons"]:
+        L.append("EXPERIMENTAL: " + i["experimental_reasons"].splitlines()[0])
+    L.append("integrity : " + ("config.yaml sha256 == every model file: OK" if not i["problems"] else "PROBLEMS: " + "; ".join(i["problems"])))
+    L += ["", size_md(i["size"])]
+    return "\n".join(L)
+
+
 def _suffix(grade: str, admitted: bool) -> str:
     return ("" if admitted else "_UNADMITTED") + ("" if grade == "formal" else "_EXPERIMENTAL")
 
 
-def _notes(entries: list[dict], cfginfo: dict, dcfg: dict, rep: dict, grade: str, why: list[str], admitted: bool, rules: dict) -> tuple[str, str]:
+VOICE_ROWS = [("程序启动成功", "`./start.sh` 启动成功，服务开始监听（机器人不动）"), ("检查中", "按下某个舞蹈的加载键，开始实时准入检查（机器人不动）"), ("舞蹈准备就绪", "加载检查通过：READY，一直保持（无超时）直到执行键"),
+              ("开始舞蹈，请保持安全距离", "READY 时按执行键 L1+A：先播报，约 3 s 安全前导后才接管并开始动作（动作开始前的唯一提示）"), ("急停", "双击 START：任何阶段中断并交还 WalkRun（接管前什么都不发）"),
+              ("阻尼模式", "L2+B（≥ 0.1 s）：运行期紧急 PASSIVE（独立通道，原有行为）")]
+
+
+def voice_md() -> list[str]:
+    return ["| 语音 | 触发条件 |", "|---|---|"] + [f"| “{a}” | {b} |" for a, b in VOICE_ROWS] + ["", "- **只有这 6 句语音，舞蹈名不会被播报**；其余信息（检查失败原因、版本不一致、残留进程、异常退出、舞蹈名）只写日志：`logs/service.log`、`logs/latest/`、`./status.sh`。",
+            "- 怎么知道加载的是哪个舞蹈：① 加载键与舞蹈一一对应（`./start.sh --list` 打印按键表）；② `./status.sh` 的 `loaded dance` 行（最近一次加载键）；③ 日志 `logs/service.log` 的 `dance_selected` / `load chord … (dance …)`。"]
+
+
+def _notes(entries: list[dict], cfginfo: dict, dcfg: dict, rep: dict, grade: str, why: list[str], admitted: bool, rules: dict, pname: str = "<package>", size: dict | None = None) -> tuple[str, str]:
     chords = cfginfo["chords"]
     rows = "\n".join(f"| `{e['name']}` | `{chords[e['name']]}` | {e['dance_s']:.2f} s（窗口 {e['window_s']:g} s） | {e['grade']} | {'PASS' if e.get('admitted') else '**未准入**'} | `{e['onnx_sha256'][:12]}…` | {e['dance']}/{e['run']} it{e['iteration']} |" for e in entries)
     caps = cfginfo["caps"]
+    par = rep.get("python_replica_vs_cpp_max_abs") or {}
+    parx = "，".join(f"{k} {v:.1e}" for k, v in par.items() if isinstance(v, float)) or "-"
     info = [f"# PartyMimic 部署包（固定 C++ 模板 {framework_version()}，config.yaml 驱动）", "",
             f"- 生成 {now()}；部署配置 `{dcfg['name']}`；**包等级：{grade.upper()}**" + (f"（{'；'.join(why)}）" if why else ""),
             f"- **准入状态：{'离线准入 PASS（Sim2Sim / ONNX 一致性 / 评估均通过）——仅允许进入有保护的真机试验，尚无任何真机结论' if admitted else '❌ UNADMITTED：离线准入未通过，禁止上机，仅供离线检查'}**",
-            f"- 开发机 x86 模板构建 + check + selfcheck：{'PASS' if rep.get('passed') else ('跳过' if not rep.get('attempted') else 'FAIL')}；C++ 与 Python 复刻最大动作差：{rep.get('python_replica_vs_cpp_max_abs')}（机载 aarch64 的 `./build.sh` 会再跑一次 check + selfcheck）",
+            f"- 开发机 x86 模板构建 + check + selfcheck：{'PASS' if rep.get('passed') else ('跳过' if not rep.get('attempted') else 'FAIL')}；C++ 与 Python 复刻最大动作差：{parx}（机载 aarch64 的 `./build.sh` 会再跑一次 check + selfcheck）",
             f"- 最长舞蹈 {caps['dance_seconds']:.2f} s，窗口 {caps['dance_window_s']:g} s" + (f"；**config.yaml runtime.max_run_s 覆盖为 {caps['max_run_s']:g}**（框架默认 {caps['site_default_max_run_s']:g} s，编译期上限 {caps['compile_time_ceiling_s']:g} s）。" if caps["override"] else "。"), "",
             "## 舞蹈与按键（config.yaml）", "", "| 舞蹈 | 加载键 | 时长 | 等级 | 准入 | policy.onnx sha256 | 来源 |", "|---|---|---|---|---|---|---|", rows, "",
             "- **执行键 `L1+A`（所有舞蹈相同）**；双击 START = 交还 WalkRun、L2+B = 紧急 PASSIVE 为固定保护，不可配置。第一个舞蹈 = 默认（预热 runner），加载键保持 `F1+F3`。",
-            "- 加舞蹈：把模型三件套放进 `assets/<名>/`，在 `config.yaml` 的 `dances:` 追加一项（含三个 sha256），`./stop.sh && ./start.sh`；**不需要重新编译**。配置错误（sha256 不符 / 缺文件 / 按键冲突 / YAML 错）会拒绝启动并写明原因。",
-            "- 上机：`unzip … && cd partymimic_cpp && ./build.sh && ./start.sh`（`./start.sh --list` 看舞蹈与测试模式）。无任何人工授权 / 确认步骤。", "",
-            "## 模板规则（打包器强制）", ""] + [f"- {k}：{v}" for k, v in rules.items()]
-    qs = ["# 操作说明（简）", "",
-          "1. 解压到**全新目录**（旧版本先 `./stop.sh --stale`），机载电脑执行 `./build.sh`（自带 check + selfcheck，必须全 PASS）。",
-          "2. 机器人用原厂遥控器站稳在 WalkRun（FSM 802），吊带/急停在手。",
-          "3. `./start.sh`（直接启动，无任何确认；只监听，机器人不动；自动清理本框架的旧残留进程，清不掉则拒绝启动并说明原因）。",
-          "4. **加载键**（见下表）：加载 + 实时检查 → 语音“准备就绪”（一直保持，无超时；“检查失败”则不要继续，看 `logs/latest/`）。", "",
-          "| 舞蹈 | 加载键 |", "|---|---|"] + [f"| {e['name']} | `{chords[e['name']]}` |" for e in entries] + [
-          "", "5. **L1+A**：语音“开始执行”，约 0.5 s 后接管并播放已加载的舞蹈，结束语音“执行完成”并自动回 WalkRun。",
-          "6. **双击 START**：任何阶段中断并交还 WalkRun；**L2+B**（≥0.1 s）：紧急保护（Passive）。",
-          "7. 任何异常退出：程序自动请求 WalkRun 并保持运行；确认机器人已恢复 WalkRun、站稳后可直接再次加载键 → L1+A；仍倒地/不在 WalkRun 时加载会被拒绝（“检查失败”）。",
-          "8. 每次运行后看 `logs/latest/field_summary.txt` 与 `anomaly_summary.txt`；`./export_logs.sh` 打包全部日志拷回。", "",
-          "**离线结论，未上机**：Sim2Sim 全部通过只代表离线门槛；已知风险与等级见 PACKAGE_INFO.md。"]
+            "- 加舞蹈不需要重新编译：见 `QUICKSTART_操作说明.md` §7。配置错误（sha256 不符 / 缺文件 / 按键冲突 / YAML 错）会拒绝启动并写明原因。",
+            "- 上机步骤、遥控器操作、日志导出：`QUICKSTART_操作说明.md`。无任何人工授权 / 确认步骤。", ""]
+    if size:
+        info += ["## 包体积", "", size_md(size) + "（含本说明文档的估计值）", ""]
+    info += [f"模板规则检查（打包器强制）：{len(rules)} 项全部通过（明细见 ADMISSION.json 的 rules）。"]
+    ch = ["`" + chords[e["name"]] + "`" for e in entries]
+    tbl = ["| 舞蹈 | 加载键 | 窗口 |", "|---|---|---|"] + [f"| {e['name']} | `{chords[e['name']]}` | {e['window_s']:g} s |" for e in entries]
+    first = entries[0]["name"]
+    qs = [f"# 机载操作说明（ARM64，{pname}，{grade.upper()}）", "",
+          "> 离线结论（Sim2Sim / selfcheck 全部通过）**不是真机结论**；本程序不会替你切 FSM，机器人要先由原厂遥控器站稳在 WalkRun（FSM 802）。吊带 / 急停在手。无任何授权或确认步骤。", "",
+          "## 1. 拷贝与校验（PC → 机载电脑；IP / 用户名按实际，G1 PC2 常见 `192.168.123.164` / `unitree`）", "```bash",
+          f"# PC 上（zip 与同名 .sha256 一起）", f"scp {pname}.zip {pname}.zip.sha256 unitree@192.168.123.164:~/", "ssh unitree@192.168.123.164", "",
+          f"# 机载上", f"cd ~ && sha256sum -c {pname}.zip.sha256            # 必须输出 OK", "# 旧版本先停掉（在旧目录里）：  cd <旧目录> && ./stop.sh --stale",
+          f"rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q {pname}.zip -d ~/pm_new && cd ~/pm_new/partymimic_cpp     # 解压到全新目录，绝不覆盖旧目录", "```", "",
+          "## 2. 机载编译（原生 aarch64，离线，不连接机器人；约 1–3 分钟）", "```bash",
+          "./build.sh --jobs 4        # 自带 check（config.yaml + 每个模型 sha256）+ selfcheck，必须全 PASS；失败就不要上机，把屏幕输出和 build.make.log 发回", "```",
+          "- 需要：g++ ≥ 7、cmake ≥ 3.16、make、sha256sum；Eigen3 头文件（`/usr/include/eigen3`）；Unitree SDK2（`/usr/local/lib/libunitree_sdk2.a` 或 `/opt/unitree_robotics/lib`）+ CycloneDDS（`libddsc` / `libddscxx`，在 `/usr/local`）；ONNX Runtime 优先用系统自带，否则用包内 `third_party/onnxruntime`（aarch64，1.22.0）。",
+          "- 缺库时 build.sh 直接说明缺什么；`ldd` 报 `not found` 时先 `export LD_LIBRARY_PATH=/home/unitree/wbc_install/libs:$LD_LIBRARY_PATH`。编译日志：`build.cmake.log` / `build.make.log`。", "",
+          "## 3. 启动 / 查看 / 停止", "```bash",
+          "./start.sh                 # 直接启动（只监听，机器人不动；自动谨慎清理本框架的旧残留进程，清不掉则拒绝启动并说明原因）",
+          "./start.sh --list         # 列出本包的舞蹈（加载键 / 窗口）与测试模式", "./status.sh                # 一屏状态（服务、模式、guardian、上次运行结果）", "./build/partymimic check  # 重新校验 config.yaml 与全部模型 sha256（可随时执行，不碰机器人）",
+          "./stop.sh                 # 停服务（运行中立即交还 WalkRun）", "./stop.sh --estop         # 同时锁存软件急停（PASSIVE）；之后 ./ack.sh 清除", "./stop.sh --stale         # 另外清理本框架的其它残留进程", "```", "",
+          "## 4. 首次上机的安全测试顺序（每种模式独立，任意顺序均可；建议由轻到重）", "```bash",
+          "./start.sh --mode check    # 只读检查：永不武装，不下发电机指令。遥控器 加载键 → 语音“检查中”→“舞蹈准备就绪”",
+          "./stop.sh && ./start.sh --mode hold    # 接管后保持舞蹈第 0 帧 3 s 再交还 WalkRun（真机 3/3 有证据的最小动作）",
+          "./stop.sh && ./start.sh --mode exit    # 保持第 0 帧最长 8 s；运动中双击 START 验证退出 → WalkRun 恢复",
+          "./stop.sh && ./start.sh --mode clip2   # （可选）播放舞蹈前 2 s；clip4 = 前 4 s",
+          "./stop.sh && ./start.sh                # 默认 = 完整舞蹈（dance）", "```", "",
+          "## 5. 遥控器操作（与既有版本完全一致）", "", *tbl, "",
+          "| 操作 | 作用 |", "|---|---|",
+          f"| 加载键（上表；默认舞蹈 {chords[first]}） | 加载该舞蹈并做实时准入检查（机器人不动）；通过后一直保持 READY（无超时）。换另一舞蹈的加载键会换掉预热 runner（冷启动，慢约 1–3 s）。检查失败（只写日志，无语音）则不要继续，看 `logs/latest/` 与 `logs/service.log` |",
+          "| **L1+A**（执行键） | 仅 READY 时：语音“开始舞蹈，请保持安全距离”，约 3 s 安全前导后接管并播放已加载的舞蹈，结束后自动回 WalkRun |",
+          "| **双击 START** | 任何阶段中断并交还 WalkRun（接管前什么都不发）；语音“急停” |", "| **L2+B**（≥ 0.1 s） | 运行期紧急保护（Passive，独立通道）；语音“阻尼模式” |",
+          "| 异常 / 失稳 | 自动请求 WalkRun 并确认；服务回到 IDLE，站稳后可再次 加载键 → L1+A；倒地 / 不在 WalkRun 时加载会被拒绝（只写日志） |", "",
+          "### 语音 ↔ 触发条件", "", *voice_md(), "",
+          "## 6. 日志导出与回传", "```bash",
+          "./export_logs.sh            # → export/partymimic_logs_<主机>_<时间>.tar.gz（+ .sha256）；--light 不含大的二进制流（obs.bin / state_stream.bin）",
+          "# PC 上取回：", "scp unitree@192.168.123.164:~/pm_new/partymimic_cpp/export/partymimic_logs_*.tar.gz .", "```",
+          "- 请发回：整个 tar.gz（默认完整版，回放 / Sim2Sim 初态需要）、操作时的现象备注（按了什么键、语音、机器人表现）、`./build.sh` 的屏幕输出（如有失败）。",
+          "- 每次运行后先看 `logs/latest/field_summary.txt` 与 `anomaly_summary.txt`。PC 上分析：`./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。", "",
+          "## 7. 加舞蹈（不用重新编译）", "```bash",
+          "# PC 上（模型已 ./partymimic.sh register 登记）：打印 YAML 块（含 sha256）+ 拷贝命令，并检查按键冲突 / 窗口是否需要抬高 max_run_s / 与现有舞蹈的机器人级参数是否一致",
+          "./partymimic.sh dance-entry <登记名> [--load F3+X] [--config <机载 config.yaml 的拷贝>]",
+          "# 或直接改解压好的包目录（拷贝 assets/<名>/、追加 YAML 块、必要时抬高 max_run_s），再把整个目录 / 变动文件 scp 过去：",
+          "./partymimic.sh dance-entry <登记名> --apply <包目录>",
+          "# 机载上：", "./build/partymimic check      # 校验（不编译）", "./stop.sh && ./start.sh", "```",
+          "- 同一个 config.yaml 的所有舞蹈必须共用 kp / kd / 关节限位 / 力矩速度上限（guardian 只用一份参数）；不一致、按键冲突、缺文件、sha256 不符、YAML 错误都会让服务**拒绝启动**并写明原因。服务运行中改 config.yaml 会被拒绝加载（日志记录“版本不一致”，无语音），需重启服务。", "",
+          f"**离线结论，未上机**：已知风险与等级见 `PACKAGE_INFO.md`。本包等级 {grade.upper()}" + (f"：{'；'.join(why)}" if why else "。")]
     return "\n".join(info) + "\n", "\n".join(qs) + "\n"
 
 
@@ -436,8 +674,10 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
                 built=now(), admitted_offline=admitted, unadmitted_override=bool(allow_unadmitted and not admitted), run_caps=cfginfo["caps"], rules=rules, cpp_dev_selfcheck=rep,
                 real_robot_status="NOT TESTED ON THE ROBOT. This package never connects to a robot by itself; ./start.sh only listens, the robot moves only after the load chord (checks) and L1+A on the remote (no authorisation or confirmation step; see PACKAGE_INFO.md).")
     info.update(extra and {k: v for k, v in extra.items() if k != "chords"} or {})
+    sz = stage_size_table(stage)
+    info["size_table"] = sz
     write_json(stage / "ADMISSION.json", info)
-    pk, qs = _notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules)
+    pk, qs = _notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules, pname, sz)
     (stage / "PACKAGE_INFO.md").write_text(pk)
     (stage / "QUICKSTART_操作说明.md").write_text(qs)
     if not admitted:
@@ -469,7 +709,9 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
     (out_dir / f"{pname}.zip.sha256").write_text(f"{sha256(zpath)}  {zpath.name}\n")
     out = dict(zip=str(zpath), sha256=sha256(zpath), size=zpath.stat().st_size, deploy_cfg=dcfg["name"], zip_identity=zident, stage=str(stage), admitted=admitted, selfcheck=rep.get("passed"), zip_permissions=zperm,
                grade=grade, dances=[e["name"] for e in entries])
-    log("package built", **{k: v for k, v in out.items() if k != "zip_permissions"})
+    out["size_table"] = zip_size_table(zpath)
+    log("package built", **{k: v for k, v in out.items() if k not in ("zip_permissions", "size_table")})
+    (out_dir / f"{pname}.size.md").write_text(size_md(out["size_table"]) + "\n")
     return dict(out, info=info)
 
 

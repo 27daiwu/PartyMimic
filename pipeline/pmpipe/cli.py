@@ -432,7 +432,28 @@ def cmd_bundle(a):
     from .package import bundle
     dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
     out = bundle(a.names, dcfg, out_dir=Path(a.out) if a.out else None, pname=a.pkg_name, experimental=a.experimental, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None)
+    from .package import size_md
     print(f"[pm] bundle grade: {out['grade'].upper()}  dances: {', '.join(out['dances'])}\n[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
+    print("[pm] package size (exact):\n" + size_md(out["size_table"]))
+
+
+def cmd_dance_entry(a):
+    """V2.5: YAML block (+ sha256) and copy commands to add a REGISTERED model to an installed package without recompiling; --apply edits an unzipped package directory on the PC."""
+    from .package import dance_entry
+    r = dance_entry(a.name, load=a.load, config=Path(a.config) if a.config else None, apply_dir=Path(a.apply) if a.apply else None)
+    print(f"# dance '{r['name']}'  load chord {r['load']}  window {r['window_s']:g} s  grade {r['grade']}  admitted={r['admitted']}")
+    for n in r["notes"]:
+        print("# NOTE:", n)
+    print("# ---- append to the `dances:` list of config.yaml (before `modes:`) ----\n" + r["block"] + "# ---- commands ----\n" + "\n".join(r["commands"]))
+    if r.get("applied"):
+        print(f"# APPLIED to {r['applied']} (assets/{r['name']}/ copied, YAML block appended): copy the package directory to the robot, then ./build/partymimic check && ./stop.sh && ./start.sh")
+
+
+def cmd_pack_info(a):
+    from .package import pack_info, pack_info_text
+    i = pack_info(Path(a.zip))
+    print(json.dumps(i, indent=1, ensure_ascii=False) if a.json else pack_info_text(i))
+    sys.exit(1 if i["problems"] else 0)
 
 
 def cmd_models(a):
@@ -1029,6 +1050,9 @@ def build_parser():
     s = add("export", cmd_export, "导出选定 checkpoint 的 ONNX + 一致性校验 + 部署资产"); s.add_argument("--it", type=int, default=None); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录)")
     s.add_argument("--procs", type=int, default=16); s.add_argument("--n", type=int, default=None, help="Sim2Sim 采样初态数（默认取评估配置 sim2sim.n=14）；每工况总初态 = n + 10 个真机站姿"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
+    s = sub.add_parser("dance-entry", help="V2.5：登记模型 -> 机载 config.yaml 的 YAML 块（含 sha256）+ 拷贝命令；--apply <解压的包目录> 直接改包目录（不重新编译）"); s.add_argument("name")
+    s.add_argument("--load", default=None, help="加载键，如 F3+X（默认取第一个不冲突的）"); s.add_argument("--config", default=None, help="现有 config.yaml（检查按键冲突 / max_run_s / 机器人级参数一致）"); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)
+    s = sub.add_parser("pack-info", help="V2.5：不解压查看部署包 zip（等级 / 舞蹈 / 按键 / sha256 校验 / 精确体积表）"); s.add_argument("zip"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_pack_info)
     s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v4（V2.3 固定模板 + config.yaml）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
     s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（results/_registry/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
     s.add_argument("--force", action="store_true"); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--deploy-cfg", default=None)

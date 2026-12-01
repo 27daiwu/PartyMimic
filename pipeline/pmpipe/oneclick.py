@@ -346,6 +346,15 @@ def cmd_repack(a):
     sys.exit(call_pm(Logger(d.dir / "logs" / "oneclick.log"), *args))
 
 
+def cmd_dance_entry(a):
+    args = ["dance-entry", a.name] + (["--load", a.load] if a.load else []) + (["--config", a.config] if a.config else []) + (["--apply", a.apply] if a.apply else [])
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), *args))
+
+
+def cmd_pack_info(a):
+    sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "pack-info", a.zip, *(["--json"] if a.json else [])))
+
+
 def cmd_models(a):
     sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "models"))
 
@@ -418,6 +427,9 @@ def build_parser():
     s = sub.add_parser("bundle", help="已登记模型 -> 一个多舞蹈部署包（name 或 name:F1+X；第一个=默认 F1+F3）；加舞蹈无需重编译"); s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None)
     s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.set_defaults(fn=cmd_bundle)
     sub.add_parser("models", help="列出模型注册表").set_defaults(fn=cmd_models)
+    s = sub.add_parser("dance-entry", help="已登记模型 -> 机载 config.yaml 的 YAML 块（含 sha256）+ 拷贝命令；--apply <解压的包目录> 直接改包目录，不重新编译"); s.add_argument("name"); s.add_argument("--load", default=None)
+    s.add_argument("--config", default=None); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)
+    s = sub.add_parser("pack-info", help="不解压查看部署包 zip：等级 / 舞蹈 / 按键 / sha256 校验 / 精确体积表"); s.add_argument("zip"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_pack_info)
     s = sub.add_parser("stop", help="暂停（停训并保留 last.pt；恢复 = 重新执行原命令）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.set_defaults(fn=cmd_stop)
     s = sub.add_parser("logs", help="查看日志（默认流水线日志；-f 跟随）"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.add_argument("-f", "--follow", action="store_true")
     s.add_argument("--which", choices=["pipeline", "train", "train_csv", "post", "package"], default="pipeline"); s.add_argument("-n", "--lines", type=int, default=40); s.set_defaults(fn=cmd_logs)
@@ -430,7 +442,7 @@ def build_parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "stop", "logs", "validate", "postprocess", "repack", "-h", "--help"):
+    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "stop", "logs", "validate", "postprocess", "repack", "dance-entry", "pack-info", "-h", "--help"):
         argv = ["run", *argv]
     if argv and argv[0] == "postprocess":   # pass everything (incl. leading options) straight to `./pm postprocess`
         sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "postprocess", *argv[1:]))
