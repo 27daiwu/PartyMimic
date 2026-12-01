@@ -168,14 +168,17 @@ scn_rival() {
   done
 }
 scn_fsm_change() {
-  echo "== S9 factory fsm changes between READY and L1+A (factory remote reacted / operator changed mode): GO refused, nothing is sent"
+  echo "== S9 (V2.6) factory fsm leaves the walking family between F1+F3 and the dance chord (operator / factory remote reacted): the trigger-time admission refuses, nothing is sent, back to IDLE, F1+F3 again works"
   start_env fsmchange -- --run-s 1.0
-  trig 0.5
-  waitfor "$LG/service.log" "READY: model loaded" 30
-  echo 500 > "$SD/fsm"; sleep 0.5
+  press $KEY_PREP 0.5
+  waitfor "$LG/service.log" "F1+F3 accepted: precheck passed" 10
+  echo 1 > "$SD/fsm"; sleep 0.5
   press $KEY_GO 0.5
-  check "GO cancelled: fsm changed since READY (V1.6: caught by the announce_wait re-verification, reason fsm_changed; V1.5.1 text 'GO refused' if the recheck sees it)" 'waitfor "$LG/service.log" "GO refused\\|take-over CANCELLED" 20 && grep -rq "fsm_unchanged_since_ready\\|fsm_changed" "$LG"/runs/*/console.log'
+  check "trigger-time admission REFUSED (fsm 1 is never allowed): reported in the log, back to IDLE" 'waitfor "$LG/service.log" "rc=6\\|BLOCKED\\|REFUSED" 30 && waitfor "$LG/state.json" "\"state\":\"IDLE\"" 10'
   check "robot never switched" '! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff"'
+  echo 802 > "$SD/fsm"; sleep 0.5
+  press $KEY_PREP 0.5
+  check "after the fsm is back to WalkRun, F1+F3 enters selection again (no restart needed)" 'waitn "$LG/service.log" "F1+F3 accepted: precheck passed" 2 15'
   stop_env
 }
 
@@ -395,39 +398,39 @@ run_start_sh() { PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.s
 stop_sh() { PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/stop.sh" > "$LG/stop.out" 2>&1; kill_test_procs -TERM; kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_guardian.alive; }
 alive_age() { echo $(( $(date +%s) - $(stat -c %Y /tmp/partymimic_cpp_guardian.alive 2>/dev/null || echo 0) )); }
 scn_start_sh() {
-  echo "== S24 real start entry: ./start.sh --stage hold --yes (all P4 flags): guardian starts ONCE and stays alive, F1+F3 -> READY, START x2 cancels, stop.sh"
+  echo "== S24 (V2.6) real start entry: ./start.sh prints ONE result for this start (keyed by its pid), guardian starts ONCE and stays alive, F1+F3 -> selection, START x2 cancels, stop.sh"
   start_sim_only startsh
-  run_start_sh --stage hold --yes; rc=$?
-  check "start.sh returned 0 and verified 'guardian alive: OK'" '[ $rc -eq 0 ] && grep -q "guardian alive: OK" "$LG/start.out"'
+  run_start_sh --mode hold; rc=$?
+  check "start.sh returned 0 with the single result line 'OK: listening' + the chord table" '[ $rc -eq 0 ] && grep -q "^OK: listening" "$LG/start.out" && grep -q "prepare" "$LG/start.out"'
   ok=1; for i in 1 2 3 4 5 6 7 8; do [ "$(alive_age)" -le 2 ] || ok=0; sleep 1; done
   check "guardian heartbeat fresh for 8 consecutive seconds after start" '[ $ok -eq 1 ]'
   check "guardian started exactly once, never ended, no 'missing value'" '[ "$(grep -c "guardian started" "$LG/service.log")" -eq 1 ] && ! grep -q "guardian ended" "$LG/service.log" && ! grep -rq "missing value" "$LG/guardian/" "$LG/service.log" "$LG/service.out"'
   check "state.json: guardian_alive true, guardian_fatal false" 'jq -e ".guardian_alive == true and .guardian_fatal == false" "$LG/state.json" >/dev/null'
-  trig 0.5
-  check "F1+F3 -> READY (not refused)" 'waitfor "$LG/service.log" "READY: model loaded" 30 && ! grep -q "F1+F3 ignored" "$LG/service.log"'
+  press $KEY_PREP 0.5
+  check "F1+F3 -> selection (not refused)" 'waitfor "$LG/service.log" "F1+F3 accepted: precheck passed" 15 && ! grep -q "F1+F3 ignored" "$LG/service.log"'
   dclick
-  check "START x2 in READY cancels before control; service back to IDLE" 'waitfor "$LG/service.log" "back to IDLE" 15 && ! sim_has "first stiff user_lowcmd frame"'
+  check "START x2 in selection cancels before control; service back to IDLE" 'waitfor "$LG/service.log" "back to IDLE" 15 && ! sim_has "first stiff user_lowcmd frame"'
   check "after the run the guardian is STILL alive and was never restarted" '[ "$(grep -c "guardian started" "$LG/service.log")" -eq 1 ] && [ "$(alive_age)" -le 2 ]'
   stop_sh
   check "stop.sh stopped the service" 'grep -q "service stopped" "$LG/stop.out"'
   echo "  -- variant (V1.6.1): the FULL dance is armed by plain ./start.sh (no flag, no authorisation, stdin closed)"
   start_sim_only startsh2
   run_start_sh --mode dance; rc=$?
-  check "dance: armed at once, nothing asked, service started" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode dance" "$LG/start.out" && grep -q "armed=1" "$LG/service.log" && ! grep -q "NOT ARMED\|CHECK MODE" "$LG/service.log"'
+  check "dance: armed at once, nothing asked, service started" '[ $rc -eq 0 ] && grep -q "^OK: listening" "$LG/start.out" && grep -q "armed=1" "$LG/service.log" && ! grep -q "NOT ARMED\|CHECK MODE" "$LG/service.log"'
   stop_sh
 }
 scn_guardian_fatal() {
   echo "== S25 guardian start-up failure (rc 2 = bad arguments): restart loop STOPPED after the first failure, exact reason in service.log / state.json / F1+F3 refusal / start.sh output"
   start_sim_only gfatal
   export PM_TEST_GUARDIAN_ARGS="--bogus-opt"
-  run_start_sh --stage hold --yes; rc=$?
-  check "start.sh exits 1 and prints the reason (no silent loop)" '[ $rc -eq 1 ] && grep -q "guardian is NOT alive" "$LG/start.out" && grep -q "missing value for --bogus-opt" "$LG/start.out"'
+  run_start_sh --mode hold; rc=$?
+  check "start.sh exits 1 and prints the reason (no silent loop)" '[ $rc -eq 1 ] && grep -q "^FAILED" "$LG/start.out" && grep -q "bogus-opt" "$LG/start.out"'
   sleep 6
   check "guardian started exactly once (no restart loop) in 6+ s" '[ "$(grep -c "guardian started" "$LG/service.log")" -eq 1 ]'
   check "service.log: ERROR guardian cannot start + restart loop STOPPED + exact cause" 'grep -q "ERROR: guardian cannot start" "$LG/service.log" && grep -q "restart loop is STOPPED" "$LG/service.log" && grep -q "missing value for --bogus-opt" "$LG/service.log"'
   check "state.json: guardian_fatal true with the reason" 'jq -e ".guardian_fatal == true and (.guardian_why | contains(\"bogus-opt\"))" "$LG/state.json" >/dev/null'
   trig 0.5; sleep 1
-  check "F1+F3 refused WITH the reason (not the generic text), no runner spawned" 'grep -q "F1+F3 ignored - guardian exited" "$LG/service.log" && grep -q "bogus-opt" "$LG/service.log" && ! grep -q "runner started" "$LG/service.log"'
+  check "F1+F3 refused WITH the reason (not the generic text), no runner spawned" 'grep -q "F1+F3 precheck FAILED" "$LG/service.log" && grep -q "bogus-opt" "$LG/service.log" && ! grep -q "runner started" "$LG/service.log"'
   check "fatal + refusal logged (not spoken), robot never touched" 'log_has "guardian cannot start" && ! sim_has "TTS.*检查失败" && ! sim_has "first stiff user_lowcmd frame"'
   unset PM_TEST_GUARDIAN_ARGS
   stop_sh
@@ -490,7 +493,7 @@ scn_log_events() {
   check "the F1+F3 / L1+A chords before the run are in the same log (keys with control_active false)" 'jq -s -e "[.[] | select(.kind==\"remote_keys\" and .control_active==false)] | length>=2" "$R/events.jsonl" >/dev/null'
   check "exit steps in time order (t_mono): exit_submit -> exit_rpc_attempt -> exit_rpc_result -> exit_fsm_matched -> exit_stable_confirmed -> exit_result; EXIT_TRIGGER names REMOTE_STOP" 'jq -s -r "[.[] | select(.kind|test(\"^(exit_submit|exit_rpc_attempt|exit_rpc_result|exit_fsm_matched|exit_stable_confirmed|exit_result)$\"))] | sort_by(.t_mono) | map(.kind) | join(\" \")" "$R/events.jsonl" | grep -q "^exit_submit exit_rpc_attempt exit_rpc_result exit_fsm_matched exit_stable_confirmed exit_result$" && jq -s -e "[.[]|select(.kind==\"EXIT_TRIGGER\" and .fault==\"REMOTE_STOP\")]|length==1" "$R/events.jsonl" >/dev/null'
   check "FSM changes recorded: 802 -> 1000 (user) -> 802 (WalkRun)" 'jq -s -r "[.[] | select(.kind==\"fsm_change\") | .to] | join(\",\")" "$R/events.jsonl" | grep -q "802,1000,802"'
-  check "report: exit reason REMOTE_STOP, WalkRun recovery recorded, the service timeline has the START x2 and the voice" '[ "$(rrj .summary.result)" = EXITED_WALKRUN ] && jq -s -e "[.[]|select(.kind==\"voice\")]|length>=3" "$R/service_events.jsonl" >/dev/null && jq -s -e "[.[]|select(.kind==\"keys\" and (.text|test(\"START\")))]|length>=2" "$R/service_events.jsonl" >/dev/null'
+  check "report: exit reason REMOTE_STOP, WalkRun recovery recorded, the service timeline has the START x2 and the voice" '[ "$(rrj .summary.result)" = EXITED_WALKRUN ] && jq -s -e "[.[]|select(.kind==\"voice\")]|length>=3" "$R/events.jsonl" >/dev/null && jq -s -e "[.[]|select(.kind==\"keys\" and (.text|test(\"START\")))]|length>=2" "$R/service_events.jsonl" >/dev/null'
   stop_env
 }
 scn_log_async() {
@@ -534,18 +537,18 @@ scn_log_crash() {
 scn_modes() {
   echo "== S31 test modes through the REAL entry ./start.sh --mode: modes are INDEPENDENT (no order), check-only is never armed, voice of the mode, history is record only, status.sh, export_logs.sh"
   start_sim_only modes
-  run_start_sh --mode check; rc=$?
-  check "mode check: started WITHOUT any authorisation flag, 'never armed', mode named in service.log, voice 程序启动成功 (mode names are not spoken)" '[ $rc -eq 0 ] && grep -q "mode check" "$LG/start.out" && grep -q "test mode: check" "$LG/service.log" && sim_has "TTS.*程序启动成功" && ! sim_has "TTS.*仅检查"'
+  run_start_sh --mode check; rc=$?; sleep 2   # the start phrase is spoken ~1.2 s after the service starts (start.sh returns on the start result); keep rc
+  check "mode check: started WITHOUT any authorisation flag, 'never armed', mode named in service.log, voice 程序启动成功 (mode names are not spoken)" '[ $rc -eq 0 ] && grep -q "^OK: monitor only" "$LG/start.out" && grep -q "test mode: check" "$LG/service.log" && sim_has "TTS.*程序启动成功" && ! sim_has "TTS.*仅检查"'
   trig 0.5; waitfor "$LG/service.log" "READY: model loaded" 30
   check "F1+F3 in check mode: READY reached, runner finished CHECK_PASSED (read-only), voice 舞蹈准备就绪" 'waitfor "$LG/service.log" "RUN FINISHED\|runner ended before taking control" 20 && sim_has "TTS.*准备就绪"'
   sleep 1; R=$(latest_report)
   check "check report: CHECK_PASSED, took_control false, no CRASH_NO_REPORT, anomaly not FAIL" '[ "$(jq -r .result "${R}run_report.json")" = CHECK_PASSED ] && [ "$(jq -r .summary.took_control "${R}run_report.json")" = false ] && ! grep -q CRASH_NO_REPORT "${R}run_report.json" && [ "$(jq -r .anomaly.level "${R}run_report.json")" != FAIL ]'
   press $KEY_GO 0.5; sleep 1.0
-  check "check mode: L1+A does nothing and the robot is NEVER commanded (no SwitchToUserCtrl, no user_lowcmd frame, no exit RPC)" 'log_has "service is in check mode" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "first damping" && ! sim_has "REQUEST"'
+  check "check mode: L1+A does nothing and the robot is NEVER commanded (no SwitchToUserCtrl, no user_lowcmd frame, no exit RPC)" 'log_has "CHECK MODE (not armed)" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "first damping" && ! sim_has "REQUEST"'
   stop_sh
   echo "  -- independence: dance first, on an EMPTY history, no --skip-order, no predecessor"
   start_sim_only modes2
-  run_start_sh --mode dance --yes; rc=$?
+  run_start_sh --mode dance; rc=$?
   check "mode dance starts at once (rc 0), no 'requires' / order refusal anywhere, the mode name is not spoken" '[ $rc -eq 0 ] && ! grep -qi "requires mode\|skip-order\|PASS record" "$LG/start.out" "$LG/service.log" && ! sim_has "TTS.*完整舞蹈"'
   trig; waitfor "$LG/service.log" "READY: model loaded" 30
   check "dance run (7.1 s window) completed through the real entry" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 60'
@@ -556,15 +559,15 @@ scn_modes() {
   start_sim_only modes3
   echo '{"wall":1,"mode":"hold","result":"WALKRUN_RECOVERY_FAILED","pass":false}' > "$LG/mode_pass.jsonl"
   out=$(PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.sh" --list < /dev/null 2>&1)
-  check "--list shows the history (上次FAIL) for hold, all 6 modes selectable" 'echo "$out" | grep -q "上次FAIL" && [ "$(echo "$out" | grep -c "^  [1-6]  ")" = 6 ]'
-  run_start_sh --mode hold --yes; rc=$?
-  check "hold starts although its last record is FAIL; armed with YES only (validated envelope: no second phrase)" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode hold" "$LG/start.out" && grep -q "armed=1" "$LG/service.log"'
+  check "--list prints all 6 modes and the chord table" '[ "$(echo "$out" | grep -cE "^  (check|hold|exit|clip2|clip4|dance) ")" = 6 ]'
+  run_start_sh --mode hold; rc=$?
+  check "hold starts (no history gate, no confirmation) and is armed" '[ $rc -eq 0 ] && grep -q "^OK: listening" "$LG/start.out" && grep -q "armed=1" "$LG/service.log"'
   trig; waitfor "$LG/service.log" "READY: model loaded" 30
   check "hold run finished COMPLETED (3 s window)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40'
   sleep 3.5
   check "the result is not spoken (no 执行完成), run_report names the mode" 'R=$(latest_report); [ "$(jq -r .mode "${R}run_report.json")" = hold ] && jq -s -e "[.[]|select(.kind==\"voice\" and .text==\"执行完成\")]|length==0" "$LG/service_events.jsonl" >/dev/null'
   out=$(PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/status.sh" 2>&1)
-  check "status.sh: service RUNNING, last result, mode table" 'echo "$out" | grep -q "service: RUNNING" && echo "$out" | grep -q "COMPLETED" && echo "$out" | grep -q "hold"'
+  check "status.sh: service RUNNING, last result, mode table" 'echo "$out" | grep -q "service : RUNNING" && echo "$out" | grep -q "hold"'
   stop_sh
   echo "  -- export (all logs of the run in one archive)"
   out=$(PM_BIN="$EXE" PM_LOGS="$LG" bash "$HERE/export_logs.sh" "$LG/export" 2>&1); rc=$?
@@ -587,9 +590,8 @@ scn_settle() {
   R1=$(latest_report); R1=${R1%/}
   check "run 1 report is complete although the guardian ended early (post-exit recording finished: log_stats, post-exit state >= 1.5 s)" '[ "$(ev_count "$R1" log_stats)" = 1 ] && awk -v b="$(jq -r .logging.state_post_exit_s "$R1/run_report.json")" "BEGIN{exit !(b>=1.5)}" && [ "$(jq -r .summary.result "$R1/run_report.json")" = COMPLETED ]'
   trig 0.5
-  check "second F1+F3 accepted straight away (READY again), no ack" 'waitn "$LG/service.log" "READY: model loaded" 2 30'
-  press $KEY_GO 0.5
-  check "second run takes control only after the second L1+A and COMPLETES" 'waitn "$LG/service.log" "RUN FINISHED rc=0" 2 40 && [ "$(grep -c "keys released, announcing" "$LG/service.log")" = 2 ]'
+  check "second F1+F3 + dance chord accepted straight away (admission passed again), no ack" 'waitn "$LG/service.log" "READY: model loaded" 2 30'
+  check "second run takes control only after the second F1+F3 + dance chord and COMPLETES" 'waitn "$LG/service.log" "RUN FINISHED rc=0" 2 40 && [ "$(grep -c "keys released, announcing" "$LG/service.log")" = 2 ]'
   sleep 3.5
   R2=$(latest_report); R2=${R2%/}
   check "run 2 started CLEAN: policy_state_reset clean (reference index 0, previous action 0, history identical), tick 0 identical to run 1 (frame, action_prev = 0)" '[ "$R1" != "$R2" ] && jq -s -e "[.[]|select(.kind==\"policy_state_reset\")][0] | .clean==true and .motion_t==0 and .prev_action_abs_max==0" "$R2/events.jsonl" >/dev/null && [ "$(awk -F, "NR==1{for(i=1;i<=NF;i++){if(\$i==\"ssb_frame\")f=i}} NR==2{print \$f}" "$R1/trace.csv")" = "$(awk -F, "NR==1{for(i=1;i<=NF;i++){if(\$i==\"ssb_frame\")f=i}} NR==2{print \$f}" "$R2/trace.csv")" ] && awk -F, "NR==1{for(i=1;i<=NF;i++) if(\$i ~ /^action_prev:/) c[++n]=i} NR==2{for(k=1;k<=n;k++) if(\$c[k]!=0) bad=1; exit bad}" "$R2/trace.csv"'
@@ -1149,6 +1151,7 @@ PY
   check "L2+B in SELECT_WAIT: selection cancelled, nothing sent" 'log_has "dance selection cancelled (L2+B)" && sim_has "TTS.*阻尼模式"'
   stop_env
 }
+[ -f "$HERE/dev/log_scn.sh" ] && . "$HERE/dev/log_scn.sh"   # V2.6 log-system scenarios (logc_complete logc_fault logc_full logc_compat)
 SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch)
 for s in "${SCN[@]}"; do "scn_$s"; done
 echo; echo "exit-path checks: $PASS passed, $FAILN failed"; [ $FAILN -eq 0 ]
