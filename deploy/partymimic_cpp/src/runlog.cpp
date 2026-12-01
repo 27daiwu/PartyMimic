@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <exception>
 #include <map>
 
@@ -372,6 +373,61 @@ std::string RunStats::timing_json() const {
   return s;
 }
 
+
+// ------------------------------------------------------------------ V2.6 compact trace + fault snapshot (writer-thread side)
+namespace {
+struct Derived { double trk_ref = 0, trk_cmd = std::nan(""), grav = 0, tau = std::nan(""), tau_cmd = std::nan(""); int sat = -1; };
+Derived derive(const TickRec& r, const std::vector<double>* effort) {  // same formulas as the V2.5 trace columns (trace_csv_row), kept apart so that the full trace stays byte-identical
+  Derived d;
+  double e2 = 0, c2 = 0;
+  bool cmd = true;
+  for (int i = 0; i < N; i++) { const double e = (double)r.q[i] - r.ref_jp[i]; e2 += e * e; const double c = (double)r.q[i] - r.q_cmd[i]; c2 += c * c; cmd = cmd && std::isfinite(r.q_cmd[i]); }
+  auto up = [](const float* q, double* u) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3], n = std::sqrt(w * w + x * x + y * y + z * z);
+    if (!(n > 1e-9)) { u[0] = 0; u[1] = 0; u[2] = 1; return; }
+    const double a = w / n, b = x / n, c = y / n, dd = z / n;
+    u[0] = 2 * (b * dd - a * c); u[1] = 2 * (c * dd + a * b); u[2] = 1 - 2 * (b * b + c * c);
+  };
+  double um[3], ur[3];
+  up(r.quat, um); up(r.ref_rq, ur);
+  d.grav = std::acos(std::max(-1.0, std::min(1.0, um[0] * ur[0] + um[1] * ur[1] + um[2] * ur[2])));
+  d.trk_ref = std::sqrt(e2 / N);
+  if (cmd) d.trk_cmd = std::sqrt(c2 / N);
+  if (effort && effort->size() == (size_t)N) {
+    d.sat = 0; d.tau = 0; d.tau_cmd = 0;
+    for (int i = 0; i < N; i++) {
+      const double ef = (*effort)[i] > 0 ? (*effort)[i] : 1.0, t = std::fabs((double)r.tau[i]) / ef, c = std::isfinite(r.tau_pd[i]) ? std::fabs((double)r.tau_pd[i]) / ef : 0.0;
+      d.tau = std::max(d.tau, t); d.tau_cmd = std::max(d.tau_cmd, c); if (c >= 0.98) d.sat++;
+    }
+  }
+  return d;
+}
+
+std::string compact_header(const std::vector<std::string>& names) {
+  std::string h = "t,n,seg,dance_t,why,tilt,roll,pitch,gyro_x,gyro_y,gyro_z,clip_n,flags,infer_ms_max,step_ms_max,dt_ms_max,trk_ref_rms_max,trk_cmd_rms_max,grav_err_max,tau_ratio_max,tau_cmd_ratio_max,sat_n_max,margin_min,tilt_max,clip_ticks,ticks";
+  for (const char* g : {"q", "dq", "q_policy", "q_cmd", "ref_jp", "ref_jv"})
+    for (auto& n : names) h += std::string(",") + g + ":" + n;
+  return h + "\n";
+}
+
+struct FRec {  // one tick of the writer-owned 50 Hz fault ring / post window
+  double t_mono = 0, t_rel = 0;
+  uint32_t n = 0, flags = 0, clip_n = 0, clip_mask = 0;
+  float tilt = 0, roll = 0, pitch = 0, gyro[3] = {0, 0, 0};
+  float q[N], dq[N], q_policy[N], q_cmd[N], ref_jp[N], ref_jv[N], tau_r[N], tau_cmd_r[N];
+};
+void frec_from(const TickRec& r, const std::vector<double>& eff, FRec& f) {
+  f.t_mono = r.t_mono; f.t_rel = r.t_rel; f.n = r.n; f.flags = r.flags; f.clip_n = r.clip_n; f.clip_mask = r.clip_mask;
+  f.tilt = r.tilt; f.roll = r.roll; f.pitch = r.pitch; for (int i = 0; i < 3; i++) f.gyro[i] = r.gyro[i];
+  for (int i = 0; i < N; i++) {
+    const float ef = (eff.size() == (size_t)N && eff[i] > 0) ? (float)eff[i] : 1.f;
+    f.q[i] = r.q[i]; f.dq[i] = r.dq[i]; f.q_policy[i] = (float)r.q_policy[i]; f.q_cmd[i] = r.q_cmd[i]; f.ref_jp[i] = r.ref_jp[i]; f.ref_jv[i] = r.ref_jv[i];
+    f.tau_r[i] = std::fabs(r.tau[i]) / ef; f.tau_cmd_r[i] = std::isfinite(r.tau_pd[i]) ? std::fabs(r.tau_pd[i]) / ef : NAN;
+  }
+}
+void arr5(std::string& o, const float* a) { o += '['; for (int i = 0; i < N; i++) { char b[32]; snprintf(b, sizeof b, "%s%.5g", i ? "," : "", std::isfinite(a[i]) ? a[i] : 0.0f); o += b; } o += ']'; }
+}  // namespace
+
 // ------------------------------------------------------------------ logger
 struct RunLogger::Impl {
   int fd_ev = -1, fd_tr = -1, fd_obs = -1, fd_st = -1, fd_fr = -1, fd_cl = -1;
@@ -402,6 +458,154 @@ struct RunLogger::Impl {
   std::atomic<double> stream_t0{0};
   std::atomic<bool> ever_streamed{false};
   double preroll_s = 5.0;
+
+  // ---- V2.6 compact trace + fault snapshot (all of it lives on the WRITER thread except the lock-free arm in RunLogger::fault_arm)
+  int fd_ct = -1;
+  bool compact = false;
+  int trace_k = 5;
+  double pre_s = 2.0, post_s = 1.0;
+  std::vector<double> lo, hi;
+  struct CtAcc { double infer = 0, step = 0, dt = 0, trk_ref = 0, trk_cmd = 0, grav = 0, tau = 0, tau_cmd = 0, margin = 1e9, tilt = 0; int sat = 0, clip_ticks = 0, ticks = 0; } acc;
+  double run_min_margin = 1e9, run_max_tilt = 0;
+  bool prev_clip = false, prev_sat = false, emitted_last = true;
+  double t_clip_row = -1e9, t_sat_row = -1e9, t_flag_row = -1e9;   // onset rows are rate-limited to 2 Hz (safety_clips.csv holds every clipped tick anyway)
+  uint32_t last_clip_mask = 0;
+  std::unique_ptr<TickRec> last_rec;
+  std::atomic<int> fstate{0};   // 0 idle | -1 arm writing | 1 armed | 2 frozen (partial written) | 3 final written
+  char f_fault[48] = {0}, f_detail[400] = {0}, f_cls[16] = {0};
+  double f_t = 0, f_wall = 0; uint32_t f_tick = 0;
+  std::mutex f_m; std::string u_fault, u_detail, u_cls; bool u_set = false;   // fault_update (never taken by the control thread)
+  std::deque<FRec> ring;
+  std::vector<FRec> pre, post_ticks;
+  struct PS { double dt; float q[N], dq[N], tau[N], tilt, gyro[3]; };
+  struct PC { double dt; uint8_t kind; float q_meas[N], q_cmd[N]; };
+  std::vector<PS> post_states; std::vector<PC> post_cmds; double last_ps_t = -1;
+  double t_trig = 0;
+  std::string f_cls_eff;
+  void ct_emit(const TickRec& r, uint32_t why, std::string& out) {
+    std::string w;
+    for (auto c : {std::make_pair(1u, 'g'), {2u, 'c'}, {4u, 'm'}, {8u, 't'}, {16u, 's'}, {32u, 'F'}, {64u, 'f'}, {128u, 'e'}}) if (why & c.first) w += c.second;
+    app(out, "%.3f,%u,%u,%.3f,%s,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%u,%u,%.4g,%.4g,%.4g,%.5g,%.5g,%.5g,%.4g,%.4g,%d,%.5g,%.5g,%d,%d", r.t_rel, r.n, (unsigned)r.seg, r.dance_t, w.c_str(), r.tilt, r.roll, r.pitch, r.gyro[0], r.gyro[1], r.gyro[2],
+        r.clip_n, r.flags, acc.infer, acc.step, acc.dt, acc.trk_ref, acc.trk_cmd, acc.grav, acc.tau, acc.tau_cmd, acc.sat, acc.margin >= 1e8 ? std::nan("") : acc.margin, acc.tilt, acc.clip_ticks, acc.ticks);
+    for (const float* a : {r.q, r.dq}) for (int i = 0; i < N; i++) app(out, ",%.5g", a[i]);
+    for (int i = 0; i < N; i++) app(out, ",%.6g", r.q_policy[i]);
+    for (const float* a : {r.q_cmd, r.ref_jp, r.ref_jv}) for (int i = 0; i < N; i++) app(out, ",%.5g", a[i]);
+    out += '\n';
+    acc = CtAcc();
+    emitted_last = true;
+  }
+  void ct_tick(const TickRec& r, std::string& out) {
+    const Derived d = derive(r, &effort);
+    double margin = 1e9;
+    if (lo.size() == (size_t)N && hi.size() == (size_t)N) for (int i = 0; i < N; i++) margin = std::min(margin, std::min((double)r.q[i] - lo[i], hi[i] - (double)r.q[i]));
+    acc.infer = std::max<double>(acc.infer, r.infer_ms); acc.step = std::max<double>(acc.step, r.step_ms); acc.dt = std::max<double>(acc.dt, r.dt_ms);
+    acc.trk_ref = std::max(acc.trk_ref, d.trk_ref); if (std::isfinite(d.trk_cmd)) acc.trk_cmd = std::max(acc.trk_cmd, d.trk_cmd);
+    acc.grav = std::max(acc.grav, d.grav); if (std::isfinite(d.tau)) acc.tau = std::max(acc.tau, d.tau); if (std::isfinite(d.tau_cmd)) acc.tau_cmd = std::max(acc.tau_cmd, d.tau_cmd);
+    acc.sat = std::max(acc.sat, d.sat); acc.margin = std::min(acc.margin, margin); acc.tilt = std::max<double>(acc.tilt, r.tilt); acc.clip_ticks += r.clip_n > 0; acc.ticks++;
+    uint32_t why = (r.n % (uint32_t)trace_k == 0) ? 1u : 0u;
+    const bool clip = r.clip_n > 0;
+    if (clip && ((!prev_clip && r.t_rel - t_clip_row >= 0.5) || (r.clip_mask & ~last_clip_mask))) { why |= 2; t_clip_row = r.t_rel; }
+    if (clip) last_clip_mask |= r.clip_mask;
+    prev_clip = clip;
+    if (margin < run_min_margin - 0.01 && margin < 0.10) { why |= 4; run_min_margin = margin; }
+    if (r.tilt > run_max_tilt + 0.02) { why |= 8; run_max_tilt = r.tilt; }
+    const bool sat = d.sat > 0;
+    if (sat && !prev_sat && r.t_rel - t_sat_row >= 0.5) { why |= 16; t_sat_row = r.t_rel; }
+    prev_sat = sat;
+    if (r.flags & TF_FAULT_TICK) why |= 32;
+    if ((r.flags & (TF_LATE | TF_SLOW_INFER | TF_TICK_GAP | TF_SYNC_TIMEOUT)) && r.t_rel - t_flag_row >= 0.5) { why |= 64; t_flag_row = r.t_rel; }
+    if (!last_rec) last_rec.reset(new TickRec());
+    *last_rec = r;
+    emitted_last = false;
+    if (why) ct_emit(r, why, out);
+  }
+  void ct_finish(std::string& out) { if (compact && !emitted_last && last_rec) ct_emit(*last_rec, 128u, out); }
+  void on_tick(const TickRec& r, std::string& b_ct) {
+    FRec f;
+    frec_from(r, effort, f);
+    ring.push_back(f);
+    while (ring.size() > 1 && ring.front().t_mono < r.t_mono - (pre_s + 0.5)) ring.pop_front();
+    if (fstate.load() == 2 && f.t_mono > t_trig + 1e-6 && f.t_mono <= t_trig + post_s) post_ticks.push_back(f);
+    if (compact) ct_tick(r, b_ct);
+  }
+  void on_state(const StateRec& sr) {
+    const int fs = fstate.load();
+    if (fs < 1 || fs == 3 || sr.t_mono < f_t || sr.t_mono > f_t + post_s || sr.t_mono - last_ps_t < 0.0195) return;
+    last_ps_t = sr.t_mono;
+    PS p; p.dt = sr.t_mono - f_t;
+    memcpy(p.q, sr.q, sizeof p.q); memcpy(p.dq, sr.dq, sizeof p.dq); memcpy(p.tau, sr.tau, sizeof p.tau);
+    p.tilt = (float)std::acos(std::max(-1.0, std::min(1.0, 1.0 - 2.0 * ((double)sr.quat[1] * sr.quat[1] + (double)sr.quat[2] * sr.quat[2])))); for (int i = 0; i < 3; i++) p.gyro[i] = sr.gyro[i];
+    post_states.push_back(p);
+  }
+  void on_frame(const FrameRec& fr) {
+    const int fs = fstate.load();
+    if (fs < 1 || fs == 3 || fr.t_mono < f_t - 1.0 || fr.t_mono > f_t + post_s || post_cmds.size() >= 400) return;   // the exit starts (first HOLD frame) slightly BEFORE the fault row is armed
+    PC c; c.dt = fr.t_mono - f_t; c.kind = fr.kind; memcpy(c.q_meas, fr.q_meas, sizeof c.q_meas); memcpy(c.q_cmd, fr.q_cmd, sizeof c.q_cmd);
+    post_cmds.push_back(c);
+  }
+  std::string fjoint_top(const FRec& f, int mode) const {   // top-3 joints of the fault tick by |dq| (0), |q - q_cmd| (1), tau ratio (2)
+    std::vector<std::pair<double, int>> v;
+    for (int i = 0; i < N; i++) v.push_back({mode == 0 ? std::fabs(f.dq[i]) : mode == 1 ? (std::isfinite(f.q_cmd[i]) ? std::fabs(f.q[i] - f.q_cmd[i]) : 0.0) : (double)f.tau_r[i], i});
+    std::sort(v.rbegin(), v.rend());
+    std::string o = "[";
+    for (int k = 0; k < 3; k++) { char b[160]; snprintf(b, sizeof b, "%s{\"joint\":\"%s\",\"value\":%.5g}", k ? "," : "", (size_t)v[k].second < names.size() ? names[v[k].second].c_str() : "?", v[k].first); o += b; }
+    return o + "]";
+  }
+  void fault_write(bool final) {
+    std::string fault, detail, cls;
+    { std::lock_guard<std::mutex> lk(f_m); if (u_set) { fault = u_fault; detail = u_detail; cls = u_cls; } else { fault = f_fault; detail = f_detail; cls = f_cls; } }
+    std::string o = "{\"schema\":\"pm-fault-snapshot-1\",\"final\":" + std::string(final ? "true" : "false") + ",\"class\":" + jq(cls) + ",\"fault\":" + jq(fault) + ",\"detail\":" + jq(detail) +
+                    ",\"trigger\":{\"t_mono\":" + jn(t_trig) + ",\"wall\":" + jn(f_wall) + ",\"tick\":" + std::to_string(f_tick) + "},\"window_s\":{\"pre\":" + jn(cls == "USER" ? 0.5 : pre_s) + ",\"post\":" + jn(cls == "USER" ? 0.0 : post_s) +
+                    "},\"note\":\"ticks[]: 50 Hz control ticks; the tick with fault_row=true is the one on which the trigger was noticed (measured state of that sample; policy / q_policy / q_cmd / reference are those of the previous tick, no command was sent for it). post_state: lowstate at 50 Hz; post_cmd: exit command frames.\",\"joints\":[";
+    for (size_t i = 0; i < names.size(); i++) o += (i ? "," : "") + jq(names[i]);
+    o += "],\"ticks\":[";
+    bool first = true;
+    const FRec* frow = nullptr;
+    auto emit = [&](const FRec& f, const char* when) {
+      char b[400];
+      snprintf(b, sizeof b, "%s{\"when\":\"%s\",\"n\":%u,\"dt\":%.4f,\"t_rel\":%.4f,\"fault_row\":%s,\"flags\":%u,\"clip_n\":%u,\"clip\":\"%s\",\"tilt\":%.5g,\"roll\":%.5g,\"pitch\":%.5g,\"gyro\":[%.5g,%.5g,%.5g]", first ? "" : ",", when, f.n, f.t_mono - t_trig, f.t_rel,
+               (f.n == f_tick) ? "true" : "false", f.flags, f.clip_n, f.clip_mask ? clip_reason_text(f.clip_mask) : "", f.tilt, f.roll, f.pitch, f.gyro[0], f.gyro[1], f.gyro[2]);
+      first = false;
+      o += b;
+      for (auto& g : {std::make_pair("q", f.q), {"dq", f.dq}, {"ref_jp", f.ref_jp}, {"ref_jv", f.ref_jv}, {"q_cmd", f.q_cmd}, {"tau_ratio", f.tau_r}, {"tau_cmd_ratio", f.tau_cmd_r}}) { o += std::string(",\"") + g.first + "\":"; arr5(o, g.second); }
+      float qp[N]; for (int i = 0; i < N; i++) qp[i] = f.q_policy[i];
+      o += ",\"q_policy\":"; arr5(o, qp);
+      o += "}";
+      if (f.n == f_tick) frow = &f;
+    };
+    for (auto& f : pre) emit(f, "pre");
+    for (auto& f : post_ticks) emit(f, "post");
+    o += "],\"post_state\":[";
+    for (size_t k = 0; k < post_states.size(); k++) {
+      const PS& p = post_states[k]; char b[160];
+      snprintf(b, sizeof b, "%s{\"dt\":%.4f,\"tilt\":%.5g,\"gyro\":[%.5g,%.5g,%.5g],\"q\":", k ? "," : "", p.dt, p.tilt, p.gyro[0], p.gyro[1], p.gyro[2]);
+      o += b; arr5(o, p.q); o += ",\"dq\":"; arr5(o, p.dq); o += ",\"tau\":"; arr5(o, p.tau); o += "}";
+    }
+    o += "],\"post_cmd\":[";
+    for (size_t k = 0; k < post_cmds.size(); k++) { const PC& c = post_cmds[k]; char b[96]; snprintf(b, sizeof b, "%s{\"dt\":%.4f,\"kind\":\"%s\",\"q_meas\":", k ? "," : "", c.dt, frame_kind_name(c.kind)); o += b; arr5(o, c.q_meas); o += ",\"q_cmd\":"; arr5(o, c.q_cmd); o += "}"; }
+    o += "]";
+    const FRec* tf = frow ? frow : (pre.empty() ? nullptr : &pre.back());
+    if (tf) o += ",\"worst_joints_at_trigger\":{\"abs_dq\":" + fjoint_top(*tf, 0) + ",\"abs_q_minus_q_cmd\":" + fjoint_top(*tf, 1) + ",\"tau_est_ratio\":" + fjoint_top(*tf, 2) + "}";
+    o += "}\n";
+    write_atomic(paths["fault_snapshot.json"], o);
+  }
+  void fault_poll(bool stopping) {   // writer thread, once per pass
+    const int fs = fstate.load();
+    if (fs == 1) {
+      t_trig = f_t;
+      const std::string cls = f_cls;
+      const double pre = cls == "USER" ? 0.5 : pre_s;
+      pre_clear(); for (auto& f : ring) if (f.t_mono >= t_trig - pre) this->pre.push_back(f);
+      paths["fault_snapshot.json"] = paths["events.jsonl"].substr(0, paths["events.jsonl"].rfind('/')) + "/fault_snapshot.json";
+      fstate = 2;
+      fault_write(false);
+      if (cls == "USER") { fault_write(true); fstate = 3; }
+    } else if (fs == 2 && (stopping || mono() >= t_trig + post_s + 0.15)) {
+      fault_write(true);
+      fstate = 3;
+    }
+  }
+  void pre_clear() { pre.clear(); post_ticks.clear(); }
 };
 
 RunLogger::RunLogger() : I(new Impl) {}
@@ -432,16 +636,21 @@ bool RunLogger::open(const LogOptions& o) {
     I->paths[name] = p;
     return fd;
   };
+  I->compact = o.compact;
+  I->trace_k = std::max(1, 50 / std::max(1, o.trace_hz));
+  I->pre_s = o.fault_pre_s; I->post_s = o.fault_post_s; I->lo = o.pos_lo; I->hi = o.pos_hi;
   I->fd_ev = mk("events.jsonl", O_WRONLY | O_CREAT | O_APPEND);
-  I->fd_tr = mk("trace.csv");
+  I->fd_tr = mk("trace.csv");   // compact mode: TRANSIENT 50 Hz file; `logtool finalize` derives field_summary from it and then removes it (trace_compact.csv stays)
+  I->fd_ct = o.compact ? mk("trace_compact.csv") : -1;
   I->fd_obs = o.obs_bin ? mk("obs.bin") : -1;
   I->fd_st = o.state_stream ? mk("state_stream.bin") : -1;
-  I->fd_fr = mk("exit_frames.csv");
+  I->fd_fr = o.compact ? -1 : mk("exit_frames.csv");
   I->fd_cl = mk("safety_clips.csv");
   if (I->fd_ev < 0 || I->fd_tr < 0) return false;
   I->evq.reset(o.event_cap); I->tq.reset(o.tick_cap); I->sq.reset(o.state_cap); I->fq.reset(o.frame_cap); I->cq.reset(o.clip_cap);
   wr(nullptr, I->fd_tr, trace_csv_header(o.joint_names), I->bytes, I->werr);
   wr(nullptr, I->fd_fr, frames_csv_header(o.joint_names), I->bytes, I->werr);
+  if (I->fd_ct >= 0) wr(nullptr, I->fd_ct, compact_header(o.joint_names), I->bytes, I->werr);
   wr(nullptr, I->fd_cl, clips_csv_header(), I->bytes, I->werr);
   if (I->fd_obs >= 0) {
     std::string js = "{\"format\":\"PMOB1\",\"obs_dim\":" + std::to_string(o.obs_dim) + ",\"record\":\"u32 n, f64 t_mono, f32[obs_dim]\",\"layout\":" + o.obs_layout_json + "}";
@@ -471,12 +680,12 @@ bool RunLogger::open(const LogOptions& o) {
     EvMsg em;
     double t_sync = mono();
     double stall = o_.dev_stall_s;
-    std::string b_tr, b_obs, b_st, b_fr, b_cl, b_ev;
+    std::string b_tr, b_obs, b_st, b_fr, b_cl, b_ev, b_ct;
     bool backlog_drained = false;
     for (;;) {
       bool stopping = im->stop.load();
       double now = mono();
-      b_tr.clear(); b_obs.clear(); b_st.clear(); b_fr.clear(); b_cl.clear(); b_ev.clear();
+      b_tr.clear(); b_obs.clear(); b_st.clear(); b_fr.clear(); b_cl.clear(); b_ev.clear(); b_ct.clear();
       int guard = 0;
       { size_t q = im->evq.size(); if (q > im->max_eq.load()) im->max_eq = q; q = im->fq.size(); if (q > im->max_fq.load()) im->max_fq = q; q = im->cq.size(); if (q > im->max_cq.load()) im->max_cq = q; }
       while (guard < 4096 && im->evq.pop(em)) { guard++; b_ev += em.line; im->max_lag_ms = std::max(im->max_lag_ms.load(), (now - em.t) * 1e3); im->st.events++; }
@@ -484,6 +693,7 @@ bool RunLogger::open(const LogOptions& o) {
       while (guard < 512 && im->tq.pop(*tr)) { guard++;
         im->max_lag_ms = std::max(im->max_lag_ms.load(), (now - tr->t_mono) * 1e3);
         trace_csv_row(*tr, b_tr, &im->effort);
+        im->on_tick(*tr, b_ct);   // V2.6: fault ring + (compact) trace_compact.csv rows
         if (im->fd_obs >= 0) {
           put_u32(b_obs, tr->n);
           put_f64(b_obs, tr->t_mono);
@@ -497,6 +707,7 @@ bool RunLogger::open(const LogOptions& o) {
         const bool keep_any = im->ever_streamed.load();
         if (streaming_.load()) { size_t q = im->sq.size(); if (!backlog_drained && (q < 256 || now - im->stream_t0.load() > 1.0)) backlog_drained = true; if (backlog_drained && q > im->max_sq_stream.load()) im->max_sq_stream = q; }  // peak AFTER the pre-roll backlog was drained (the first passes write it out)
         while (guard < 4096 && im->sq.pop(sr)) { guard++;
+          im->on_state(sr);   // V2.6: fault post-window (compact: the only consumer of lowstate samples)
           if (!keep_any || sr.t_mono < keep_from) { if (keep_any) im->trim_state++; continue; }  // older than the pre-roll window (discarded by design, counted apart) / run was never taken over: not recorded
           if (im->first_state_t.load() == 0) im->first_state_t = sr.t_mono;
           put_f64(b_st, sr.t_mono); put_u64(b_st, sr.seq); put_u32(b_st, sr.tick); put_u32(b_st, (uint32_t)sr.mode_machine);
@@ -505,8 +716,10 @@ bool RunLogger::open(const LogOptions& o) {
           im->st.states++;
         }
       }
+      if (im->compact && !(streaming_.load() || stopping)) { guard = 0; while (guard < 4096 && im->sq.pop(sr)) { guard++; im->on_state(sr); } }   // compact: lowstate samples only exist while a fault post-window is armed
       guard = 0;
       while (guard < 1024 && im->fq.pop(fr)) { guard++;
+        im->on_frame(fr);
         app(b_fr, "%.6f,%s,%llu,%.2f", fr.t_mono, frame_kind_name(fr.kind), (unsigned long long)fr.state_seq, fr.send_us);
         for (const float* a : {fr.q_meas, fr.q_cmd, fr.kp, fr.kd}) for (int i = 0; i < N; i++) app(b_fr, ",%.9g", a[i]);
         b_fr += '\n';
@@ -526,21 +739,26 @@ bool RunLogger::open(const LogOptions& o) {
       wr(nullptr, im->fd_st, b_st, im->bytes, im->werr);
       wr(nullptr, im->fd_fr, b_fr, im->bytes, im->werr);
       wr(nullptr, im->fd_cl, b_cl, im->bytes, im->werr);
+      if (im->fd_ct >= 0) wr(nullptr, im->fd_ct, b_ct, im->bytes, im->werr);
+      if (im->tq.size() == 0) im->fault_poll(stopping);
       { const double pm = (mono() - t_pass0) * 1e3; if (pm > im->pass_max_ms.load()) im->pass_max_ms = pm; }
       im->passes++;
       if (stall > 0 && im->st.ticks > 0) { logf("[runlog] DEV: writer stalled for %.1f s", stall); sleep_s(stall); stall = 0; }
       if (mono() - t_sync > 1.0) {
         t_sync = mono();
         const double t_fs = mono();
-        for (int fd : {im->fd_ev, im->fd_tr, im->fd_obs, im->fd_st, im->fd_fr, im->fd_cl}) if (fd >= 0) ::fdatasync(fd);
+        for (int fd : {im->fd_ev, im->fd_tr, im->fd_obs, im->fd_st, im->fd_fr, im->fd_cl, im->fd_ct}) if (fd >= 0) ::fdatasync(fd);
         const double fm = (mono() - t_fs) * 1e3;
         if (fm > im->fsync_max_ms.load()) im->fsync_max_ms = fm;
         im->fsync_total_ms = im->fsync_total_ms.load() + fm; im->fsync_n++;
       }
-      if (stopping && im->evq.size() == 0 && im->tq.size() == 0 && im->fq.size() == 0 && im->cq.size() == 0 && im->sq.size() == 0) break;
+      if (stopping && im->evq.size() == 0 && im->tq.size() == 0 && im->fq.size() == 0 && im->cq.size() == 0 && im->sq.size() == 0 && im->fstate.load() != 1 && im->fstate.load() != 2) {
+        std::string tail; im->ct_finish(tail); wr(nullptr, im->fd_ct, tail, im->bytes, im->werr);   // the last tick is always in trace_compact.csv
+        break;
+      }
       if (!stopping) sleep_s(0.004);
     }
-    for (int fd : {im->fd_ev, im->fd_tr, im->fd_obs, im->fd_st, im->fd_fr, im->fd_cl}) if (fd >= 0) { ::fdatasync(fd); }
+    for (int fd : {im->fd_ev, im->fd_tr, im->fd_obs, im->fd_st, im->fd_fr, im->fd_cl, im->fd_ct}) if (fd >= 0) { ::fdatasync(fd); }
   });
   {
     std::lock_guard<std::mutex> lk(g_reg_m);
@@ -574,15 +792,30 @@ void RunLogger::event(const std::string& kind, const std::string& fields) { even
 bool RunLogger::tick(const TickRec& r) { return open_ && I->tq.push(r, false, I->d_tick); }
 bool RunLogger::frame(const FrameRec& f) { return open_ && I->fq.push(f, false, I->d_frame); }
 bool RunLogger::clip(const ClipRow& c) { return open_ && I->cq.push(c, false, I->d_clip); }
+void RunLogger::fault_arm(double t_trigger, uint32_t tick, const std::string& fault, const std::string& detail, const std::string& cls) {
+  if (!open_) return;
+  int exp = 0;
+  if (!I->fstate.compare_exchange_strong(exp, -1)) return;   // one snapshot per run
+  snprintf(I->f_fault, sizeof I->f_fault, "%s", fault.c_str()); snprintf(I->f_detail, sizeof I->f_detail, "%s", detail.c_str()); snprintf(I->f_cls, sizeof I->f_cls, "%s", cls.c_str());
+  I->f_t = t_trigger; I->f_wall = t_trigger + I->wall_off; I->f_tick = tick;
+  I->fstate.store(1, std::memory_order_release);
+}
+void RunLogger::fault_update(const std::string& fault, const std::string& detail, const std::string& cls) {
+  if (!open_) return;
+  std::lock_guard<std::mutex> lk(I->f_m);
+  I->u_fault = fault; I->u_detail = detail; I->u_cls = cls.empty() ? std::string(I->f_cls) : cls; I->u_set = true;
+}
 void RunLogger::state(const LinkState& s) {
   mon_.feed(s);
-  if (!open_ || I->fd_st < 0) return;
+  if (!open_) return;
+  if (I->fd_st < 0 && !(I->compact && I->fstate.load() >= 1)) return;   // compact: samples only while a fault post-window is armed
   StateRec r;
   r.t_mono = s.arrival; r.seq = s.seq; r.tick = s.tick; r.mode_machine = s.mode_machine;
   for (int i = 0; i < N; i++) { r.q[i] = (float)s.q[i]; r.dq[i] = (float)s.dq[i]; r.tau[i] = (float)s.tau[i]; }
   for (int i = 0; i < 4; i++) r.quat[i] = (float)s.quat[i];
   for (int i = 0; i < 3; i++) { r.gyro[i] = (float)s.gyro[i]; r.rpy[i] = (float)s.rpy[i]; }
   memcpy(r.wireless, s.wireless.data(), 40);
+  if (I->fd_st < 0) { I->sq.push(r, true, I->d_state, &I->ev_state); return; }   // compact fault post-window
   I->push_state++;
   // before begin_stream(): ROLLING pre-roll ring - when full the oldest sample is overwritten = `state_ring_evicted` (by design, NOT a loss).
   // afterwards: the stream; a full queue loses the NEW sample = `dropped_states` (a real loss).
@@ -660,7 +893,7 @@ void RunLogger::close() {
   }
   I->stop = true;
   if (I->th.joinable()) I->th.join();
-  for (int* fd : {&I->fd_ev, &I->fd_tr, &I->fd_obs, &I->fd_st, &I->fd_fr, &I->fd_cl}) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+  for (int* fd : {&I->fd_ev, &I->fd_tr, &I->fd_obs, &I->fd_st, &I->fd_fr, &I->fd_cl, &I->fd_ct}) if (*fd >= 0) { ::close(*fd); *fd = -1; }
 }
 
 }  // namespace pm

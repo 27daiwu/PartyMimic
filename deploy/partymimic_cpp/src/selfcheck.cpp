@@ -4,6 +4,7 @@
 //   3 every dance: parameters / motion load, planned timelines of every mode (lead-in + whole clip + hold inside the fail-safe)
 //   4 every dance: ONNX loads, finite actions, compute time       5 LowCmd CRC layout vs the OFFICIAL SDK crc32_core
 // Exit code 0 = no FAIL (WARN allowed), 1 = at least one FAIL.
+#include <filesystem>
 #include <onnxruntime_c_api.h>
 #include <sys/utsname.h>
 
@@ -22,6 +23,7 @@
 #define PM_HAVE_OFFICIAL_CRC 1
 #endif
 
+#include "pm/runlog.hpp"
 #include "pm/app.hpp"
 #include "pm/identity.hpp"
 #include "pm/link.hpp"
@@ -99,6 +101,37 @@ int run_selfcheck(int argc, char** argv, const Paths& P0) {
     const bool ok = bounded && ordered && n_start2 == 1 && n_bad == 0 && worst < 0.005;
     rec("2.voice_queue", ok ? "PASS" : "FAIL", fmt("worker speaks in its own thread (worst say() call %.0f us while the speaker blocks 150 ms); queue <= 2 %s; emergency first %s (spoken: %zu phrases, 急停 x%d); duplicate dropped; non-whitelisted phrase not spoken %s", worst * 1e6, bounded ? "OK" : "VIOLATED", ordered ? "OK" : "VIOLATED", order.size(), n_start2, n_bad ? "VIOLATED" : "OK"));
     t.stop(1.0);
+  }
+  {  // 2.async_run_logger: the run log (compact layout + fault snapshot) never blocks the control thread
+    namespace fs = std::filesystem;
+    const std::string dir = "/tmp/pm_selfcheck_log_" + std::to_string((long)getpid());
+    fs::remove_all(dir);
+    RunLogger lg;
+    LogOptions lo;
+    lo.dir = dir; lo.compact = true; lo.obs_bin = false; lo.state_stream = false; lo.install_crash_handlers = false; lo.dev_stall_s = 0.4; lo.tag = "selfcheck";
+    for (int i = 0; i < N; i++) lo.joint_names.push_back("j" + std::to_string(i));
+    lo.effort_lim.assign(N, 50.0); lo.pos_lo.assign(N, -3.0); lo.pos_hi.assign(N, 3.0);
+    bool ok = lg.open(lo);
+    double worst_us = 0, t_arm_us = 0;
+    uint64_t lost = 0;
+    if (ok) {
+      std::unique_ptr<TickRec> r(new TickRec());
+      for (int k = 0; k < 150; k++) {   // 3 s of 50 Hz ticks, the writer stalls once for 0.4 s after the first one
+        r->n = (uint32_t)k; r->t_mono = mono(); r->t_rel = k * 0.02; r->tilt = 0.1f;
+        const double a = mono();
+        lg.tick(*r);
+        worst_us = std::max(worst_us, (mono() - a) * 1e6);
+        if (k == 120) { const double b = mono(); r->flags |= TF_FAULT_TICK; lg.tick(*r); lg.fault_arm(mono(), (uint32_t)k, "JOINT_SPEED", "selfcheck", "FAULT"); t_arm_us = (mono() - b) * 1e6; }
+        sleep_s(0.004);
+      }
+      lg.flush(3.0);
+      lg.close();
+      lost = lg.stats().dropped_ticks;
+    }
+    const bool snap = fs::exists(dir + "/fault_snapshot.json") && fs::exists(dir + "/trace_compact.csv") && !fs::exists(dir + "/obs.bin") && !fs::exists(dir + "/state_stream.bin");
+    rec("2.async_run_logger", (ok && worst_us < 500 && t_arm_us < 1000 && !lost && snap) ? "PASS" : "FAIL",
+        fmt("compact logger: worst tick() call %.1f us while the writer stalled 0.4 s; tick + fault_arm %.1f us; dropped ticks %llu; trace_compact.csv + fault_snapshot.json written, no obs.bin / state_stream.bin", worst_us, t_arm_us, (unsigned long long)lost));
+    fs::remove_all(dir);
   }
 
   // ---- 3 / 4 per dance

@@ -215,6 +215,12 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   // a cold runner opens the log here, a standby runner opens it when the trigger arrives (the lowstate listener only feeds the ring once it is open).
   LogOptions lopt;
   lopt.dir = run_dir; lopt.joint_names = params.names; lopt.effort_lim.assign(params.effort_lim.data(), params.effort_lim.data() + params.effort_lim.size()); lopt.preroll_s = site.log_preroll_s; lopt.obs_bin = site.log_obs; lopt.state_stream = site.log_state_stream;
+  {  // V2.6: compact (default) = no obs.bin / state_stream.bin / exit_frames.csv, 10 Hz trace_compact.csv + fault_snapshot.json; full = the V2.5 file set
+    const bool compact = site.log_mode != "full";
+    lopt.compact = compact; lopt.trace_hz = site.log_trace_hz; lopt.fault_pre_s = site.log_fault_pre_s; lopt.fault_post_s = site.log_fault_post_s;
+    lopt.pos_lo.assign(params.pos_lo.data(), params.pos_lo.data() + params.pos_lo.size()); lopt.pos_hi.assign(params.pos_hi.data(), params.pos_hi.data() + params.pos_hi.size());
+    if (compact) { lopt.obs_bin = false; lopt.state_stream = false; }
+  }
   lopt.state_cap = 16384;
   if (sim && getenv("PM_SIM_LOG_STALL")) lopt.dev_stall_s = atof(getenv("PM_SIM_LOG_STALL"));  // DEV ONLY (--sim): the writer stalls once (async-logging regression)
   {  // dimensions of the model inputs (history + future slices) without running the model
@@ -271,7 +277,8 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       char b[512];
       snprintf(b, sizeof b, "\"api\":\"%s\",\"arg\":\"%s\",\"rc\":%d,\"fsm\":%d,\"t_req\":%.6f,\"t_resp\":%.6f,\"latency_ms\":%.3f,\"exception\":\"%s\"", e.api.c_str(), e.arg.c_str(), e.rc, e.fsm, e.t_req, e.t_resp, (e.t_resp - e.t_req) * 1e3,
                json_escape(e.exception).c_str());
-      rlog.event_at(e.t_resp, "rpc", b);
+      // V2.6: the periodic GetFsmId polls are not recorded unless they failed / were slow (fsm_change below still marks every change); every other RPC is
+      if (!(e.api == "GetFsmId" && e.rc == 0 && e.exception.empty() && (e.t_resp - e.t_req) * 1e3 < 20.0)) rlog.event_at(e.t_resp, "rpc", b);
       if (e.api == "GetFsmId" && e.rc == 0 && e.fsm >= 0) {
         int prev = last_fsm->exchange(e.fsm);
         if (prev != e.fsm) { snprintf(b, sizeof b, "\"from\":%d,\"to\":%d", prev, e.fsm); rlog.event_at(e.t_resp, "fsm_change", b); }
@@ -465,7 +472,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       for (int i = 0; i < argc; i++) args += (i ? " " : "") + std::string(argv[i]);
       std::string lay;
       for (auto& kv : ps->obs_layout()) lay += (lay.empty() ? "" : ",") + std::string("{\"name\":\"") + kv.first + "\",\"dim\":" + std::to_string(kv.second) + "}";
-      manifest_extra = jstr("mode", mode_name.empty() ? "custom" : mode_name) + "," + jstr("target", sim ? "sim" : "real") + "," + jstr("iface", iface) + "," + jstr("argv", args) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "," +
+      manifest_extra = jstr("log_mode", site.log_mode == "full" ? "full" : "compact") + "," + jnum("log_trace_hz", site.log_trace_hz) + "," + jstr("mode", mode_name.empty() ? "custom" : mode_name) + "," + jstr("target", sim ? "sim" : "real") + "," + jstr("iface", iface) + "," + jstr("argv", args) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "," +
                        jstr("ref_mode", ref_mode) + "," + jnum("ramp_s", ramp_s) + "," + jnum("end_hold_s", end_hold_s) + "," + jnum("control_dt_s", DT) + "," + jbool("exceeds_legacy_caps", exceeds_legacy) + "," +
                        jnum("t_mono_runner_start", t_start_mono) + "," + jnum("wall_minus_mono", wall() - mono()) + "," + jnum("obs_dim", ps->obs_dim()) + ",\"obs_layout\":[" + lay + "]," +
                        jnum("motion_frames", motion.T) + "," + jnum("lead_in_frames", lead_in_frames) + "," + jnum("planned_total_s", tl.planned_total_s) + "," + jnum("failsafe_s", tl.failsafe_s) + "," + jbool("covers_whole_dance", tl.covers_whole_dance) + "," + jbool("standby_runner", standby) + "," + jbool("guard_torque_ff", gcfg.torque_ff) + "," + jnum("motion_fps", motion.fps) + "," + jnum("history_steps", params.history) + "," + jstr("onnx_runtime", "linked") + "," + pj + sb;
@@ -692,6 +699,27 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     bool first_cmd = true;
     std::unique_ptr<TickRec> rec(new TickRec());
     double prev_tstep = 0;
+    // V2.6: the row of the tick on which a fault / exit trigger is NOTICED. The old loop left through `break` BEFORE the tick record was built, so the triggering sample (diy JOINT_SPEED, kun
+    // NO_RESPONSE on the robot) never reached the trace. Measured state = the sample that was just judged; reference / policy / command = those of the previous tick (nothing was sent for this one).
+    auto fault_row = [&](StatePtr s) {
+      if (!s) s = sess.state();
+      if (!s) return;
+      TickRec& R = *rec;
+      const double tn = mono();
+      R.n = (uint32_t)n_ticks; R.t_mono = tn; R.t_rel = tn - t_take; R.phase = PH_RUN; R.seq = s->seq; R.ls_tick = s->tick; R.mode_machine = s->mode_machine; R.arrival = s->arrival;
+      R.state_age_ms = (float)(1e3 * (tn - s->arrival)); R.keys = keys_from_wireless(s->wireless); memcpy(R.wireless, s->wireless.data(), 40);
+      for (int i = 0; i < 4; i++) R.quat[i] = (float)s->quat[i];
+      for (int i = 0; i < 3; i++) { R.gyro[i] = (float)s->gyro[i]; R.rpy[i] = (float)s->rpy[i]; }
+      { double rr, pp; roll_pitch(s->quat, rr, pp); R.roll = (float)rr; R.pitch = (float)pp; R.tilt = (float)tilt_of_quat(s->quat); }
+      for (int i = 0; i < N; i++) {
+        R.q[i] = (float)s->q[i]; R.dq[i] = (float)s->dq[i]; R.tau[i] = (float)s->tau[i];
+        R.tau_pd[i] = std::isfinite(R.q_cmd[i]) ? (float)(R.kp[i] * ((double)R.q_cmd[i] - s->q[i]) - R.kd[i] * s->dq[i]) : NAN;
+      }
+      R.clip_n = 0; R.clip_mask = 0; R.infer_ms = 0; R.step_ms = (float)(1e3 * (mono() - tn)); R.dt_ms = prev_tstep > 0 ? (float)((tn - prev_tstep) * 1e3) : (float)(DT * 1e3);
+      R.flags = TF_FAULT_TICK;
+      rlog.tick(R);
+      rlog.fault_arm(tn, R.n, guard.tripped() ? fault_name(guard.fault()) : "PENDING", guard.events().empty() ? std::string() : guard.events().back().detail, "FAULT");
+    };
     uint64_t prev_seq = st->seq, prev_lost = 0;
     uint32_t prev_ls_tick = st->tick;
     for (;;) {
@@ -710,13 +738,18 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       }
       double tstep = mono();
       sess.heartbeat();
-      if (guard.tripped() || g_quit || sess.exit_triggered()) break;
+      if (guard.tripped() || g_quit || sess.exit_triggered()) { fault_row(nullptr); break; }
       auto stc = sess.state();
-      if (sess.check_state_once(stc) != Fault::NONE) break;
+      if (sess.check_state_once(stc) != Fault::NONE) { fault_row(stc); break; }
+      if (sim && inject_tick >= 0 && n_ticks == inject_tick && inject_kind == "jspeed") {   // DEV ONLY (--sim): the JOINT_SPEED exit seen on the robot (diy), through the same break path
+        logf("SIM INJECT jspeed at tick %d", n_ticks);
+        sess.emergency(Fault::JOINT_SPEED, "right_wrist_yaw_joint |dq|=30.46 rad/s > 0.90*22.0 (sim inject)"); fault_row(stc); break;
+      }
       if (sess.has_last_cmd()) {
         double dv = (stc->q - sess.last_cmd_q()).cwiseAbs().maxCoeff();
-        div_count = dv > diverge_rad ? div_count + 1 : 0;
-        if (div_count >= gcfg.diverge_ticks) { sess.emergency(Fault::NO_RESPONSE, "|q - q_cmd| " + std::to_string(dv) + " rad > " + std::to_string(diverge_rad) + " for 8 ticks (command not followed)"); break; }
+        const bool inj_noresp = sim && inject_tick >= 0 && n_ticks >= inject_tick && inject_kind == "noresp";   // DEV ONLY (--sim): the NO_RESPONSE exit seen on the robot (kun), real detector path
+        div_count = (dv > diverge_rad || inj_noresp) ? div_count + 1 : 0;
+        if (div_count >= gcfg.diverge_ticks) { sess.emergency(Fault::NO_RESPONSE, "|q - q_cmd| " + std::to_string(dv) + " rad > " + std::to_string(diverge_rad) + " for 8 ticks (command not followed)"); fault_row(stc); break; }
       }
       double el = mono() - t_take;
       sess.set_tick(n_ticks, el);
@@ -726,6 +759,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
         po = ps->tick(to_sample(*stc));
       } catch (const std::exception& e) {
         sess.emergency(Fault::INFERENCE, e.what());
+        fault_row(stc);
         break;
       }
       sess.set_reference(ref_mode == "running" && po.motion_t > lead_in_frames && t_window_end < 0, po.ref_rq, (uint64_t)n_ticks);  // V1.6 A1: reference pelvis attitude for the stability judge (valid = dance running, not lead-in / hold)
@@ -802,9 +836,9 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       R.state_age_send_ms = (float)(1e3 * (mono() - stc->arrival));
       rlog.tick(R);
       prev_tstep = tstep; prev_seq = stc->seq; prev_ls_tick = stc->tick;
-      if (!wok) break;
+      if (!wok) { rlog.fault_arm(R.t_mono, R.n, guard.tripped() ? fault_name(guard.fault()) : "CMD_REJECTED", guard.events().empty() ? std::string() : guard.events().back().detail, "FAULT"); break; }
       n_ticks++;
-      if (step_ms > gcfg.loop_overrun_factor * 1e3 * DT) { sess.emergency(Fault::LOOP_OVERRUN, "control step took " + std::to_string(step_ms) + " ms"); break; }
+      if (step_ms > gcfg.loop_overrun_factor * 1e3 * DT) { sess.emergency(Fault::LOOP_OVERRUN, "control step took " + std::to_string(step_ms) + " ms"); rlog.fault_arm(R.t_mono, R.n, "LOOP_OVERRUN", "control step took " + std::to_string(step_ms) + " ms", "FAULT"); break; }
       // run window over -> (reference stays paused for end_hold_s so the robot settles) -> EXIT hand-back
       const bool window_over = (ref_mode == "paused" && el >= run_s) || (ref_mode == "running" && po.motion_t >= seg_frames);
       if (window_over && t_window_end < 0) { t_window_end = el; if (ref_mode == "running") ps->hold_reference(); }
@@ -838,6 +872,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     else if (run_end == "OPERATOR_QUIT") exit_reason = "operator quit (signal)";
     else exit_reason = result;
   }
+  rlog.fault_update(guard.tripped() ? fault_name(guard.fault()) : (result.empty() ? "NONE" : result), exit_reason, (took && (er.req.decision.cls == "OPERATOR" || er.req.decision.cls == "EMERGENCY")) ? "USER" : "FAULT");
   std::string fev = "[";
   for (size_t i = 0; i < guard.events().size(); i++) {
     auto& e = guard.events()[i];

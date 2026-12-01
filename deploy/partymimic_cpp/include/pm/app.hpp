@@ -92,7 +92,10 @@ struct Site {
   // P5.3: after a recoverable exit the service returns to IDLE once WalkRun is confirmed, the attitude has been quiet for settle_stable_s, the lock is free and the guardian is ready
   double settle_stable_s = 1.0, settle_timeout_s = 20.0;
   double log_preroll_s = 5.0, log_post_exit_s = 2.0;
-  bool log_obs = true, log_state_stream = true;
+  bool log_obs = true, log_state_stream = true;   // Full mode only (compact never writes obs.bin / state_stream.bin)
+  std::string log_mode = "compact";             // V2.6: compact (default) | full (the V2.5 files, untouched)
+  int log_trace_hz = 10;                         // compact: rate of trace_compact.csv (1,2,5,10,25,50)
+  double log_fault_pre_s = 2.0, log_fault_post_s = 1.0;  // compact: fault_snapshot.json window before / after the trigger
   double log_min_free_mb = 100.0;   // admission FAIL below this free space in the log directory (the run could not be recorded)
   // V1.6 announce_wait: after L1+A the service says 开始执行; the runner takes over only after that announcement has FINISHED + announce_wait_s (the audio service gives no completion callback:
   // finish = TtsMaker returned + estimated speaking time, capped at announce_max_s after the announcement began; see EXIT_POLICY.md / README "开始执行播报后等待")

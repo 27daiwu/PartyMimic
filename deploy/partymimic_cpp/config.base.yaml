@@ -156,6 +156,13 @@ runtime:
   # started one after the other. A load chord of a pre-warmed dance reaches READY in a fraction of a second; a dance without a standby is loaded cold (+1.5-3 s, slower on the robot). While a load / run is
   # in progress ALL other standbys are stopped (one runner at a time during the check and the run) and are re-warmed after the run has settled. 1 = default dance only.
   standby_max: 3  # [1, 8]
+  # ---- V2.6 log mode. compact (DEFAULT): per run run_report.json / field_summary.txt / manifest.json / events.jsonl / trace_compact.csv / safety_clips.csv (+ fault_snapshot.json on a fault); no obs.bin, no
+  #      state_stream.bin, no duplicate console / anomaly files. full: the complete V2.5 file set (50 Hz trace.csv, obs.bin, state_stream.bin, exit_frames.csv ...) for replay / Sim2Sim initial states.
+  #      field_summary.txt numbers are computed on the full 50 Hz stream in BOTH modes.
+  log_mode: compact  # compact | full
+  log_trace_hz: 10  # compact trace rate: 1, 2, 5, 10, 25 or 50 Hz (every tick with a safety clip / new limit-margin or tilt extreme / fault is ALSO written)
+  log_fault_pre_s: 2.0  # fault_snapshot.json: 50 Hz data kept from this many seconds before the trigger [0.5, 5] ...
+  log_fault_post_s: 1.0  # ... and this many seconds after it [0.2, 3]
   # ---- V2.6 log rotation (service start + after every settled run): keep the newest log_keep_runs run directories and at most log_max_mb MB of them (oldest first; the current run is never removed).
   log_keep_runs: 20  # [1, 10000]
   log_max_mb: 2048  # [100, 1000000]

@@ -117,6 +117,10 @@ Site Site::from_config(const Config& cfg) {
   s.settle_timeout_s = kv.num("settle_timeout_s", s.settle_timeout_s);
   s.log_preroll_s = kv.num("log_preroll_s", s.log_preroll_s);
   s.log_post_exit_s = kv.num("log_post_exit_s", s.log_post_exit_s);
+  s.log_mode = kv.str("log_mode", s.log_mode);
+  s.log_trace_hz = (int)kv.num("log_trace_hz", s.log_trace_hz);
+  s.log_fault_pre_s = kv.num("log_fault_pre_s", s.log_fault_pre_s);
+  s.log_fault_post_s = kv.num("log_fault_post_s", s.log_fault_post_s);
   s.log_obs = kv.num("log_obs", 1) != 0;
   s.log_state_stream = kv.num("log_state_stream", 1) != 0;
   s.log_min_free_mb = kv.num("log_min_free_mb", s.log_min_free_mb);
@@ -178,7 +182,7 @@ Site Site::from_config(const Config& cfg) {
       "torque_meas_fault_frac", "torque_meas_fault_ticks", "max_tilt_rad", "max_gyro_rad_s", "pos_margin_rad", "target_speed_frac", "torque_cmd_frac", "diverge_rad", "diverge_ticks",
       "loop_overrun_factor", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
       "l2b_hold_s", "exit_confirm_timeout_s", "exit_fsm_poll_s", "exit_dwell_s", "exit_stable_window_s", "exit_min_stable_polls", "exit_mismatch_fail_s", "exit_unconfirmed_hold_s",
-      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "log_keep_runs", "log_max_mb", "announce_s_per_char", "standby_max", "package_id"};
+      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_mode", "log_trace_hz", "log_fault_pre_s", "log_fault_post_s", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "log_keep_runs", "log_max_mb", "announce_s_per_char", "standby_max", "package_id"};
   for (auto& kvp : kv.m) {
     bool k = false;
     for (const char* n : known) k = k || kvp.first == n;
@@ -207,6 +211,10 @@ Site Site::from_config(const Config& cfg) {
   if (!(s.announce_max_s >= 1 && s.announce_max_s <= 10)) bad("config.yaml runtime: announce_max_s must be in [1, 10] s");
   if (!(s.announce_s_per_char >= 0.1 && s.announce_s_per_char <= 1.0)) bad("config.yaml runtime: announce_s_per_char must be in [0.1, 1.0] s");
   if (!(s.standby_max >= 1 && s.standby_max <= 8)) bad("config.yaml runtime: standby_max must be an integer in [1, 8]");
+  if (s.log_mode != "compact" && s.log_mode != "full") bad("config.yaml runtime: log_mode must be compact or full");
+  if (!(s.log_trace_hz == 1 || s.log_trace_hz == 2 || s.log_trace_hz == 5 || s.log_trace_hz == 10 || s.log_trace_hz == 25 || s.log_trace_hz == 50)) bad("config.yaml runtime: log_trace_hz must be one of 1, 2, 5, 10, 25, 50");
+  if (!(s.log_fault_pre_s >= 0.5 && s.log_fault_pre_s <= 5)) bad("config.yaml runtime: log_fault_pre_s must be in [0.5, 5] s");
+  if (!(s.log_fault_post_s >= 0.2 && s.log_fault_post_s <= 3)) bad("config.yaml runtime: log_fault_post_s must be in [0.2, 3] s");
   if (!(s.log_keep_runs >= 1 && s.log_keep_runs <= 10000)) bad("config.yaml runtime: log_keep_runs must be an integer in [1, 10000]");
   if (!(s.log_max_mb >= 100 && s.log_max_mb <= 1000000)) bad("config.yaml runtime: log_max_mb must be in [100, 1000000]");
   return s;

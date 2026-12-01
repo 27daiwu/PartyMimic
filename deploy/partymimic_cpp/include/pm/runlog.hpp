@@ -42,6 +42,7 @@ enum TickFlag : uint32_t {
   TF_CLIP = 1u << 3,         // the safety guard changed at least one joint of this command
   TF_TICK_GAP = 1u << 4,     // the robot-side lowstate tick jumped by more than expected (lost lowstate samples since the previous control tick)
   TF_SLOW_INFER = 1u << 5,   // inference > 15 ms
+  TF_FAULT_TICK = 1u << 6,   // V2.6: the row of the tick on which a fault / exit trigger was NOTICED (written from the break path, before the exit procedure; no command was sent for it)
 };
 
 struct TickRec {  // everything one control tick needs to be analysed / replayed offline (plain data: memcpy-able)
@@ -181,9 +182,13 @@ struct LogOptions {
   std::string obs_layout_json = "[]";   // [{"name":"proprio","dim":930},...]
   double preroll_s = 5.0;
   bool obs_bin = true, state_stream = true;
+  bool compact = false;                 // V2.6 compact mode: no obs.bin / state_stream.bin / exit_frames.csv; the 50 Hz trace is a TRANSIENT file that finalize turns into trace_compact.csv
+  int trace_hz = 10;                    // compact: trace_compact.csv rate
+  double fault_pre_s = 2.0, fault_post_s = 1.0;  // fault_snapshot.json windows (50 Hz)
   size_t tick_cap = 1024, state_cap = 8192, frame_cap = 2048, clip_cap = 8192, event_cap = 8192;
   bool install_crash_handlers = true;
   std::string tag = "runner";
+  std::vector<double> pos_lo, pos_hi;   // joint limits: compact trace limit-margin column / extreme detection
   std::vector<double> effort_lim;       // per joint [Nm]: lets the writer thread compute the per-tick saturation columns (empty = those columns are nan)
   double dev_stall_s = 0;   // DEV/TEST ONLY (--sim): the writer thread sleeps this long once, right after the first tick record (proves the control loop never waits for the disk)
 };
@@ -202,6 +207,13 @@ class RunLogger {
   void state(const LinkState& s);         // DDS reader thread
   bool frame(const FrameRec& f);
   bool clip(const ClipRow& c);
+  // V2.6 fault snapshot (fault_snapshot.json). fault_arm: called ONCE by the control thread when it notices a fault / exit trigger, right AFTER the faulting tick's row was enqueued (so the trigger
+  // tick is always in the trace) and BEFORE the exit procedure goes on. Lock-free (fixed buffers + one release store). Every tick passes through the writer thread, which keeps the last
+  // fault_pre_s at 50 Hz in its own ring: it freezes the pre-window, writes a PARTIAL fault_snapshot.json at once (a crash keeps it), collects fault_post_s of post data (lowstate samples + exit
+  // command frames) and writes the final file. class: "FAULT" (full record) | "USER" (START x2 / L2+B / e-stop / signal: light record, 0.5 s before, no post window).
+  void fault_arm(double t_trigger, uint32_t tick, const std::string& fault, const std::string& detail, const std::string& cls);
+  // the runner refines fault / detail / class once the exit verdict is known (any thread except the control tick path)
+  void fault_update(const std::string& fault, const std::string& detail, const std::string& cls);
   // state stream: samples are kept in a ring (pre-roll) until begin_stream(); then written to state_stream.bin until end_stream()
   void begin_stream();
   void end_stream();

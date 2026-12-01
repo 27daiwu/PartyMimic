@@ -332,8 +332,9 @@ class Service {
     std::lock_guard<std::mutex> lk(sev_m_);
     char b[160];
     snprintf(b, sizeof b, "{\"t_mono\":%.6f,\"wall\":%.4f,\"kind\":\"%s\"", mono(), wall(), kind.c_str());
-    std::string line = b + (fields.empty() ? std::string() : "," + fields) + "}\n";
-    for (const std::string& f : {P_.logs + "/service_events.jsonl", run_dir_.empty() || !run_active_ ? std::string() : run_dir_ + "/service_events.jsonl"}) {
+    std::string line = b + std::string(",\"src\":\"service\"") + (fields.empty() ? std::string() : "," + fields) + "}\n";
+    // V2.6: ONE event stream per run - the service's events of a run go into that run's events.jsonl (next to the runner's); everything is also kept in logs/service_events.jsonl (service timeline)
+    for (const std::string& f : {P_.logs + "/service_events.jsonl", run_dir_.empty() || !run_active_ ? std::string() : run_dir_ + "/events.jsonl"}) {
       if (f.empty()) continue;
       FILE* fp = fopen(f.c_str(), "a");
       if (fp) { fputs(line.c_str(), fp); fclose(fp); }
@@ -842,6 +843,7 @@ void Service::reset_run_state() {
     escalation_latched_ = false;
   }
   m_->user_abort = false; m_->escalated = false; m_->g_warned = false; m_->exit_recoverable = false; m_->deadline = m_->abort_deadline = -1;
+  if (site_.log_mode != "full" && !run_dir_.empty() && file_exists(run_dir_ + "/console.log")) ::unlink((run_dir_ + "/runner.out").c_str());   // V2.6 compact: runner.out duplicates console.log
   { const std::string rs = rotate_logs(P_.logs, site_.log_keep_runs, site_.log_max_mb, run_dir_); if (!rs.empty()) logf("%s", rs.c_str()); }
     svc_event("run_state_cleared", jstr("note", "go/status files removed, phase + abort/escalation flags reset; the next runner is a new process (fresh Policy history, previous action and reference index)"));
 }

@@ -461,6 +461,9 @@ FinalizeResult finalize_run(const std::string& dir, const std::string& base_repo
   size_t cut = std::min(report.find(",\"attitude_extremes\":"), report.find(",\"timing\":"));
   if (cut != std::string::npos) report = report.substr(0, cut) + "}";
   Limits L = load_limits(manifest);
+  std::string log_mode;   // V2.6: manifest log_mode ("compact" | "full"); logs of V2.5 and older have none = full
+  jstring(manifest, "log_mode", log_mode);
+  const bool compact = log_mode == "compact";
 
   // ---- trace
   Csv tr;
@@ -970,9 +973,12 @@ FinalizeResult finalize_run(const std::string& dir, const std::string& base_repo
           "\"mode\":" + q(mode_s) + ",\"run_s\":" + num(man_run_s) + ",\"authority\":" + num(man_auth) + ",\"reconstructed_from_logs\":true" + tail;
   }
   write_atomic(dir + "/run_report.json", out);
-  write_atomic(dir + "/anomaly_summary.json", aj + "\n");
-  write_atomic(dir + "/anomaly_summary.txt", at);
+  if (!compact) {   // compact: the anomaly section lives in run_report.json ("anomaly") and the one-page summary in field_summary.txt; no duplicate files
+    write_atomic(dir + "/anomaly_summary.json", aj + "\n");
+    write_atomic(dir + "/anomaly_summary.txt", at);
+  }
   write_atomic(dir + "/field_summary.txt", FS.text);
+  if (compact && !getenv("PM_KEEP_TRACE50") && file_exists(dir + "/trace_compact.csv") && file_exists(dir + "/trace.csv")) ::unlink((dir + "/trace.csv").c_str());   // the transient 50 Hz stream was only needed for the numbers above
   R.report = out;
   R.text = at;
   return R;
@@ -1012,6 +1018,37 @@ int logtool_check(const std::string& dir, bool quiet_pass) {
     jstring(manifest, "policy_onnx", ep, sx); jstring(manifest, "policy_params", epar, sx); jstring(manifest, "motion_bin", em, sx);
     bool a = !ep.empty() && pol == ep, bb = !epar.empty() && par == epar, c = !em.empty() && mot == em;
     C.ok(a && bb && c, "manifest_frozen_hashes", std::string("policy ") + (a ? "OK" : "MISMATCH " + pol) + ", params " + (bb ? "OK" : "MISMATCH") + ", motion " + (c ? "OK" : "MISMATCH") + ", program " + ver);
+  }
+  std::string lmode;
+  jstring(manifest, "log_mode", lmode);
+  if (lmode == "compact") {   // V2.6 compact layout: trace_compact.csv (+ fault_snapshot.json); no obs.bin / state_stream.bin / 50 Hz trace
+    Csv ct;
+    const bool hc = ct.load(dir + "/trace_compact.csv");
+    C.ok(hc && !ct.rows.empty(), "trace_compact.csv", hc ? std::to_string(ct.rows.size()) + " rows, " + std::to_string(ct.hdr.size()) + " columns" : "missing");
+    if (hc && !ct.rows.empty()) {
+      const int c_t = ct.col("t"), c_q = ct.col("q:" + std::string(ct.hdr.size() > 30 ? ct.hdr[30].substr(2) : ""));
+      bool ord = true, fin = true;
+      for (size_t i = 1; i < ct.rows.size(); i++) if (c_t >= 0 && !(ct.rows[i][c_t] >= ct.rows[i - 1][c_t])) ord = false;
+      for (auto& r : ct.rows) if (c_q >= 0) for (int j = 0; j < N; j++) fin = fin && std::isfinite(r[c_q + j]);
+      C.ok(ord, "trace_compact_time_order", "t non-decreasing");
+      C.ok(fin, "trace_compact_measured_finite", "q finite in every row");
+    }
+    bool faulted = false;
+    { std::string res; jstring(report, "result", res); faulted = res != "COMPLETED" && res != "ABORTED_BEFORE_ARM" && res != "REFUSED" && res != "GO_REFUSED" && !res.empty() && took; }
+    if (file_exists(dir + "/fault_snapshot.json")) { std::string fsn; read_file(dir + "/fault_snapshot.json", fsn); C.ok(fsn.find("\"fault_row\":true") != std::string::npos, "fault_snapshot", "present, trigger tick row included"); }
+    else if (faulted) C.rec("WARN", "fault_snapshot", "no fault_snapshot.json although the run did not complete normally");
+    auto evs2 = read_event_lines(dir);
+    C.ok(!evs2.empty(), "events.jsonl", std::to_string(evs2.size()) + " events");
+    bool st_ev = false, crash2 = false;
+    for (auto& e : evs2) { std::string k; jstring(e, "kind", k); st_ev = st_ev || k == "log_stats"; crash2 = crash2 || k == "CRASH"; }
+    C.ok(!crash2, "no_crash_marker", crash2 ? "CRASH event present" : "none");
+    C.rec(st_ev ? "PASS" : "WARN", "log_stats_event", st_ev ? "present (logger closed cleanly)" : "missing (process died before closing the logger)");
+    if (has_r) {
+      const bool has_tail = report.find(",\"timing\":") != std::string::npos && report.find("\"anomaly\":") != std::string::npos;
+      C.ok(has_tail, "run_report_finalized", has_tail ? "timing / safety_clips / logging / anomaly sections present" : "finalize has not run");
+    }
+    printf("LOGCHECK %s: %d pass, %d warn, %d fail\n", C.fail ? "FAIL" : "PASS", C.pass, C.warn, C.fail);
+    return C.fail ? 1 : 0;
   }
   Csv tr;
   bool ht = tr.load(dir + "/trace.csv");
