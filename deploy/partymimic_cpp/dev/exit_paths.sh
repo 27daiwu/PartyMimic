@@ -73,9 +73,9 @@ scn_clean() {
   lat
   check "motion window = 50 control ticks @50 Hz" 'n=$(tail -n +2 "$R/trace.csv" | wc -l); [ "$n" -ge 45 ] && [ "$n" -le 55 ]'
   check "P5.3 race fix: the guardian ending by itself after the hand-back is NOT a CRITICAL (no SIGTERM to the runner)" '! log_has "CRITICAL" && ! log_has "guardian dead"'
-  check "voice: 服务已启动 / 正在加载 / 准备就绪 / 开始执行 / 执行完成" 'for t in 服务已启动 正在加载 准备就绪 开始执行 执行完成; do sim_has "TTS.\"text\":\"$t\"" || exit 1; done'
+  check "voice: exactly the announcements 程序启动成功 / 检查中 / 舞蹈准备就绪 / 开始舞蹈，请保持安全距离 (the result 执行完成 is NOT spoken)" 'for t in 程序启动成功 检查中 舞蹈准备就绪 "开始舞蹈，请保持安全距离"; do sim_has "TTS.\"text\":\"$t\"" || exit 1; done; ! sim_has "TTS.*执行完成" && ! sim_has "TTS.*服务已启动"'
   stop_env
-  check "voice: 已退出 at service stop" 'sim_has "TTS.\"text\":\"已退出\""'
+  check "no voice at service stop (log only)" '! sim_has "TTS.*已退出"'
 }
 scn_abort_ready() {
   echo "== S2 START x2 while READY: abort BEFORE control (nothing may reach the robot)"
@@ -86,7 +86,7 @@ scn_abort_ready() {
   check "runner ended before taking control" 'waitfor "$LG/service.log" "runner ended before taking control" 15'
   sleep 1
   check "robot never switched to user control, no user_lowcmd frame" '! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "first damping"'
-  check "service back to IDLE and voice says cancelled" 'log_has "back to IDLE" && sim_has "TTS.*已退出"'
+  check "service back to IDLE and voice says 急停" 'log_has "back to IDLE" && sim_has "TTS.*急停"'
   stop_env
 }
 
@@ -100,7 +100,7 @@ scn_abort_run() {
   check "NO damping frames (kp=0) on the WALKRUN path; WalkRun restored (fsm 802) and confirmed" '! sim_has "first damping user_lowcmd frame" && sim_has "SwitchToInternalCtrl mode=2(WALKRUN) -> fsm 802"'
   check "report: EXITED_WALKRUN, reason REMOTE_STOP, recovery_ok, final fsm 802" '[ "$(rj .summary.result)" = EXITED_WALKRUN ] && rj .summary.exit_reason | grep -q "^REMOTE_STOP" && [ "$(rj .summary.recovery_ok)" = true ] && [ "$(rj .summary.final_fsm)" = 802 ]'
   lat; check "timing: detect->rpc_sent < 20 ms" 'lt "$(rj .exit_detail.detect_to_rpc_sent_ms)" 20'
-  check "voice: 已退出 (operator stop, WalkRun confirmed)" 'sim_has "TTS.*已退出"'
+  check "voice: 急停 (START x2 detected), the result itself is log only" 'sim_has "TTS.*急停" && ! sim_has "TTS.*已退出"'
   stop_env
 }
 scn_guardian() {
@@ -113,7 +113,7 @@ scn_guardian() {
   G=$(ls -t $LG/guardian/*.json | head -1)
   check "guardian: WALKRUN at once, no damping frames, fsm 802, result EXITED_WALKRUN" '! sim_has "first damping user_lowcmd frame" && sim_has "SwitchToInternalCtrl mode=2(WALKRUN) -> fsm 802" && [ "$(jq -r .result "$G")" = EXITED_WALKRUN ] && [ "$(jq -r .recovery_ok "$G")" = true ]'
   echo "  [info] guardian detect->rpc_sent = $(jq -r .exit_detail.detect_to_rpc_sent_ms "$G") ms (includes SIGKILL+reap $(jq -r .kill_ms "$G") ms)"
-  check "V1.6.1: abnormal end announced with the REAL result (异常已交还), NO HOLD, and the service settles back to IDLE by itself (no ack)" 'log_has "ABNORMAL end" && ! log_has "HOLD:" && log_has "guardian take-over result=EXITED_WALKRUN" && sim_has "TTS.*异常已交还" && waitfor "$LG/state.json" "\"state\":\"IDLE\"" 40'
+  check "V1.6.1: abnormal end logged with the REAL result (not spoken), NO HOLD, and the service settles back to IDLE by itself (no ack)" 'log_has "ABNORMAL end" && ! log_has "HOLD:" && log_has "guardian take-over result=EXITED_WALKRUN" && ! sim_has "TTS.*异常已交还" && waitfor "$LG/state.json" "\"state\":\"IDLE\"" 40'
   stop_env
 }
 scn_fault() {
@@ -123,7 +123,7 @@ scn_fault() {
   sleep 1
   check "report: FALLEN_PASSIVE, fault TILT, requested/final PASSIVE, final fsm 1, no WalkRun request" '[ "$(rj .summary.result)" = FALLEN_PASSIVE ] && [ "$(rj .summary.fault)" = TILT ] && [ "$(rj .summary.requested_mode)" = PASSIVE ] && [ "$(rj .summary.final_fsm)" = 1 ] && ! sim_has "REQUEST mode=2" && sim_has "(PASSIVE) -> fsm 1" && sim_has "first damping user_lowcmd frame"'
   check "service state.json: last_result FALLEN_PASSIVE, last_final_fsm 1, last_recovery_ok ..." '[ "$(jq -r .last_result "$LG/state.json")" = FALLEN_PASSIVE ] && [ "$(jq -r .last_final_fsm "$LG/state.json")" = 1 ]'
-  check "voice: 恢复失败" 'sim_has "TTS.*恢复失败"'
+  check "result FALLEN_PASSIVE is logged, not spoken" 'log_has "run result=FALLEN_PASSIVE" && ! sim_has "TTS.*恢复失败"'
   lat
   stop_env
 }
@@ -135,7 +135,7 @@ scn_blocked() {
   press $KEY_GO 0.5
   sleep 1
   check "no RPC switch, no user_lowcmd frame" '! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "first damping"'
-  check "voice says blocked" 'sim_has "TTS.*检查失败"'
+  check "BLOCKED result logged, not spoken" 'log_has "run result=BLOCKED" && ! sim_has "TTS.*检查失败"'
   stop_env
 }
 scn_term() {
@@ -191,7 +191,7 @@ scn_unstable() {
   check "timing: lowstate-sample -> rpc_sent < 20 ms (one control period)" 'lt "$(rj .exit_detail.event_to_rpc_sent_ms)" 20'
   D=$(sim_delta "tilt hook published" "REQUEST mode=2"); echo "  [info] END-TO-END (sim publishes the tilted sample -> sim receives SwitchToInternalCtrl) = $D ms"
   check "end-to-end tilt onset -> RPC arrival at the robot < 20 ms" 'lt "$D" 20'
-  check "voice: 异常已交还 (said after the RPC, WalkRun confirmed)" 'sim_has "TTS.*异常已交还"'
+  check "result EXITED_WALKRUN logged (not spoken)" 'log_has "run result=EXITED_WALKRUN" && ! sim_has "TTS.*异常已交还"'
   stop_env
 }
 scn_oem_fall() {
@@ -204,7 +204,7 @@ scn_oem_fall() {
   check "report: WALKRUN_RECOVERY_FAILED, rpc_code 0, final_fsm 1, final_mode PASSIVE, recovery_ok=false" '[ "$(rj .summary.result)" = WALKRUN_RECOVERY_FAILED ] && [ "$(rj .exit_detail.rpc_code)" = 0 ] && [ "$(rj .summary.final_fsm)" = 1 ] && [ "$(rj .summary.final_mode)" = PASSIVE ] && [ "$(rj .summary.recovery_ok)" = false ] && [ "$(rj .summary.restored_to_entry_fsm)" = false ]'
   check "no extra RPC needed when fsm is already 1 (final PASSIVE)" '[ "$(sim_count "REQUEST mode=")" = 1 ]'
   check "service: HOLD + state.json shows the failed recovery" '[ "$(jq -r .last_recovery_ok "$LG/state.json")" = false ] && [ "$(jq -r .last_final_fsm "$LG/state.json")" = 1 ] && log_has "RECOVERY NOT CONFIRMED"'
-  check "voice: 恢复失败 (not 执行完成)" 'sim_has "TTS.*恢复失败" && ! sim_has "TTS.*执行完成"'
+  check "recovery failure logged, never 执行完成 spoken" 'log_has "RECOVERY NOT CONFIRMED" && ! sim_has "TTS.*执行完成"'
   lat
   stop_env
 }
@@ -216,7 +216,7 @@ scn_recovery_fail() {
   check "(a) HOLD rc=11" 'waitfor "$LG/service.log" "RUN FINISHED rc=11" 40'
   sleep 1
   check "(a) result WALKRUN_RECOVERY_FAILED, rpc 0, final fsm 1, mode_matched/recovery false, not COMPLETED" '[ "$(rj .summary.result)" = WALKRUN_RECOVERY_FAILED ] && [ "$(rj .exit_detail.rpc_code)" = 0 ] && [ "$(rj .summary.final_fsm)" = 1 ] && [ "$(rj .summary.recovery_ok)" = false ] && [ "$(rj .summary.exit_confirmed)" = false ] && ! grep -q "\"result\":\"COMPLETED\"" "$(latest_report)/run_report.json"'
-  check "(a) voice 恢复失败, never 执行完成" 'sim_has "TTS.*恢复失败" && ! sim_has "TTS.*执行完成"'
+  check "(a) recovery failure logged, never 执行完成 spoken" 'log_has "RECOVERY NOT CONFIRMED" && ! sim_has "TTS.*执行完成"'
   stop_env
   echo "  -- (b) WALKRUN request ignored (rpc 0, fsm stays 1000): PASSIVE request follows with damping frames"
   start_env rf_b --ignore-walkrun -- --run-s 1.0
@@ -237,7 +237,7 @@ scn_recovery_fail() {
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   check "(d) HOLD rc=5" 'waitfor "$LG/service.log" "RUN FINISHED rc=5" 60'
   sleep 1
-  check "(d) HANDBACK_UNCONFIRMED, voice 检查失败" '[ "$(rj .summary.result)" = HANDBACK_UNCONFIRMED ] && [ "$(rj .summary.recovery_ok)" = false ] && sim_has "TTS.*检查失败"'
+  check "(d) HANDBACK_UNCONFIRMED, logged only" '[ "$(rj .summary.result)" = HANDBACK_UNCONFIRMED ] && [ "$(rj .summary.recovery_ok)" = false ] && log_has "run result=HANDBACK_UNCONFIRMED" && ! sim_has "TTS.*检查失败"'
   stop_env
 }
 scn_estop() {
@@ -249,7 +249,7 @@ scn_estop() {
   check "report: EMERGENCY_PASSIVE, fault ESTOP, final fsm 1" '[ "$(rj .summary.result)" = EMERGENCY_PASSIVE ] && [ "$(rj .summary.fault)" = ESTOP ] && [ "$(rj .summary.final_fsm)" = 1 ] && [ "$(rj .summary.requested_mode)" = PASSIVE ]'
   check "sim: PASSIVE request only (no WALKRUN), damping frames" 'sim_has "REQUEST mode=1" && ! sim_has "REQUEST mode=2" && sim_has "first damping user_lowcmd frame"'
   lat; check "timing: detect->rpc_sent < 10 ms" 'lt "$(rj .exit_detail.detect_to_rpc_sent_ms)" 10'
-  check "voice: 紧急被动" 'sim_has "TTS.*紧急被动"'
+  check "e-stop result logged (e-stop file: no phrase)" 'log_has "run result=EMERGENCY_PASSIVE" && ! sim_has "TTS.*紧急被动"'
   rm -f /tmp/partymimic_cpp_ESTOP
   stop_env
 }
@@ -273,7 +273,7 @@ scn_l2b() {
   setkeys 0x0; sleep 1
   check "report: EMERGENCY_PASSIVE, fault REMOTE_DAMP, final fsm 1, PASSIVE only" '[ "$(rj .summary.result)" = EMERGENCY_PASSIVE ] && [ "$(rj .summary.fault)" = REMOTE_DAMP ] && [ "$(rj .summary.final_fsm)" = 1 ] && sim_has "REQUEST mode=1" && ! sim_has "REQUEST mode=2" && sim_has "first damping user_lowcmd frame"'
   lat; check "timing: detect->rpc_sent < 10 ms" 'lt "$(rj .exit_detail.detect_to_rpc_sent_ms)" 10'
-  check "voice: 紧急被动" 'sim_has "TTS.*紧急被动"'
+  check "voice: 阻尼模式 (L2+B)" 'sim_has "TTS.*阻尼模式" && log_has "run result=EMERGENCY_PASSIVE"'
   stop_env
 }
 scn_race() {
@@ -324,7 +324,7 @@ scn_inject() {
     sleep 1
     check "[$kind] fault $fault -> EXITED_WALKRUN, WalkRun confirmed, no damping frames" '[ "$(rj .summary.fault)" = '$fault' ] && [ "$(rj .summary.result)" = EXITED_WALKRUN ] && [ "$(rj .summary.final_fsm)" = 802 ] && ! sim_has "first damping user_lowcmd frame"'
     echo "  [info] [$kind] detect->rpc_sent = $(rj .exit_detail.detect_to_rpc_sent_ms) ms"
-    check "[$kind] voice 异常已交还" 'sim_has "TTS.*异常已交还"'
+    check "[$kind] result EXITED_WALKRUN logged" 'log_has "run result=EXITED_WALKRUN" && ! sim_has "TTS.*异常已交还"'
     stop_env
   done
 }
@@ -342,7 +342,7 @@ scn_arm_fail() {
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   check "ARM_FAILED (rc=4) HOLD" 'waitfor "$LG/service.log" "RUN FINISHED rc=4" 40'
   sleep 1.5
-  check "report ARM_FAILED, no exit RPC (fsm already the entry WalkRun fsm 802), voice 检查失败" '[ "$(rj .summary.result)" = ARM_FAILED ] && [ "$(rj .summary.final_fsm)" = 802 ] && [ "$(rj .exit_detail.skipped_rpc)" = true ] && ! sim_has "REQUEST" && sim_has "TTS.*检查失败"'
+  check "report ARM_FAILED, no exit RPC (fsm already the entry WalkRun fsm 802), logged only" '[ "$(rj .summary.result)" = ARM_FAILED ] && [ "$(rj .summary.final_fsm)" = 802 ] && [ "$(rj .exit_detail.skipped_rpc)" = true ] && ! sim_has "REQUEST" && log_has "run result=ARM_FAILED" && ! sim_has "TTS.*检查失败"'
   stop_env
 }
 scn_caps() {
@@ -424,7 +424,7 @@ scn_guardian_fatal() {
   check "state.json: guardian_fatal true with the reason" 'jq -e ".guardian_fatal == true and (.guardian_why | contains(\"bogus-opt\"))" "$LG/state.json" >/dev/null'
   press $KEY_LOAD 0.5; sleep 1
   check "F1+F3 refused WITH the reason (not the generic text), no runner spawned" 'grep -q "F1+F3 ignored - guardian exited" "$LG/service.log" && grep -q "bogus-opt" "$LG/service.log" && ! grep -q "runner started" "$LG/service.log"'
-  check "voice 检查失败 said (fatal + refusal), robot never touched" 'sim_has "TTS.*检查失败" && ! sim_has "first stiff user_lowcmd frame"'
+  check "fatal + refusal logged (not spoken), robot never touched" 'log_has "guardian cannot start" && ! sim_has "TTS.*检查失败" && ! sim_has "first stiff user_lowcmd frame"'
   unset PM_TEST_GUARDIAN_ARGS
   stop_sh
 }
@@ -447,8 +447,8 @@ scn_log_complete() {
   check "logtool check: files well-formed, rows consistent, time order, frozen hashes" 'ltool check "$R" >"$LG/check.out" 2>&1; grep -q "LOGCHECK PASS" "$LG/check.out"'
   check "bit-exact policy replay: obs.bin through the ONNX model reproduces every logged action (tolerance 1e-6)" 'ltool replay "$R" > "$LG/replay.out" 2>&1; grep -q "REPLAY PASS" "$LG/replay.out"'
   echo "  [info] $(cat "$LG/replay.out" | cut -c1-200)"
-  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.site_conf "$R/manifest.json")" = "$(sha256sum "$HERE/config/site.conf" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V1.8.0 ] && [ "$(jq -r .policy_name "$R/manifest.json")" = robust_d_it12000 ]'
-  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V2.3.0 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
+  check "manifest hashes == sha256sum of the real files (policy, params, motion, executable, config.yaml) and frozen flags" '[ "$(jq -r .sha256.policy_onnx "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy.onnx" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.motion_bin "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/motion.bin" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.policy_params "$R/manifest.json")" = "$(sha256sum "$HERE/assets/ssb/policy_params.txt" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.executable "$R/manifest.json")" = "$(sha256sum "$EXE" | cut -d" " -f1)" ] && [ "$(jq -r .sha256.config_yaml "$R/manifest.json")" = "$(sha256sum "$HERE/config.yaml" | cut -d" " -f1)" ] && [ "$(jq -r ".policy_frozen_ok and .params_frozen_ok and .motion_frozen_ok" "$R/manifest.json")" = true ] && [ "$(jq -r .program_version "$R/manifest.json")" = V2.5.0 ] && [ "$(jq -r .policy_name "$R/run_report.json")" = ssb ]'
+  check "run_report carries the same hashes + version + mode, handover states (pre take-over / take-over)" '[ "$(rrj .sha256.policy_onnx)" = "$(jq -r .sha256.policy_onnx "$R/manifest.json")" ] && [ "$(rrj .program_version)" = V2.5.0 ] && [ "$(rrj .handover.pre_takeover_state.tilt_rad)" != null ] && [ "$(rrj .handover.take_over_state.tilt_rad)" != null ]'
   check "run_report timing (dt / inference / state age / send / DDS loopback), lowstate loss, log stats present; no dropped log records" '[ "$(rrj .timing.dt_ms.p99)" != null ] && [ "$(rrj .timing.infer_ms.max)" != null ] && [ "$(rrj .timing.state_age_ms.max)" != null ] && [ "$(rrj .timing.dds_loopback_ms.max)" != null ] && [ "$(rrj .timing.lowstate_lost_est)" != null ] && [ "$(rrj .logging.dropped.ticks)" = 0 ] && [ "$(rrj .logging.dropped.states)" = 0 ] && [ "$(rrj .logging.complete)" = true ]'
   check "pre-take-over state >= 3.5 s before the first tick, post-exit state >= 1.0 s after the last tick (state_stream.bin)" 'awk -v a="$(rrj .logging.state_preroll_s)" -v b="$(rrj .logging.state_post_exit_s)" "BEGIN{exit !(a>=3.5 && b>=1.0)}"'
   check "state_stream has the full lowstate rate (> 200 samples / s over the recorded span)" 'n=$(rrj .logging.rows.state_stream); span=$(awk -v a="$(rrj .logging.state_stream_t_first)" -v b="$(rrj .logging.state_stream_t_last)" "BEGIN{print b-a}"); awk -v n=$n -v s=$span "BEGIN{exit !(s>4 && n/s>200)}"'
@@ -516,7 +516,7 @@ scn_log_crash() {
   check "logtool check: the surviving files are well-formed (rows equal in trace/obs)" 'ltool check "$R" > "$LG/check.out" 2>&1; ! grep -q "FAIL.*obs_rows_match_trace\|FAIL.*trace" "$LG/check.out"'
   check "replay of the crashed run's ticks is still bit-exact" 'ltool replay "$R" | grep -q "REPLAY PASS"'
   check "guardian take-over log directory with events (take_over, rpc, exit steps), HOLD frames, lowstate stream, report; linked from the crashed run" 'G=$(ls -d "$LG"/guardian/takeover_*/ | tail -1); [ "$(ev_count "${G%/}" take_over)" = 1 ] && [ "$(ev_count "${G%/}" exit_result)" = 1 ] && grep -q ",HOLD," "${G%/}/exit_frames.csv" && [ -s "${G%/}/state_stream.bin" ] && [ -s "${G%/}/run_report.json" ] && [ -e "$R/guardian_takeover" ] && [ -s "$R/guardian_report.json" ]'
-  check "WalkRun recovery by the guardian confirmed (fsm 802) and announced" 'sim_has "SwitchToInternalCtrl mode=2(WALKRUN) -> fsm 802" && sim_has "TTS.*异常已交还"'
+  check "WalkRun recovery by the guardian confirmed (fsm 802) and logged" 'sim_has "SwitchToInternalCtrl mode=2(WALKRUN) -> fsm 802" && log_has "guardian take-over result=EXITED_WALKRUN" && ! sim_has "TTS.*异常已交还"'
   stop_env
   echo "  -- kill -9 variant (no handler can run): files up to the last 10 ms survive"
   go_run logkill -- --run-s 8.0 --ref-mode paused
@@ -531,9 +531,9 @@ scn_modes() {
   echo "== S31 test modes through the REAL entry ./start.sh --mode: modes are INDEPENDENT (no order), check-only is never armed, voice of the mode, history is record only, status.sh, export_logs.sh"
   start_sim_only modes
   run_start_sh --mode check; rc=$?
-  check "mode check: started WITHOUT any authorisation flag, 'never armed', mode named in service.log, voice 仅检查" '[ $rc -eq 0 ] && grep -q "mode check" "$LG/start.out" && grep -q "test mode: check" "$LG/service.log" && sim_has "TTS.*仅检查"'
+  check "mode check: started WITHOUT any authorisation flag, 'never armed', mode named in service.log, voice 程序启动成功 (mode names are not spoken)" '[ $rc -eq 0 ] && grep -q "mode check" "$LG/start.out" && grep -q "test mode: check" "$LG/service.log" && sim_has "TTS.*程序启动成功" && ! sim_has "TTS.*仅检查"'
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30
-  check "F1+F3 in check mode: READY reached, runner finished CHECK_PASSED (read-only), voice 准备就绪" 'waitfor "$LG/service.log" "RUN FINISHED\|runner ended before taking control" 20 && sim_has "TTS.*准备就绪"'
+  check "F1+F3 in check mode: READY reached, runner finished CHECK_PASSED (read-only), voice 舞蹈准备就绪" 'waitfor "$LG/service.log" "RUN FINISHED\|runner ended before taking control" 20 && sim_has "TTS.*准备就绪"'
   sleep 1; R=$(latest_report)
   check "check report: CHECK_PASSED, took_control false, no CRASH_NO_REPORT, anomaly not FAIL" '[ "$(jq -r .result "${R}run_report.json")" = CHECK_PASSED ] && [ "$(jq -r .summary.took_control "${R}run_report.json")" = false ] && ! grep -q CRASH_NO_REPORT "${R}run_report.json" && [ "$(jq -r .anomaly.level "${R}run_report.json")" != FAIL ]'
   press $KEY_GO 0.5; sleep 1.0
@@ -542,7 +542,7 @@ scn_modes() {
   echo "  -- independence: dance first, on an EMPTY history, no --skip-order, no predecessor"
   start_sim_only modes2
   run_start_sh --mode dance --yes; rc=$?
-  check "mode dance starts at once (rc 0), no 'requires' / order refusal anywhere, voice 完整舞蹈" '[ $rc -eq 0 ] && ! grep -qi "requires mode\|skip-order\|PASS record" "$LG/start.out" "$LG/service.log" && sim_has "TTS.*完整舞蹈"'
+  check "mode dance starts at once (rc 0), no 'requires' / order refusal anywhere, the mode name is not spoken" '[ $rc -eq 0 ] && ! grep -qi "requires mode\|skip-order\|PASS record" "$LG/start.out" "$LG/service.log" && ! sim_has "TTS.*完整舞蹈"'
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   check "dance run (7.1 s window) completed through the real entry" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 60'
   sleep 3.5
@@ -558,7 +558,7 @@ scn_modes() {
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   check "hold run finished COMPLETED (3 s window)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40'
   sleep 3.5
-  check "voice 执行完成 said BEFORE the post-exit recording ended (REPORTED phase), run_report names the mode" 'R=$(latest_report); [ "$(jq -r .mode "${R}run_report.json")" = hold ] && jq -s -e "[.[]|select(.kind==\"voice\" and .text==\"执行完成\")]|length==1" "$LG/service_events.jsonl" >/dev/null'
+  check "the result is not spoken (no 执行完成), run_report names the mode" 'R=$(latest_report); [ "$(jq -r .mode "${R}run_report.json")" = hold ] && jq -s -e "[.[]|select(.kind==\"voice\" and .text==\"执行完成\")]|length==0" "$LG/service_events.jsonl" >/dev/null'
   out=$(PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/status.sh" 2>&1)
   check "status.sh: service RUNNING, last result, mode table" 'echo "$out" | grep -q "service: RUNNING" && echo "$out" | grep -q "COMPLETED" && echo "$out" | grep -q "hold"'
   stop_sh
@@ -576,7 +576,7 @@ scn_settle() {
   echo "  -- (a) clean end -> SETTLE -> IDLE, then a SECOND run in the same service"
   start_env settle_a -- --run-s 1.0
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
-  check "run 1 finished (rc=0), service settles (no ack needed) and says it is ready again" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && waitfor "$LG/service.log" "SETTLED: WalkRun confirmed" 30 && sim_has "TTS.*可再次开始"'
+  check "run 1 finished (rc=0), service settles (no ack needed) (the recoverable end is logged, not spoken)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && waitfor "$LG/service.log" "SETTLED: WalkRun confirmed" 30'
   check "no HOLD, no CRITICAL, no ack file needed; state.json IDLE" '! log_has "HOLD:" && ! log_has "CRITICAL" && [ ! -e "$LG/ACK" ] && waitfor "$LG/state.json" "\"state\":\"IDLE\"" 5'
   check "guardian of run 1 ended normally, a new guardian is ready before IDLE (heartbeat fresh)" 'jq -e ".guardian_alive == true" "$LG/state.json" >/dev/null'
   sleep 3.5
@@ -602,7 +602,7 @@ scn_settle() {
   export PM_SIM_INJECT="inference:15"
   go_run settle_c -- --run-s 8.0 --ref-mode paused
   unset PM_SIM_INJECT
-  check "fault exit rc=10, recoverable: settled, no HOLD, voice 异常已交还 then 可再次开始" 'waitfor "$LG/service.log" "recoverable fault, WalkRun recovery confirmed" 30 && waitfor "$LG/service.log" "SETTLED" 30 && ! log_has "HOLD:" && sim_has "TTS.*异常已交还" && sim_has "TTS.*可再次开始"'
+  check "fault exit rc=10, recoverable: settled, no HOLD, nothing of it spoken" 'waitfor "$LG/service.log" "recoverable fault, WalkRun recovery confirmed" 30 && waitfor "$LG/service.log" "SETTLED" 30 && ! log_has "HOLD:" && ! sim_has "TTS.*异常已交还" && ! sim_has "TTS.*可再次开始"'
   press $KEY_LOAD 0.5
   check "F1+F3 loads again after the fault exit (no ack.sh)" 'waitn "$LG/service.log" "READY: model loaded" 2 30'
   stop_env
@@ -742,7 +742,7 @@ scn_timeline() {
   check "manifest records covers_whole_dance (running full window) and the runner logged the timeline line" '[ "$(jq -r .covers_whole_dance "$R/manifest.json")" = true ] && grep -q "timeline: lead-in" "$R/console.log" || grep -q "timeline: lead-in" "$LG/standby.out"'
   stop_env
 }
-# ---------------------------------------------------------------- V1.6 announce_wait: the robot is taken over only after "开始执行" finished + announce_wait_s, and the wait can be cancelled
+# ---------------------------------------------------------------- V1.6 announce_wait: the robot is taken over only after "开始舞蹈，请保持安全距离" finished + announce_wait_s, and the wait can be cancelled
 evt() { jq -r "select(.kind==\"$2\") | .t_mono" "$(latest_report)events.jsonl" 2>/dev/null | head -1; }          # evt <report dir/> <kind>  (first event time)
 evt_in() { jq -r "select(.kind==\"$1\") | $2" "$(latest_report)events.jsonl" 2>/dev/null | head -1; }              # evt_in kind jq-expr
 sv_has() { grep -q -- "$1" "$LG/service_events.jsonl"; }
@@ -771,15 +771,15 @@ scn_v161() {
   echo "  -- (b) plain ./start.sh --sim (no other flag, stdin closed): F1+F3 -> READY -> held for 135 s (the old 120 s timeout is gone) -> L1+A -> FULL dance -> IDLE"
   start_sim_only v161
   run_start_sh; rc=$?
-  check "start.sh (no flag, no prompt): rc 0, mode dance, armed, voice 完整舞蹈" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode dance" "$LG/start.out" && grep -q "armed=1" "$LG/service.log" && sim_has "TTS.*完整舞蹈"'
+  check "start.sh (no flag, no prompt): rc 0, mode dance, armed, voice 程序启动成功" '[ $rc -eq 0 ] && grep -q "READY TO USE (mode dance" "$LG/start.out" && grep -q "armed=1" "$LG/service.log" && sim_has "TTS.*程序启动成功"'
   press $KEY_LOAD 0.5
-  check "F1+F3: model loaded, admission passed, READY, voice 准备就绪" 'waitfor "$LG/service.log" "READY: model loaded" 30 && sim_has "TTS.*准备就绪"'
+  check "F1+F3: model loaded, admission passed, READY, voice 舞蹈准备就绪" 'waitfor "$LG/service.log" "READY: model loaded" 30 && sim_has "TTS.*准备就绪"'
   sleep 135
   check "still READY after 135 s: runner alive, no timeout, state READY, nothing sent to the robot" 'jq -e ".state == \"READY\"" "$LG/state.json" >/dev/null && ! log_has "timed out" && ! log_has "READY timeout" && ! log_has "ended before taking control" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff"'
   press $KEY_GO 0.5
-  check "L1+A after the long READY: voice 开始执行, then the take-over (announcement + 0.5 s wait), the FULL dance (7.1 s window) completes" 'sim_has "TTS.*开始执行" && waitfor "$SD/sim_events.log" "first stiff user_lowcmd frame" 20 && waitfor "$LG/service.log" "RUN FINISHED rc=0" 60'
+  check "L1+A after the long READY: voice 开始舞蹈，请保持安全距离, then the take-over (announcement + announce_wait_s), the FULL dance (7.1 s window) completes" 'sim_has "TTS.*开始舞蹈，请保持安全距离" && waitfor "$SD/sim_events.log" "first stiff user_lowcmd frame" 20 && waitfor "$LG/service.log" "RUN FINISHED rc=0" 60'
   sleep 1; R=$(latest_report)
-  check "run_report: COMPLETED, mode dance, took control, WalkRun confirmed; announce_wait 0.5 s respected" '[ "$(jq -r .result "${R}run_report.json")" = COMPLETED ] && [ "$(jq -r .mode "${R}run_report.json")" = dance ] && [ "$(jq -r .summary.took_control "${R}run_report.json")" = true ] && W0=$(evt "$R" wait_begin) && W1=$(evt "$R" wait_end) && awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 0.5)}"'
+  check "run_report: COMPLETED, mode dance, took control, WalkRun confirmed; announce_wait_s (1.0 s) respected" '[ "$(jq -r .result "${R}run_report.json")" = COMPLETED ] && [ "$(jq -r .mode "${R}run_report.json")" = dance ] && [ "$(jq -r .summary.took_control "${R}run_report.json")" = true ] && W0=$(evt "$R" wait_begin) && W1=$(evt "$R" wait_end) && awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 1.0)}"'
   check "settled back to IDLE by itself (no ack, no HOLD)" 'waitfor "$LG/service.log" "SETTLED" 40 && waitfor "$LG/state.json" "\"state\":\"IDLE\"" 10 && ! log_has "HOLD:"'
   echo "  -- (c) repeat: the same service runs the dance again; START x2 during the run hands back; abnormal end (runner killed) returns to IDLE and a further run works"
   press $KEY_LOAD 0.5
@@ -802,10 +802,11 @@ scn_v161() {
   echo "  -- (d) emergency / protection paths still active in the same build: L2+B, runtime instability, e-stop file (see S5 fault, S9 unstable, S14 estop, S15 l2b) - run those scenarios too"
 }
 scn_announce_wait() {
-  echo "== S39 (V1.6) announce_wait: L1+A -> announce 开始执行 -> announcement FINISHED -> wait announce_wait_s (0.5 s) -> re-verify -> take-over; every step is logged"
+  echo "== S39 (V1.6) announce_wait: L1+A -> announce 开始舞蹈，请保持安全距离 -> announcement FINISHED -> wait announce_wait_s (1.0 s) -> re-verify -> take-over; every step is logged"
   start_env annwait -- --run-s 1.0
   press $KEY_LOAD 0.5
   waitfor "$LG/service.log" "READY: model loaded" 30
+  sleep 6   # the earlier phrases (est. 2.1 s each) are over: the estimate below is the go phrase alone
   press $KEY_GO 0.5
   check "run finished normally (rc 0) after the wait" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40'
   sleep 1
@@ -815,10 +816,10 @@ scn_announce_wait() {
   A0=$(evt "$R" announce_begin); A1=$(evt "$R" announce_done); W0=$(evt "$R" wait_begin); W1=$(evt "$R" wait_end)
   ARM=$(jq -r 'select(.kind=="phase" and .phase=="ARM") | .t_mono' "$R/events.jsonl" | head -1)
   echo "  [info] announce_begin->announce_done $(awk -v a=$A0 -v b=$A1 'BEGIN{printf "%.2f",b-a}') s, wait $(awk -v a=$W0 -v b=$W1 'BEGIN{printf "%.2f",b-a}') s, wait_end->ARM $(awk -v a=$W1 -v b=$ARM 'BEGIN{printf "%.2f",b-a}') s"
-  check "the announcement took its estimate (4 chars: >= 1.2 s) and did not hit the 4 s cap" 'awk -v a=$A0 -v b=$A1 "BEGIN{exit !(b-a >= 1.2 && b-a < 3.5)}"'
-  check "wait after announce_done >= announce_wait_s (0.5 s) and < 0.8 s" 'awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 0.5 && b-a < 0.8)}"'
+  check "the announcement took its estimate (12 characters: 3.9 s) and did not hit the 6 s cap" 'awk -v a=$A0 -v b=$A1 "BEGIN{exit !(b-a >= 3.6 && b-a < 4.6)}"'
+  check "wait after announce_done >= announce_wait_s (1.0 s) and < 1.3 s" 'awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 1.0 && b-a < 1.3)}"'
   check "take-over (phase ARM) comes AFTER wait_end: the robot was not taken over during the announcement or the wait" 'awk -v a=$W1 -v b=$ARM "BEGIN{exit !(b >= a)}"'
-  check "sim: the first stiff user_lowcmd frame is >= announcement + 0.5 s after the voice request" 'T=$(awk "/TTS.*开始执行/{print \$1; exit}" "$SD/sim_events.log"); F=$(awk "/first stiff user_lowcmd frame/{print \$1; exit}" "$SD/sim_events.log"); awk -v t=$T -v f=$F "BEGIN{exit !(f-t >= 1.9)}"'
+  check "sim: the first stiff user_lowcmd frame is >= announcement (3.9 s) + 1.0 s after the voice request" 'T=$(awk "/TTS.*开始舞蹈/{print \$1; exit}" "$SD/sim_events.log"); F=$(awk "/first stiff user_lowcmd frame/{print \$1; exit}" "$SD/sim_events.log"); awk -v t=$T -v f=$F "BEGIN{exit !(f-t >= 4.8)}"'
   stop_env
   echo "  -- announce_wait_s 0 (site/dev override): no extra wait"
   start_env annwait0 -- --run-s 1.0 --announce-wait-s 0
@@ -826,11 +827,11 @@ scn_announce_wait() {
   waitfor "$LG/service.log" "RUN FINISHED rc=0" 40; sleep 1
   check "announce_wait_s 0: wait_begin and wait_end within 0.9 s of each other (only the final re-verification: scan window 0.5 s)" 'W0=$(evt "$(latest_report)" wait_begin); W1=$(evt "$(latest_report)" wait_end); awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a < 0.9)}"'
   stop_env
-  echo "  -- TTS disabled (--no-tts): nothing to wait for, the 0.5 s still applies"
+  echo "  -- TTS disabled (--no-tts): nothing to wait for, announce_wait_s (1.0 s) still applies"
   start_env annnotts -- --run-s 1.0 --no-tts
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30; press $KEY_GO 0.5
   waitfor "$LG/service.log" "RUN FINISHED rc=0" 40; sleep 1
-  check "no audio: announce_done via no_audio at once, wait_end >= 0.5 s after wait_begin, run completed" 'sv_has "\"kind\":\"announce_done\",\"via\":\"no_audio\"" && W0=$(evt "$(latest_report)" wait_begin); W1=$(evt "$(latest_report)" wait_end); awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 0.5)}"'
+  check "no audio: announce_done via no_audio at once, wait_end >= 1.0 s after wait_begin, run completed" 'sv_has "\"kind\":\"announce_done\",\"via\":\"no_audio\"" && W0=$(evt "$(latest_report)" wait_begin); W1=$(evt "$(latest_report)" wait_end); awk -v a=$W0 -v b=$W1 "BEGIN{exit !(b-a >= 1.0)}"'
   stop_env
 }
 scn_cancel_wait() {
@@ -838,7 +839,7 @@ scn_cancel_wait() {
   wait_prologue cancelann -- --run-s 1.0 --announce-wait-s 3.0
   sleep 0.4; dclick
   cancelled_checks start_double_click
-  check "voice says 已退出 and the service is IDLE again (a new F1+F3 is possible)" 'sim_has "TTS.*已退出" && log_has "back to IDLE"'
+  check "voice says 急停 and the service is IDLE again (a new F1+F3 is possible)" 'sim_has "TTS.*急停" && log_has "back to IDLE"'
   stop_env
   wait_prologue cancelwait -- --run-s 1.0 --announce-wait-s 3.0
   wait_after_announce 0.8; dclick
@@ -866,7 +867,7 @@ scn_fsm_wait() {
   wait_prologue fsmwait -- --run-s 1.0 --announce-wait-s 3.0
   wait_after_announce 0.8; echo 1 > "$SD/fsm"
   cancelled_checks fsm_changed
-  check "voice: 检查失败" 'sim_has "TTS.*检查失败"'
+  check "the cancel reason is logged, not spoken" '! sim_has "TTS.*检查失败"'
   stop_env
   wait_prologue tiltwait -- --run-s 1.0 --announce-wait-s 3.0
   wait_after_announce 0.8; echo "0.7 0" > "$SD/tilt"
@@ -902,14 +903,14 @@ cfg_case() {   # cfg_case <name> -> directory with config.yaml (copy) and assets
 scn_admission_fail() {
   echo "== S47 (V1.8) admission failure (hash / identity / foreign status) never reaches READY, never takes over, and never plays 准备就绪"
   local C D
-  echo "  -- (a) assets already differ from the sha256 in config.yaml when the standby runner starts: REFUSED at once, no restart loop, F1+F3 refused"
+  echo "  -- (a) assets already differ from the sha256 in config.yaml when the service starts: it REFUSES TO START (V2.3 identity gate)"
   C=$(cfg_case hash1); rm -f "$C/assets/ssb"; mkdir -p "$C/assets/ssb"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$C/assets/ssb/$(basename "$f")"; done
   rm -f "$C/assets/ssb/policy_params.txt"; cp "$HERE/assets/ssb/policy_params.txt" "$C/assets/ssb/policy_params.txt"; echo "# edited: hash differs from config.yaml" >> "$C/assets/ssb/policy_params.txt"
   PM_ROOT="$C" start_env hash1 -- --run-s 1.0
   sleep 4
-  check "standby runner REFUSED 'ARTIFACT MISMATCH' (status + service log), identity latched (CRITICAL), exactly ONE standby spawn (no restart loop)" 'log_has "runner REFUSED: VERSION MISMATCH" && log_has "CRITICAL: VERSION MISMATCH" && [ "$(grep -c "standby runner started" "$LG/service.log")" -eq 1 ] && sim_has "TTS.*版本不一致"'
+  check "V2.3+: the SERVICE itself refuses to start (identity gate: model file != config.yaml sha256): 'REFUSED TO START', no standby spawned, no runner, nothing spoken" 'log_has "REFUSED TO START: VERSION MISMATCH" && ! log_has "standby runner started" && ! kill -0 "$SVCPID" 2>/dev/null && ! sim_has "TTS"'
   press $KEY_LOAD 0.5; sleep 1
-  check "F1+F3 REFUSED (reason in the log), no runner started, no READY, no 准备就绪, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && ! log_has "pre-warmed runner" && ! log_has "runner started (cold" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl"'
+  check "F1+F3 does nothing (no service is running): no READY, no take-over, nothing sent" '! log_has "READY: model loaded" && ! sim_has "SwitchToUserCtrl" && ! sim_has "TTS"'
   stop_env
   echo "  -- (b) a hash changes AFTER the standby runner started (the V1.6.1 field case): admission BLOCKED; (c) + rogue READY statuses written by ANOTHER pid meanwhile are ignored"
   D=$(cfg_case hash2); rm -f "$D/assets/ssb"; mkdir -p "$D/assets/ssb"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$D/assets/ssb/$(basename "$f")"; done
@@ -920,7 +921,7 @@ scn_admission_fail() {
   press $KEY_LOAD 0.5
   check "BLOCKED: artifact_rehash_at_trigger / frozen hash FAIL reported; service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "artifact_rehash_at_trigger\|artifact_policy_params\|package_identity" "$LG/service.log"'
   sleep 2; kill $ROGUE 2>/dev/null; wait $ROGUE 2>/dev/null
-  check "NEVER READY: no READY line, no 准备就绪 voice, no take-over / stiff frame; voice 版本不一致 (hash problems are named)" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && sim_has "TTS.*版本不一致"'
+  check "NEVER READY: no READY line, no 准备就绪 voice, no take-over / stiff frame; the hash problem is logged, not spoken" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "TTS.*版本不一致"'
   check "the rogue status of another pid was seen and IGNORED (CRITICAL ... IGNORED), never believed" 'log_has "runner_status.json is written by pid 99999" && log_has "IGNORED"'
   check "run_report of the blocked run: result BLOCKED, runner_pid of the real runner, exit code 6; admission.json has the failing item" '[ "$(rj .result)" = BLOCKED ] && [ "$(rj .runner_pid)" != null ] && jq -e "[.[]|select(.pass==false)]|length>=1" "$(latest_report)/admission.json" >/dev/null && jq -e ".ready == false and .n_fail >= 1" "$(latest_report)/ready.json" >/dev/null'
   stop_env
@@ -968,9 +969,9 @@ scn_residue() {
   start_env res3 -- --run-s 1.0
   press $KEY_LOAD 0.5; waitfor "$LG/service.log" "READY: model loaded" 30
   P1=$(stray_runner "$EXE" late); sleep 0.5
-  check "while READY: CRITICAL stale/foreign process, voice 存在残留进程, the READY runner is cancelled (nothing was sent), state back to IDLE" 'waitfor "$LG/service.log" "CRITICAL: STALE / FOREIGN framework process" 10 && waitfor "$LG/service.log" "READY cancelled" 10 && sim_has "TTS.*存在残留进程" && ! sim_has "SwitchToUserCtrl" && waitfor "$LG/service.log" "ended before taking control" 10'
+  check "while READY: CRITICAL stale/foreign process, not spoken, the READY runner is cancelled (nothing was sent), state back to IDLE" 'waitfor "$LG/service.log" "CRITICAL: STALE / FOREIGN framework process" 10 && waitfor "$LG/service.log" "READY cancelled" 10 && ! sim_has "TTS.*存在残留进程" && ! sim_has "SwitchToUserCtrl" && waitfor "$LG/service.log" "ended before taking control" 10'
   press $KEY_LOAD 0.5; sleep 0.5
-  check "F1+F3 REFUSED with the reason while the stray lives (no READY again), voice 存在残留进程" 'log_has "F1+F3 REFUSED" && [ "$(grep -c "READY: model loaded" "$LG/service.log")" -eq 1 ] && jq -e ".blocked | startswith(\"STALE\")" "$LG/state.json" >/dev/null'
+  check "F1+F3 REFUSED with the reason while the stray lives (no READY again), not spoken" 'log_has "F1+F3 REFUSED" && [ "$(grep -c "READY: model loaded" "$LG/service.log")" -eq 1 ] && jq -e ".blocked | startswith(\"STALE\")" "$LG/state.json" >/dev/null'
   press $KEY_GO 0.5
   check "L1+A does nothing dangerous (not READY: ignored); still nothing sent" '! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff"'
   kill -TERM "$P1"; wait "$P1" 2>/dev/null
@@ -984,6 +985,37 @@ scn_residue() {
   kill $FH 2>/dev/null; pkill -f "sleep 40" 2>/dev/null; sleep 0.5
   check "lock released: the same command cleans up (SIGTERM, verified gone), rc 0" 'o=$(PM_LOGS="$LG" "$EXE" procs --sim --cleanup 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "verified gone: runner pid $P1" && ! kill -0 $P1 2>/dev/null'
   kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_control.lock /tmp/partymimic_cpp_guardian.alive
+}
+
+scn_switch() {
+  echo "== S50 (V2.5) multi-dance switching latency: load chord -> READY for the default dance vs the other dances (needs a >= 2-dance package: PM_ROOT_OVERRIDE=<unzipped package>)"
+  start_env switch -- --run-s 1.0
+  ev_t() { jq -r --arg k "$1" --arg m "$2" 'select(.kind==$k and (.msg // .phase // "" | contains($m))) | .t_mono' "$LG/service_events.jsonl" 2>/dev/null | tail -1; }
+  lat_ms() { local a b; a=$(jq -r 'select(.kind=="dance_selected") | .t_mono' "$LG/service_events.jsonl" | tail -1); b=$(jq -r 'select(.kind=="state_note" and (.msg|startswith("READY: model loaded"))) | .t_mono' "$LG/service_events.jsonl" | tail -1); awk -v a="$a" -v b="$b" 'BEGIN{printf "%.0f", (b-a)*1000}'; }
+  local names chords n i
+  mapfile -t names < <(grep -E "^dance " "$LG/service.log" | sed -E 's/^.*dance ([^ :]+).*$/\1/' | awk '!s[$0]++')
+  local kk=(0xC0 0x440 0x4C0 0x480 0x4A0)   # F1+F3, F1+X, F1+F3... (only the ones configured are used: see load: in config.yaml)
+  mapfile -t chordbits < <(python3 - "$PM_ROOT/config.yaml" <<'PY'
+import re,sys
+t=open(sys.argv[1]).read()
+bits={"R1":0x1,"L1":0x2,"START":0x4,"SELECT":0x8,"R2":0x10,"L2":0x20,"F1":0x40,"F3":0x80,"A":0x100,"B":0x200,"X":0x400,"Y":0x800,"UP":0x1000,"RIGHT":0x2000,"DOWN":0x4000,"LEFT":0x8000}
+for m in re.finditer(r"^\s+load:\s*(\S+)",t,re.M):
+    v=0
+    for k in m.group(1).split("+"): v|=bits[k]
+    print(hex(v))
+PY
+)
+  sleep 4   # the pre-warmed standby of the default dance is ready
+  for rep in 1 2; do
+    for i in "${!chordbits[@]}"; do
+      press "${chordbits[$i]}" 0.5
+      waitn "$LG/service.log" "READY: model loaded" $(( (rep-1)*${#chordbits[@]} + i + 1 )) 60
+      echo "  [info] rep $rep dance #$i (${names[$i]:-?}) chord ${chordbits[$i]}: load chord -> READY = $(lat_ms) ms"
+      dclick; sleep "${SWITCH_SETTLE:-7}"   # the standbys are re-warmed one after the other after the run (~1.2 s each); SWITCH_SETTLE=3 shows the first seconds
+    done
+  done
+  check "every dance reached READY" '[ "$(grep -c "READY: model loaded" "$LG/service.log")" -ge $(( 2*${#chordbits[@]} )) ]'
+  stop_env
 }
 
 scn_config() {
@@ -1018,7 +1050,7 @@ keys:
 bogus: 1
 keys:
 "
-  refuse_case badver "framework" "framework: V2.3.0" "framework: V1.8.0"
+  refuse_case badver "framework" "framework: V2.5.0" "framework: V1.8.0"
   refuse_case startkey "START is reserved" "load: F1+F3" "load: F1+START"
   refuse_case dampkey "L2+B" "load: F1+F3" "load: L2+B+F1"
   refuse_case singlekey "at least two keys" "load: F1+F3" "load: F1"
@@ -1044,7 +1076,7 @@ PY
   check "F1+F3 -> dance ssb -> L1+A: COMPLETED, report + manifest name the dance" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .policy_name)" = ssb ] && [ "$(jq -r .dance "$(latest_report)/manifest.json")" = ssb ]'
   sleep 3
   press 0x440 0.5   # F1 (0x40) + X (0x400)
-  check "F1+X selects dance ssb2: the pre-warmed standby (ssb) is replaced by a cold runner for ssb2, READY" 'log_has "load chord F1+X detected (dance ssb2)" && log_has "standby runner stopped, cold runner for .ssb2." && waitn "$LG/service.log" "READY: model loaded" 2 40'
+  check "F1+X selects dance ssb2: its OWN pre-warmed standby takes over (the default dance's standby is stopped), READY" 'log_has "load chord F1+X detected (dance ssb2)" && log_has "its pre-warmed standby (pid .*) takes over" && waitn "$LG/service.log" "READY: model loaded" 2 40'
   waitn "$LG/service.log" "READY: model loaded" 2 40
   press $KEY_GO 0.5
   check "L1+A runs the LOADED dance: second run COMPLETED as ssb2 (own model files, hashes from config.yaml)" 'waitn "$LG/service.log" "RUN FINISHED rc=0" 2 40 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .policy_name)" = ssb2 ] && [ "$(jq -r .dance "$(latest_report)/manifest.json")" = ssb2 ] && [ "$(jq -r .expected.policy_onnx "$(latest_report)/manifest.json")" = "$(sha256sum "$C/assets/ssb2/policy.onnx" | cut -d" " -f1)" ]'
@@ -1058,12 +1090,12 @@ PY
   echo "  -- (c) config.yaml EDITED while the service runs (identity changes): F1+F3 / L1+A refused with VERSION MISMATCH until restarted"
   C=$(cfg_case edit); PM_ROOT="$C" start_env edit -- --run-s 1.0
   echo "# edited while running" >> "$C/config.yaml"; sleep 5
-  check "service notices (CRITICAL config.yaml changed), voice 版本不一致" 'log_has "config.yaml changed on disk after this service started" && sim_has "TTS.*版本不一致"'
+  check "service notices (CRITICAL config.yaml changed), not spoken" 'log_has "config.yaml changed on disk after this service started" && ! sim_has "TTS.*版本不一致"'
   press $KEY_LOAD 0.5; sleep 1
   check "F1+F3 REFUSED, no READY, nothing sent" 'log_has "F1+F3 REFUSED" && ! log_has "READY: model loaded" && ! sim_has "SwitchToUserCtrl"'
   stop_env
 }
 
-SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config)
+SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch)
 for s in "${SCN[@]}"; do "scn_$s"; done
 echo; echo "exit-path checks: $PASS passed, $FAILN failed"; [ $FAILN -eq 0 ]

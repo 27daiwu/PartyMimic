@@ -243,16 +243,16 @@ ExitVerdict classify_exit(const ExitRequest& req, const ExitOutcome& o) {
   v.walkrun_recovered = o.final_mode == "WALKRUN" && o.settled;
   v.recovery_ok = o.confirmed;
   const bool emergency = req.decision.emergency || o.emergency_escalation;
-  if (!o.settled) { v.result = "HANDBACK_UNCONFIRMED"; v.exit_code = 5; v.voice = "检查失败"; v.recovery_ok = false; return v; }
-  if (emergency) { v.result = "EMERGENCY_PASSIVE"; v.exit_code = 12; v.voice = "紧急被动"; return v; }
+  if (!o.settled) { v.result = "HANDBACK_UNCONFIRMED"; v.exit_code = 5; v.recovery_ok = false; return v; }
+  if (emergency) { v.result = "EMERGENCY_PASSIVE"; v.exit_code = 12; return v; }
   if (orig == "WALKRUN") {
     if (o.confirmed && o.final_mode == "WALKRUN") {
-      if (req.decision.normal_end) { v.result = "COMPLETED"; v.exit_code = 0; v.voice = "执行完成"; }
-      else { v.result = "EXITED_WALKRUN"; v.exit_code = 10; v.voice = req.decision.operator_stop ? "已退出" : "异常已交还"; }
-    } else { v.result = "WALKRUN_RECOVERY_FAILED"; v.exit_code = 11; v.voice = "恢复失败"; v.recovery_ok = false; }
+      if (req.decision.normal_end) { v.result = "COMPLETED"; v.exit_code = 0; }
+      else { v.result = "EXITED_WALKRUN"; v.exit_code = 10;  }
+    } else { v.result = "WALKRUN_RECOVERY_FAILED"; v.exit_code = 11; v.recovery_ok = false; }
     return v;
   }
-  v.result = "FALLEN_PASSIVE"; v.exit_code = 13; v.voice = "恢复失败";
+  v.result = "FALLEN_PASSIVE"; v.exit_code = 13;
   return v;
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PartyMimic V1.6.1 - start the remote-controller service. It only LISTENS; the robot never moves until you press the chords (robot standing in the factory WalkRun):
-#   F1+F3 load the policy + real-time checks -> READY (held until L1+A, NO timeout) | L1+A: voice 开始执行, take-over after the voice finished + 0.5 s (config.yaml runtime.announce_wait_s)
+#   F1+F3 load the policy + real-time checks -> READY (held until L1+A, NO timeout) | L1+A: voice 开始舞蹈，请保持安全距离, take-over after the voice finished + announce_wait_s (config.yaml runtime.announce_wait_s)
 #   START x2 abort / hand back to WalkRun | L2+B emergency PASSIVE.  After every run (normal or abnormal) the service settles back to IDLE by itself: F1+F3 / L1+A can be repeated.
 #   ./start.sh                 DEFAULT = the FULL dance (mode dance), armed, ready to use. NO prompt, NO authorisation, NO confirmation of any kind (never reads stdin: works with `< /dev/null`, systemd, ssh -T).
 #   ./start.sh --mode M        another mode: check | hold | exit | clip2 | clip4 | dance        ./start.sh --list   list the modes (EVERY MODE IS INDEPENDENT: any mode, any time)
@@ -90,7 +90,7 @@ done
 if [ $G_OK -eq 1 ]; then
   tail -n 4 "$LOGS/service.log"; echo "guardian alive: OK.   Remote (robot in WalkRun): load chord(s) (./start.sh --list-dances) load+check | go chord run | START x2 abort | L2+B emergency PASSIVE (during the run)"
 else
-  echo "ERROR: the guardian is NOT alive after 15 s - F1+F3 will be refused (voice: 检查失败)."
+  echo "ERROR: the guardian is NOT alive after 15 s - F1+F3 will be refused (reason in logs/service.log)."
   echo "  reason: $(sed -n 's/.*"guardian_why":"\([^"]*\)".*/\1/p' "$LOGS/state.json" 2>/dev/null)"
   echo "  last guardian log: $(ls -t "$LOGS"/guardian/*.log 2>/dev/null | head -1)"; tail -n 3 "$(ls -t "$LOGS"/guardian/*.log 2>/dev/null | head -1)" 2>/dev/null | sed 's/^/    /'
   echo "  The service keeps running (read-only); fix the cause, then ./stop.sh && ./start.sh again."; exit 1

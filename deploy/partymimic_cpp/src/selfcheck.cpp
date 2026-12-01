@@ -8,6 +8,11 @@
 #include <sys/utsname.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 
@@ -64,10 +69,36 @@ int run_selfcheck(int argc, char** argv, const Paths& P0) {
   std::string chords = "go " + P.cfg.go_text + "; ";
   for (auto& d : P.cfg.dances) chords += "load " + d.load_text + " -> " + d.name + "; ";
   rec("2.config", "PASS", fmt("config.yaml valid: %zu dance(s), %zu mode(s); every dance's onnx/params/motion == config.yaml sha256; one robot parameter set; keys: %sSTART x2 / L2+B fixed", P.cfg.dances.size(), P.cfg.modes.size(), chords.c_str()));
+  {  // 2.voice: exactly six whitelisted phrases, each short enough to be spoken in time; the Tts queue rules (non-blocking, de-duplication, emergency priority, bounded) are exercised with a fake speaker
+    bool ok = tts_phrases().size() == 6;
+    for (auto& ph : tts_phrases()) ok = ok && tts_char_count(ph) <= 12;
+    rec("2.voice_phrases", ok ? "PASS" : "FAIL", fmt("%zu phrases: 程序启动成功 / 检查中 / 舞蹈准备就绪 / 开始舞蹈，请保持安全距离 / 急停 / 阻尼模式; GO phrase estimated %.1f s at the default %.2f s per character (announce_max_s %.1f s, announce_wait_s %.1f s after it)", tts_phrases().size(),
+        tts_char_count(PH_GO) * site.announce_s_per_char + 0.3, site.announce_s_per_char, site.announce_max_s, site.announce_wait_s));
+    if (site.announce_max_s < tts_char_count(PH_GO) * site.announce_s_per_char + 0.3 - 1e-9) rec("2.voice_phrases", "WARN", "announce_max_s is shorter than the estimated GO announcement: the take-over would wait only announce_max_s");
+  }
   {
-    bool ok = true;
-    for (auto& m : P.cfg.modes) ok = ok && tts_known(m.voice) && tts_char_count(m.voice) <= 6;
-    rec("2.voice", ok ? "PASS" : "FAIL", ok ? "every mode voice phrase is one of the program's fixed phrases (<= 6 characters)" : "a mode voice phrase is not in the fixed phrase list (pm/tts.hpp)");
+    std::atomic<int> spoken{0};
+    std::vector<std::string> order;
+    std::mutex om;
+    Tts t;
+    t.start_with([&](const std::string& s) { std::this_thread::sleep_for(std::chrono::milliseconds(150)); std::lock_guard<std::mutex> lk(om); order.push_back(s); spoken++; return 0; });
+    double worst = 0;
+    auto timed = [&](const std::string& s) { double t0 = mono(); t.say(s); worst = std::max(worst, mono() - t0); };
+    timed(PH_STARTED);                     // taken by the worker at once (150 ms RPC in flight)
+    sleep_s(0.03);
+    timed(PH_CHECKING); timed(PH_READY); timed(PH_GO);   // queue <= 2: CHECKING is pushed out by GO
+    const bool bounded = t.queued_now() <= 2;
+    timed(PH_START2);                      // emergency: purges the queued normal phrases, goes first
+    timed(PH_START2);                      // identical within 3 s: dropped
+    t.say("检查失败");                     // not whitelisted: never spoken
+    for (int i = 0; i < 100 && spoken.load() < 2; i++) sleep_s(0.05);
+    sleep_s(0.5);
+    bool ordered = order.size() >= 2 && order[0] == PH_STARTED && order[1] == PH_START2;
+    int n_start2 = 0, n_bad = 0;
+    for (auto& o : order) { n_start2 += o == PH_START2; n_bad += !tts_known(o); }
+    const bool ok = bounded && ordered && n_start2 == 1 && n_bad == 0 && worst < 0.005;
+    rec("2.voice_queue", ok ? "PASS" : "FAIL", fmt("worker speaks in its own thread (worst say() call %.0f us while the speaker blocks 150 ms); queue <= 2 %s; emergency first %s (spoken: %zu phrases, 急停 x%d); duplicate dropped; non-whitelisted phrase not spoken %s", worst * 1e6, bounded ? "OK" : "VIOLATED", ordered ? "OK" : "VIOLATED", order.size(), n_start2, n_bad ? "VIOLATED" : "OK"));
+    t.stop(1.0);
   }
 
   // ---- 3 / 4 per dance

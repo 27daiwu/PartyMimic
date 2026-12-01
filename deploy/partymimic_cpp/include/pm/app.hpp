@@ -96,7 +96,8 @@ struct Site {
   double log_min_free_mb = 100.0;   // admission FAIL below this free space in the log directory (the run could not be recorded)
   // V1.6 announce_wait: after L1+A the service says 开始执行; the runner takes over only after that announcement has FINISHED + announce_wait_s (the audio service gives no completion callback:
   // finish = TtsMaker returned + estimated speaking time, capped at announce_max_s after the announcement began; see EXIT_POLICY.md / README "开始执行播报后等待")
-  double announce_wait_s = 0.5, announce_max_s = 4.0, announce_s_per_char = 0.30;
+  double announce_wait_s = 1.0, announce_max_s = 6.0, announce_s_per_char = 0.30;
+  int standby_max = 3;   // V2.5: how many dances keep a PRE-WARMED standby runner while idle (the default dance first, then the others in config order, one at a time); 1 = only the default dance (the V2.3 behaviour)
   static Site from_config(const Config& c);
 };
 

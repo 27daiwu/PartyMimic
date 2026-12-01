@@ -159,11 +159,12 @@ struct Rms { double s = 0, mx = 0; size_t n = 0; void add(double e) { s += e * e
 
 // ---------------------------------------------------------------- V1.9 field summary (one page for the go / no-go after every real run)
 namespace {
+struct FieldExtra { std::string dance, final_mode, requested_mode, exit_class; bool recovery_ok = false, took = false; double final_fsm = -1; };  // V2.5: identity of the run + the WalkRun recovery verdict for the one-page summary
 struct FieldSummary { std::string json, text; double ankle_margin_min = 1e9, shoulder_speed_max = 0, joint_margin_min = 1e9, tau_ratio_max = 0, dq_ratio_max = 0; std::string ankle_joint, margin_joint, tau_joint; double ankle_t = 0, margin_t = 0; };
 // Per joint over the whole run: smallest distance of the MEASURED position to the hard limit (and when), largest |dq|/velocity limit, largest |tau_est|/effort limit, tracking error vs the reference (dance segment only when the
 // trace has a seg column); plus the focus items of the V1.9 field tests (ankle roll margin, shoulder speed), root attitude extremes and the exit.
 FieldSummary field_summary(const Csv& tr, const Limits& L, const std::vector<double>& lo, const std::vector<double>& hi, const std::vector<std::string>& jn, int c_q, int c_dq, int c_tau, int c_ref,
-                           const std::string& result, const std::string& reason, const std::string& fault, const std::string& mode) {
+                           const std::string& result, const std::string& reason, const std::string& fault, const std::string& mode, const FieldExtra& X = FieldExtra()) {
   FieldSummary F;
   if (c_q < 0 || tr.rows.empty() || jn.size() != (size_t)N || lo.size() != (size_t)N || hi.size() != (size_t)N) { F.json = "{\"available\":false}"; F.text = "field summary: not available (no joint columns)\n"; return F; }
   const int c_t = tr.col("t"), c_dt = tr.col("dance_t"), c_seg = tr.col("seg"), c_tilt = tr.col("tilt"), c_roll = tr.col("roll"), c_pitch = tr.col("pitch"), c_yaw = tr.col("yaw");
@@ -186,6 +187,42 @@ FieldSummary field_summary(const Csv& tr, const Limits& L, const std::vector<dou
     if (c_pitch >= 0) pitch_max = std::max(pitch_max, std::fabs(r[c_pitch]));
     if (c_yaw >= 0) { yaw_span_lo = std::min(yaw_span_lo, r[c_yaw]); yaw_span_hi = std::max(yaw_span_hi, r[c_yaw]); }
   }
+  // ---- V2.5: per-run statistics over the DANCE segment: tracking RMS per tick (mean / p95 / max + when), gravity-direction error vs the reference pelvis, torque ratios by joint group, saturation share, guard rewrite share
+  struct Stat { std::vector<double> v; double mx = -1, t_mx = 0, dt_mx = -99; void add(double x, double t, double dt) { v.push_back(x); if (x > mx) { mx = x; t_mx = t; dt_mx = dt; } }
+                double mean() const { double s = 0; for (double x : v) s += x; return v.empty() ? 0 : s / (double)v.size(); }
+                double p95() const { if (v.empty()) return 0; std::vector<double> w = v; std::sort(w.begin(), w.end()); return w[std::min(w.size() - 1, (size_t)(0.95 * (double)w.size()))]; } };
+  Stat trk, grav;
+  int c_tpd = -1, c_cn = tr.col("clip_n"), c_qw = tr.col("quat_w"), c_rqw = tr.col("ref_rq_w");
+  for (size_t i = 0; i < tr.hdr.size(); i++) if (tr.hdr[i].rfind("tau_pd:", 0) == 0) { c_tpd = (int)i; break; }
+  auto grp = [&](int j) { const std::string& n = jn[j]; return (n.find("hip") != std::string::npos || n.find("knee") != std::string::npos || n.find("ankle") != std::string::npos) ? 0 : (n.find("waist") != std::string::npos ? 1 : 2); };
+  double g_tau[3] = {0, 0, 0}, g_tau_t[3] = {0, 0, 0}, g_cmd[3] = {0, 0, 0};
+  int g_tau_j[3] = {-1, -1, -1};
+  long n_dance = 0, n_sat = 0, n_sat_g[3] = {0, 0, 0}, n_clip = 0, n_cmdrows = 0;
+  double clip_joints = 0;
+  for (const auto& r : tr.rows) {
+    const double t = c_t >= 0 ? r[c_t] : 0, dtt = c_dt >= 0 ? r[c_dt] : -99;
+    const bool dance = c_seg < 0 || r[c_seg] == 1.0;
+    if (c_cn >= 0) { n_cmdrows++; if (r[c_cn] > 0) { n_clip++; clip_joints += r[c_cn]; } }
+    if (!dance) continue;
+    n_dance++;
+    if (c_ref >= 0) { double e2 = 0; for (int j = 0; j < N; j++) { const double e = r[c_q + j] - r[c_ref + j]; e2 += e * e; } trk.add(std::sqrt(e2 / N), t, dtt); }
+    if (c_qw >= 0 && c_rqw >= 0) {
+      auto up = [](double w, double x, double y, double z) { const double n = std::sqrt(w * w + x * x + y * y + z * z); if (!(n > 1e-9)) return std::array<double, 3>{0, 0, 1}; w /= n; x /= n; y /= n; z /= n; return std::array<double, 3>{2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}; };
+      const auto a = up(r[c_qw], r[c_qw + 1], r[c_qw + 2], r[c_qw + 3]), b2 = up(r[c_rqw], r[c_rqw + 1], r[c_rqw + 2], r[c_rqw + 3]);
+      grav.add(std::acos(std::max(-1.0, std::min(1.0, a[0] * b2[0] + a[1] * b2[1] + a[2] * b2[2]))), t, dtt);
+    }
+    if (c_tau >= 0 && L.ok) {
+      bool any = false, gany[3] = {false, false, false};
+      for (int j = 0; j < N; j++) {
+        const int g = grp(j);
+        const double te = std::fabs(r[c_tau + j]) / L.effort_lim[j];
+        if (te > g_tau[g]) { g_tau[g] = te; g_tau_j[g] = j; g_tau_t[g] = t; }
+        if (c_tpd >= 0) { const double tc = std::fabs(r[c_tpd + j]) / L.effort_lim[j]; g_cmd[g] = std::max(g_cmd[g], tc); if (tc >= 0.98) { any = true; gany[g] = true; } }
+      }
+      if (any) n_sat++;
+      for (int g = 0; g < 3; g++) if (gany[g]) n_sat_g[g]++;
+    }
+  }
   auto idx_of = [&](const char* n) { for (int j = 0; j < N; j++) if (jn[j] == n) return j; return -1; };
   const int la = idx_of("left_ankle_roll_joint"), ra = idx_of("right_ankle_roll_joint");
   for (int j : {la, ra}) if (j >= 0 && js[j].mg < F.ankle_margin_min) { F.ankle_margin_min = js[j].mg; F.ankle_joint = jn[j]; F.ankle_t = js[j].t_mg; }
@@ -204,7 +241,13 @@ FieldSummary field_summary(const Csv& tr, const Limits& L, const std::vector<dou
   j += "],\"focus\":{\"ankle_roll_min_margin_rad\":" + num(F.ankle_margin_min < 1e8 ? F.ankle_margin_min : 0) + ",\"ankle_roll_min_margin_joint\":" + q(F.ankle_joint) + ",\"ankle_roll_min_margin_t_rel\":" + num(F.ankle_t) +
        ",\"shoulder_speed_ratio_max\":" + num(F.shoulder_speed_max) + ",\"joint_speed_ratio_max\":" + num(F.dq_ratio_max) + ",\"joint_limit_min_margin_rad\":" + num(F.joint_margin_min) + ",\"joint_limit_min_margin_joint\":" + q(F.margin_joint) +
        ",\"tau_est_ratio_max\":" + num(F.tau_ratio_max) + ",\"tau_est_ratio_max_joint\":" + q(F.tau_joint) + "},\"root_attitude\":{\"max_tilt_rad\":" + num(tilt_max) + ",\"t_rel_of_max_tilt\":" + num(t_tilt) + ",\"max_abs_roll_rad\":" + num(roll_max) + ",\"max_abs_pitch_rad\":" + num(pitch_max) +
-       ",\"yaw_span_rad\":" + num(yaw_span_hi > yaw_span_lo ? yaw_span_hi - yaw_span_lo : 0) + "},\"exit\":{\"result\":" + q(result) + ",\"reason\":" + q(reason) + ",\"fault\":" + q(fault) + ",\"mode\":" + q(mode) + "}}";
+       ",\"yaw_span_rad\":" + num(yaw_span_hi > yaw_span_lo ? yaw_span_hi - yaw_span_lo : 0) + "},\"exit\":{\"result\":" + q(result) + ",\"reason\":" + q(reason) + ",\"fault\":" + q(fault) + ",\"mode\":" + q(mode) + ",\"exit_class\":" + q(X.exit_class) + "},"
+       "\"dance\":" + q(X.dance) + ",\"walkrun_recovery\":{\"took_control\":" + (X.took ? "true" : "false") + ",\"requested_mode\":" + q(X.requested_mode) + ",\"final_mode\":" + q(X.final_mode) + ",\"final_fsm\":" + num(X.final_fsm) + ",\"confirmed\":" + (X.recovery_ok ? "true" : "false") + "},"
+       "\"dance_tracking\":{\"definition\":\"per control tick of the DANCE segment (seg==1): rms over the 29 joints of (measured q - reference ref_jp) [rad]\",\"ticks\":" + std::to_string(trk.v.size()) + ",\"rms_mean_rad\":" + num(trk.mean()) + ",\"rms_p95_rad\":" + num(trk.p95()) + ",\"rms_max_rad\":" + num(trk.mx < 0 ? 0 : trk.mx) +
+       ",\"t_rel_of_max\":" + num(trk.t_mx) + ",\"dance_t_of_max\":" + num(trk.dt_mx) + ",\"gravity_err_vs_ref_mean_rad\":" + num(grav.mean()) + ",\"gravity_err_vs_ref_p95_rad\":" + num(grav.p95()) + ",\"gravity_err_vs_ref_max_rad\":" + num(grav.mx < 0 ? 0 : grav.mx) + ",\"dance_t_of_gravity_err_max\":" + num(grav.dt_mx) + "},"
+       "\"torque_by_group\":{\"definition\":\"max over the dance segment of |tau_est|/effort limit (measured) and |tau_pd|/effort limit (commanded PD torque); groups: leg = hip+knee+ankle, waist, arm = shoulder+elbow+wrist\",\"leg\":{\"tau_est_ratio_max\":" + num(g_tau[0]) + ",\"joint\":" + q(g_tau_j[0] >= 0 ? jn[g_tau_j[0]] : "") + ",\"t_rel\":" + num(g_tau_t[0]) + ",\"tau_cmd_ratio_max\":" + num(g_cmd[0]) + "},\"waist\":{\"tau_est_ratio_max\":" + num(g_tau[1]) + ",\"joint\":" + q(g_tau_j[1] >= 0 ? jn[g_tau_j[1]] : "") + ",\"t_rel\":" + num(g_tau_t[1]) + ",\"tau_cmd_ratio_max\":" + num(g_cmd[1]) + "},\"arm\":{\"tau_est_ratio_max\":" + num(g_tau[2]) + ",\"joint\":" + q(g_tau_j[2] >= 0 ? jn[g_tau_j[2]] : "") + ",\"t_rel\":" + num(g_tau_t[2]) + ",\"tau_cmd_ratio_max\":" + num(g_cmd[2]) + "}},"
+       "\"saturation\":{\"definition\":\"share of dance ticks in which a joint's commanded PD torque |tau_pd| reaches 98% of its effort limit\",\"any_joint_share\":" + num(n_dance ? (double)n_sat / (double)n_dance : 0) + ",\"leg_share\":" + num(n_dance ? (double)n_sat_g[0] / (double)n_dance : 0) + ",\"waist_share\":" + num(n_dance ? (double)n_sat_g[1] / (double)n_dance : 0) + ",\"arm_share\":" + num(n_dance ? (double)n_sat_g[2] / (double)n_dance : 0) + "},"
+       "\"guard_rewrite\":{\"definition\":\"share of ALL control ticks in which the safety guard changed the command of at least one joint (reasons per joint: safety_clips.csv / run_report safety_clips)\",\"tick_share\":" + num(n_cmdrows ? (double)n_clip / (double)n_cmdrows : 0) + ",\"mean_joints_per_clipped_tick\":" + num(n_clip ? clip_joints / (double)n_clip : 0) + "}}";
   F.json = j;
   // ---- one page of text: the worst joints per quantity
   char b[400];
@@ -213,6 +256,17 @@ FieldSummary field_summary(const Csv& tr, const Limits& L, const std::vector<dou
   snprintf(b, sizeof b, "踝 Roll 最小余量 %.3f rad（%s，t=%.2fs，硬限位 ±0.262）  肩关节最大速度比 %.2f  关节速度比最大 %.2f  测得最接近限位 %.3f rad（%s，t=%.2fs）  力矩估计比最大 %.2f（%s）\n",
            F.ankle_margin_min < 1e8 ? F.ankle_margin_min : 0.0, F.ankle_joint.c_str(), F.ankle_t, F.shoulder_speed_max, F.dq_ratio_max, F.joint_margin_min, F.margin_joint.c_str(), F.margin_t, F.tau_ratio_max, F.tau_joint.c_str()); t += b;
   snprintf(b, sizeof b, "根姿态：最大倾角 %.3f rad（t=%.2fs），|roll| 最大 %.3f，|pitch| 最大 %.3f，yaw 变化范围 %.3f rad\n", tilt_max, t_tilt, roll_max, pitch_max, yaw_span_hi > yaw_span_lo ? yaw_span_hi - yaw_span_lo : 0.0); t += b;
+  snprintf(b, sizeof b, "舞蹈 %s  | WalkRun 恢复：%s（请求 %s → 最终 %s，fsm %.0f）  | 退出类别 %s\n", X.dance.empty() ? "-" : X.dance.c_str(), !X.took ? "未接管（不适用）" : (X.recovery_ok ? "已确认" : "未确认"),
+           X.requested_mode.empty() ? "-" : X.requested_mode.c_str(), X.final_mode.empty() ? "-" : X.final_mode.c_str(), X.final_fsm, X.exit_class.empty() ? "-" : X.exit_class.c_str()); t += b;
+  if (trk.v.empty()) t += "舞蹈段跟踪：本次运行没有舞蹈段 tick（检查 / 暂停参考模式，或接管前就结束）\n";
+  else {
+  snprintf(b, sizeof b, "舞蹈段跟踪（逐 tick 29 关节 RMS，关节 vs 参考）：均值 %.3f / p95 %.3f / 最大 %.3f rad（最大出现在 t=%.2fs，舞蹈 t=%.2fs）；重力方向误差 vs 参考：均值 %.3f / 最大 %.3f rad（舞蹈 t=%.2fs）\n", trk.mean(), trk.p95(), trk.mx < 0 ? 0.0 : trk.mx, trk.t_mx, trk.dt_mx,
+           grav.mean(), grav.mx < 0 ? 0.0 : grav.mx, grav.dt_mx); t += b;
+  }
+  snprintf(b, sizeof b, "力矩估计比峰值（按组）：腿 %.2f（%s）/ 腰 %.2f（%s）/ 臂 %.2f（%s）；指令力矩比峰值 腿 %.2f / 腰 %.2f / 臂 %.2f；指令力矩达限幅 98%% 的 tick 占比：任一关节 %.1f%%（腿 %.1f%% / 腰 %.1f%% / 臂 %.1f%%）\n",
+           g_tau[0], g_tau_j[0] >= 0 ? jn[g_tau_j[0]].c_str() : "-", g_tau[1], g_tau_j[1] >= 0 ? jn[g_tau_j[1]].c_str() : "-", g_tau[2], g_tau_j[2] >= 0 ? jn[g_tau_j[2]].c_str() : "-", g_cmd[0], g_cmd[1], g_cmd[2],
+           n_dance ? 100.0 * (double)n_sat / (double)n_dance : 0.0, n_dance ? 100.0 * (double)n_sat_g[0] / (double)n_dance : 0.0, n_dance ? 100.0 * (double)n_sat_g[1] / (double)n_dance : 0.0, n_dance ? 100.0 * (double)n_sat_g[2] / (double)n_dance : 0.0); t += b;
+  snprintf(b, sizeof b, "护栏改写：%.1f%% 的 tick 有关节指令被安全门改写（平均每个被改写 tick %.1f 个关节；原因/明细见 safety_clips.csv）\n", n_cmdrows ? 100.0 * (double)n_clip / (double)n_cmdrows : 0.0, n_clip ? clip_joints / (double)n_clip : 0.0); t += b;
   auto top = [&](const char* title, auto key, bool ascending, const char* fmt) {
     std::vector<int> o(N); for (int k = 0; k < N; k++) o[k] = k;
     std::sort(o.begin(), o.end(), [&](int a, int c) { return ascending ? key(js[a]) < key(js[c]) : key(js[a]) > key(js[c]); });
@@ -851,7 +905,11 @@ FinalizeResult finalize_run(const std::string& dir, const std::string& base_repo
   if (kinds.count("log_stats") == 0 && had_report) add("WARN", "NO_LOG_STATS", "没有 log_stats 事件（日志未正常关闭）");
 
   // ---- V1.9 field summary (ankle roll margin / shoulder speed / joint limits / torque / tracking / root attitude / exit)
-  FieldSummary FS = field_summary(tr, L, jarray(manifest, "pos_lo"), jarray(manifest, "pos_hi"), jnames, c_q, c_dq, c_tau, c_ref, result, exit_reason, first_fault.empty() ? fault_s : first_fault, mode_s);
+  FieldExtra FX;
+  jstring(report, "policy_name", FX.dance); if (FX.dance.empty()) jstring(manifest, "policy_name", FX.dance);
+  jstring(report, "final_mode", FX.final_mode); jstring(report, "requested_mode", FX.requested_mode); jstring(report, "exit_class", FX.exit_class);
+  FX.recovery_ok = recovery_ok; FX.took = took; FX.final_fsm = final_fsm;
+  FieldSummary FS = field_summary(tr, L, jarray(manifest, "pos_lo"), jarray(manifest, "pos_hi"), jnames, c_q, c_dq, c_tau, c_ref, result, exit_reason, first_fault.empty() ? fault_s : first_fault, mode_s, FX);
   if (FS.ankle_margin_min < 0.05) { snprintf(b, sizeof b, "踝 Roll 测得余量 %.3f rad（%s，t=%.2fs；硬限位 ±0.262，<0.05 即接近限位/护栏区）", FS.ankle_margin_min, FS.ankle_joint.c_str(), FS.ankle_t); add(FS.ankle_margin_min < 0.02 ? "WARN" : "INFO", "ANKLE_ROLL_MARGIN", b); }
   if (FS.shoulder_speed_max > 0.9) { snprintf(b, sizeof b, "肩关节最大速度比 %.2f（>0.9×硬件限速）", FS.shoulder_speed_max); add("WARN", "SHOULDER_SPEED", b); }
   if (FS.joint_margin_min < 0.0) { snprintf(b, sizeof b, "测得 %s 越过硬限位 %.3f rad（t=%.2fs）", FS.margin_joint.c_str(), -FS.joint_margin_min, FS.margin_t); add("WARN", "JOINT_BEYOND_LIMIT", b); }

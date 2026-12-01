@@ -1,6 +1,6 @@
 // config.yaml: THE single configuration of the fixed deployment template (dances + key bindings + model paths + runtime parameters + test modes).
 //
-//   framework: V2.3.0              must equal the version of this executable
+//   framework: V2.5.0              must equal the version of this executable
 //   package: my_package            free label, recorded in the logs
 //   keys:
 //     go: L1+A                     executes the loaded dance (all dances)
@@ -27,7 +27,7 @@
 namespace pm {
 
 struct ModeSpec {
-  std::string name, ref_mode, voice, desc;
+  std::string name, ref_mode, desc;
   double run_s = 3.0;       // seconds; 0 = "the dance's own window" (config value `dance`)
   bool dance_window = false;
   bool validated = false;   // menu hint only: field evidence exists. It is never a start condition

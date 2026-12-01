@@ -124,10 +124,10 @@ std::string trace_csv_header(const std::vector<std::string>& names) {
        "ref_rp_x,ref_rp_y,ref_rp_z,ref_rq_w,ref_rq_x,ref_rq_y,ref_rq_z,rpy_roll,rpy_pitch";
   for (const char* g : {"q_pd", "action_prev", "kp", "kd", "tau_pd", "ref_jp", "ref_jv", "tau_ff", "tau_train"})
     for (auto& n : names) h += std::string(",") + g + ":" + n;
-  return h + ",dance_frame,dance_t,seg\n";  // V1.6: appended at the END: every reader that looks columns up by name (logtool, pmlog) is unaffected
+  return h + ",dance_frame,dance_t,seg,trk_ref_rms,trk_cmd_rms,grav_err,sat_n,tau_ratio_max,tau_cmd_ratio_max\n";  // appended at the END (V1.6 dance_*; V2.5 the six derived per-tick scalars): every reader that looks columns up by name (logtool, pmlog) is unaffected
 }
 
-void trace_csv_row(const TickRec& r, std::string& o) {
+void trace_csv_row(const TickRec& r, std::string& o, const std::vector<double>* effort) {
   o.reserve(o.size() + 6000);
   app(o, "%.4f,%s,%d,%.6g,%.6g,%.6g,%.6g,%u,%u,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g", r.t_rel, r.phase == PH_RUN ? "RUN" : "EXIT", r.ssb_frame, r.authority, r.infer_ms, r.step_ms,
       r.state_age_ms, r.ls_tick, r.wireless[2], r.wireless[3], r.quat[0], r.quat[1], r.quat[2], r.quat[3], r.gyro[0], r.gyro[1], r.gyro[2], r.roll, r.pitch, r.rpy[2]);
@@ -139,6 +139,33 @@ void trace_csv_row(const TickRec& r, std::string& o) {
       r.clip_mask, r.tilt, r.keys, r.mode_machine, r.ref_frame, r.ref_rp[0], r.ref_rp[1], r.ref_rp[2], r.ref_rq[0], r.ref_rq[1], r.ref_rq[2], r.ref_rq[3], r.rpy[0], r.rpy[1]);
   db(r.q_pd); fl(r.action_prev); fl(r.kp); fl(r.kd); fl(r.tau_pd); fl(r.ref_jp); fl(r.ref_jv); fl(r.tau_ff); fl(r.tau_train);
   app(o, ",%d,%.4f,%u", r.dance_frame, r.dance_t, (unsigned)r.seg);
+  {  // V2.5 derived per-tick scalars (computed here, on the writer thread: nothing of this runs in the control tick)
+    //   trk_ref_rms   rms over the 29 joints of (measured q - reference ref_jp) [rad]     trk_cmd_rms  same vs the command actually sent q_cmd (nan on a tick without command)
+    //   grav_err      angle between the measured and the REFERENCE pelvis "up" vector in the pelvis frame [rad]: yaw-free root-attitude tracking error (= the quantity of the run-time stability judge)
+    //   sat_n         joints whose commanded PD torque |tau_pd| reaches 98 % of the effort limit    tau_ratio_max / tau_cmd_ratio_max   max |tau_est| / effort and max |tau_pd| / effort
+    double e2 = 0, c2 = 0;
+    bool cmd = true;
+    for (int i = 0; i < N; i++) { const double e = (double)r.q[i] - r.ref_jp[i]; e2 += e * e; const double c = (double)r.q[i] - r.q_cmd[i]; c2 += c * c; cmd = cmd && std::isfinite(r.q_cmd[i]); }
+    auto up = [](const float* q, double* u) {
+      const double w = q[0], x = q[1], y = q[2], z = q[3], n = std::sqrt(w * w + x * x + y * y + z * z);
+      if (!(n > 1e-9)) { u[0] = 0; u[1] = 0; u[2] = 1; return; }
+      const double a = w / n, b = x / n, c = y / n, d = z / n;
+      u[0] = 2 * (b * d - a * c); u[1] = 2 * (c * d + a * b); u[2] = 1 - 2 * (b * b + c * c);
+    };
+    double um[3], ur[3];
+    up(r.quat, um); up(r.ref_rq, ur);
+    const double dot = std::max(-1.0, std::min(1.0, um[0] * ur[0] + um[1] * ur[1] + um[2] * ur[2]));
+    int sat = -1;
+    double tmax = std::nan(""), cmax = std::nan("");
+    if (effort && effort->size() == (size_t)N) {
+      sat = 0; tmax = 0; cmax = 0;
+      for (int i = 0; i < N; i++) {
+        const double ef = (*effort)[i] > 0 ? (*effort)[i] : 1.0, t = std::fabs((double)r.tau[i]) / ef, c = std::fabs((double)r.tau_pd[i]) / ef;
+        tmax = std::max(tmax, t); cmax = std::max(cmax, c); if (c >= 0.98) sat++;
+      }
+    }
+    app(o, ",%.6g,%.6g,%.6g,%d,%.5g,%.5g", std::sqrt(e2 / N), cmd ? std::sqrt(c2 / N) : std::nan(""), std::acos(dot), sat, tmax, cmax);
+  }
   o += '\n';
 }
 
@@ -368,6 +395,7 @@ struct RunLogger::Impl {
   std::atomic<double> max_lag_ms{0};
   double wall_off = 0;
   std::vector<std::string> names;
+  std::vector<double> effort;   // per-joint effort limits (LogOptions::effort_lim) for the derived saturation columns
   int obs_dim = 0;
   std::map<std::string, std::string> paths;
   std::string ev_buf;
@@ -394,7 +422,7 @@ bool RunLogger::open(const LogOptions& o) {
   if (open_) return true;
   o_ = o;
   ::mkdir(o.dir.c_str(), 0775);
-  I->names = o.joint_names;
+  I->names = o.joint_names; I->effort = o.effort_lim;
   I->obs_dim = o.obs_dim;
   I->preroll_s = o.preroll_s;
   I->wall_off = wall() - mono();
@@ -455,7 +483,7 @@ bool RunLogger::open(const LogOptions& o) {
       guard = 0;
       while (guard < 512 && im->tq.pop(*tr)) { guard++;
         im->max_lag_ms = std::max(im->max_lag_ms.load(), (now - tr->t_mono) * 1e3);
-        trace_csv_row(*tr, b_tr);
+        trace_csv_row(*tr, b_tr, &im->effort);
         if (im->fd_obs >= 0) {
           put_u32(b_obs, tr->n);
           put_f64(b_obs, tr->t_mono);

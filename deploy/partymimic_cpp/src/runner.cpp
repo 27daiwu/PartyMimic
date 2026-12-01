@@ -214,7 +214,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   // ---- P5.1 run log options (async writer, 5 s lowstate pre-roll ring from the moment it is opened; see LOGGING.md). The options are validated NOW (a refusal must come before any DDS object);
   // a cold runner opens the log here, a standby runner opens it when the trigger arrives (the lowstate listener only feeds the ring once it is open).
   LogOptions lopt;
-  lopt.dir = run_dir; lopt.joint_names = params.names; lopt.preroll_s = site.log_preroll_s; lopt.obs_bin = site.log_obs; lopt.state_stream = site.log_state_stream;
+  lopt.dir = run_dir; lopt.joint_names = params.names; lopt.effort_lim.assign(params.effort_lim.data(), params.effort_lim.data() + params.effort_lim.size()); lopt.preroll_s = site.log_preroll_s; lopt.obs_bin = site.log_obs; lopt.state_stream = site.log_state_stream;
   lopt.state_cap = 16384;
   if (sim && getenv("PM_SIM_LOG_STALL")) lopt.dev_stall_s = atof(getenv("PM_SIM_LOG_STALL"));  // DEV ONLY (--sim): the writer stalls once (async-logging regression)
   {  // dimensions of the model inputs (history + future slices) without running the model
@@ -305,7 +305,6 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   std::string phase = "STARTING", writers_dump, ready_state_json;
   int ready_fsm = -1;
   bool go_refused = false;
-  std::string cancel_voice;  // V1.6: set when the take-over was cancelled while waiting (announce_wait)
   std::string pre_state_json = "null", take_state_json = "null";
   const double t_start_mono = mono();
   ArtifactHashes hashes;
@@ -564,38 +563,38 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       const uint64_t user_cmd0 = link.cmd_rx_count();
       double t_fsm_poll = 0, t_g_poll = 0;
       int lock_held_n = 0;
-      std::string cancel_code, cancel_why, cancel_voice_tmp;
+      std::string cancel_code, cancel_why;
       // one pass of every take-over precondition; the FSM query (RPC) and the guardian heartbeat file are polled at a lower rate. Returns false and fills cancel_* on the first violation.
       auto wait_check = [&](bool force_slow) -> bool {
-        auto fail = [&](const char* code, const std::string& why, const char* voice) { cancel_code = code; cancel_why = why; cancel_voice_tmp = voice; return false; };
-        if (g_quit) return fail("signal", "SIGTERM/SIGINT (service stop) while waiting to take over", "已退出");
-        if (sess.remote_fired()) return fail("start_double_click", "remote START double-click while waiting to take over (operator cancel)", "已退出");
-        if (wf->hit.load()) return fail("remote_l2b", "remote L2+B (emergency chord) while waiting to take over: cancelled, nothing was sent (the factory controller reacts to L2+B itself)", "已退出");
-        if (file_exists(estop_file)) return fail("estop_file", "e-stop latch file " + estop_file + " appeared while waiting to take over: cancelled, nothing was sent; the latch stays set until ./ack.sh", "已退出");
+        auto fail = [&](const char* code, const std::string& why) { cancel_code = code; cancel_why = why; return false; };
+        if (g_quit) return fail("signal", "SIGTERM/SIGINT (service stop) while waiting to take over");
+        if (sess.remote_fired()) return fail("start_double_click", "remote START double-click while waiting to take over (operator cancel)");
+        if (wf->hit.load()) return fail("remote_l2b", "remote L2+B (emergency chord) while waiting to take over: cancelled, nothing was sent (the factory controller reacts to L2+B itself)");
+        if (file_exists(estop_file)) return fail("estop_file", "e-stop latch file " + estop_file + " appeared while waiting to take over: cancelled, nothing was sent; the latch stays set until ./ack.sh");
         auto st = sess.state();
         const double age = st ? mono() - st->arrival : 1e9;
-        if (!st || age > 0.25) return fail("lowstate_timeout", "no fresh rt/lowstate (age " + std::to_string(age) + " s > 0.25 s) while waiting to take over", "检查失败");
+        if (!st || age > 0.25) return fail("lowstate_timeout", "no fresh rt/lowstate (age " + std::to_string(age) + " s > 0.25 s) while waiting to take over");
         const double tilt = tilt_of_quat(st->quat), gxy = std::hypot(st->gyro[0], st->gyro[1]), dqm = st->dq.cwiseAbs().maxCoeff();
         const double entry_tilt = std::min(site.max_entry_tilt_rad, site.exit.unstable_tilt_rad);
-        if (!std::isfinite(tilt) || tilt >= entry_tilt) return fail("tilt", "attitude tilt " + std::to_string(tilt) + " rad >= entry limit " + std::to_string(entry_tilt) + " while waiting to take over", "检查失败");
-        if (gxy > 1.5 || dqm >= 4 * site.quiescent_dq) return fail("not_quiet", "robot not still while waiting to take over (|gyro_xy| " + std::to_string(gxy) + " rad/s, max|dq| " + std::to_string(dqm) + " rad/s)", "检查失败");
-        if (link.cmd_rx_count() != user_cmd0) return fail("competing_writer", "another process started writing rt/user_lowcmd while waiting to take over", "检查失败");
+        if (!std::isfinite(tilt) || tilt >= entry_tilt) return fail("tilt", "attitude tilt " + std::to_string(tilt) + " rad >= entry limit " + std::to_string(entry_tilt) + " while waiting to take over");
+        if (gxy > 1.5 || dqm >= 4 * site.quiescent_dq) return fail("not_quiet", "robot not still while waiting to take over (|gyro_xy| " + std::to_string(gxy) + " rad/s, max|dq| " + std::to_string(dqm) + " rad/s)");
+        if (link.cmd_rx_count() != user_cmd0) return fail("competing_writer", "another process started writing rt/user_lowcmd while waiting to take over");
         // the lock probe (flock EX|NB) collides with the guardian's / service's own probes for microseconds: only a lock held over many consecutive passes counts
         lock_held_n = lock_probe(lock_path).held ? lock_held_n + 1 : 0;
-        if (lock_held_n >= 8) return fail("lock_held", "the exclusive control lock was taken by another process while waiting", "检查失败");
+        if (lock_held_n >= 8) return fail("lock_held", "the exclusive control lock was taken by another process while waiting");
         const double now_m = mono();
         if (force_slow || now_m - t_g_poll > 0.1) {
           t_g_poll = now_m;
           Item g = guardian_item();
-          if (!g.pass()) return fail("guardian", "guardian lost while waiting to take over: " + g.detail, "检查失败");
+          if (!g.pass()) return fail("guardian", "guardian lost while waiting to take over: " + g.detail);
         }
         if (force_slow || now_m - t_fsm_poll > 0.25) {
           t_fsm_poll = now_m;
           auto cf = link.get_fsm();
-          if (cf.first != 0 || cf.second < 0) return fail("fsm_query", "GetFsmId failed (code " + std::to_string(cf.first) + ") while waiting to take over", "检查失败");
-          if (cf.second != ready_fsm) return fail("fsm_changed", "FSM changed from " + std::to_string(ready_fsm) + " to " + std::to_string(cf.second) + " while waiting to take over (the factory mode / remote reacted): not taking control", "检查失败");
+          if (cf.first != 0 || cf.second < 0) return fail("fsm_query", "GetFsmId failed (code " + std::to_string(cf.first) + ") while waiting to take over");
+          if (cf.second != ready_fsm) return fail("fsm_changed", "FSM changed from " + std::to_string(ready_fsm) + " to " + std::to_string(cf.second) + " while waiting to take over (the factory mode / remote reacted): not taking control");
           std::string why;
-          if (!entry_check(cf.second, allowed, why)) return fail("fsm_not_allowed", "FSM no longer in the allowed WalkRun set: " + why, "检查失败");
+          if (!entry_check(cf.second, allowed, why)) return fail("fsm_not_allowed", "FSM no longer in the allowed WalkRun set: " + why);
         }
         return true;
       };
@@ -604,14 +603,14 @@ int run_runner(int argc, char** argv, const Paths& P0) {
         const double t_c = mono();
         logf("CANCELLED before take-over (%s): %s  [%.2f s after GO; control was never taken, nothing was sent]", cancel_code.c_str(), cancel_why.c_str(), t_c - t_go);
         ev_write("cancel", jstr("reason", cancel_code) + "," + jstr("detail", cancel_why) + "," + jnum("t_mono", t_c) + "," + jnum("waited_since_go_s", t_c - t_go) + "," + jstr("phase", phase) + "," + jbool("took_control", false));
-        result = "CANCELLED_BEFORE_TAKEOVER"; exit_reason = "cancel(" + cancel_code + "): " + cancel_why; exit_code = 7; cancel_voice = cancel_voice_tmp;
+        result = "CANCELLED_BEFORE_TAKEOVER"; exit_reason = "cancel(" + cancel_code + "): " + cancel_why; exit_code = 7;
         throw 0;
       };
       // phase 1: wait for "announcement finished" (service writes ANNOUNCED; it is bounded by announce_max_s there, ann_cap_s here)
       if (svc_announces) {
         while (!file_exists(announced_file)) {
           if (!wait_check(false)) cancel_now();
-          if (mono() - t_go > ann_cap_s) { cancel_code = "announce_timeout"; cancel_why = "no 'announcement finished' from the service within " + std::to_string(ann_cap_s) + " s (service gone or stuck)"; cancel_voice_tmp = "检查失败"; cancel_now(); }
+          if (mono() - t_go > ann_cap_s) { cancel_code = "announce_timeout"; cancel_why = "no 'announcement finished' from the service within " + std::to_string(ann_cap_s) + " s (service gone or stuck)"; cancel_now(); }
           sleep_s(0.01);
         }
         std::string adoc;
@@ -852,7 +851,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   std::string rep = "{\"summary\":{" + jstr("result", result) + "," + jstr("exit_reason", exit_reason) + "," + jstr("fault", fault_name(guard.fault())) + "," + jbool("exit_confirmed", took && eo.confirmed) + "," +
                     jstr("exit_mode", requested_mode) + "," + jstr("requested_mode", requested_mode) + "," + jstr("final_mode", final_mode) + "," + jnum("final_fsm", final_fsm) + "," + jbool("recovery_ok", recovery_ok) + "," +
                     jnum("entry_fsm", sess.entry_fsm()) + "," + jnum("restored_fsm", final_fsm) + "," + jbool("restored_to_entry_fsm", restored_entry) + "," + jbool("took_control", took) + "," +
-                    jstr("exit_class", took ? er.req.decision.cls : "NONE") + "," + jstr("voice", took ? (result == eo.verdict.result ? eo.verdict.voice : std::string("检查失败")) : cancel_voice) + "," + jnum("exit_code", exit_code) + "},";
+                    jstr("exit_class", took ? er.req.decision.cls : "NONE") + "," + jnum("exit_code", exit_code) + "},";
   rep += jstr("result", result) + "," + jstr("exit_reason", exit_reason) + "," + jnum("exit_code_planned", exit_code) + "," + jnum("user_fsm", sess.user_fsm_seen()) + "," + jstr("run_end", run_end) + ",";
   rep += "\"exit\":{" + jstr("reason", er.reason) + "," + jstr("internal_mode", requested_mode) + "," + jstr("exit_mode_why", er.exit_mode_why) + "," + jnum("rpc_code", er.rpc_code) + "," + jnum("fsm_after", final_fsm) + "," +
          jbool("confirmed", took && eo.confirmed) + "," + jstr("confirmed_via", er.confirmed_via) + "," + jbool("mode_matched", took && eo.confirmed) + "," + jstr("note", er.note) + "},";
