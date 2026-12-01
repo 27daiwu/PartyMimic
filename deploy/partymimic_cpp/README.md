@@ -36,7 +36,7 @@ runtime: {...}                 # 原 site.conf 的全部键（同名、同范围
 - 可用键：`R1 L1 START SELECT R2 L2 F1 F3 A B X Y UP RIGHT DOWN LEFT`；加载键 ≥ 2 个键，彼此及与 `go` 不得相同或互相包含，不得含 START，不得同时含 L2 与 B。
 - **固定、不可配置的保护**：双击 START = 交还 WalkRun；L2+B = 紧急 PASSIVE；e-stop 文件；guard / guardian / 失稳退出 / 88 N·m 限幅 / 前导冻结与末帧保持计时。
 - 同一 config.yaml 的所有舞蹈必须共用机器人级参数（kp / kd / 关节限位 / 力矩与速度上限）：guardian 用同一份参数托住机器人，不一致则拒绝启动。
-- 完整性：每个舞蹈三个文件的 sha256 在服务启动、runner 启动、**每次加载**时校验；进程间用「可执行文件 + config.yaml」哈希互认，服务启动后改动 config.yaml 或替换可执行文件 → 拒绝加载并语音“版本不一致”（改配置后需重启服务）。
+- 完整性：每个舞蹈三个文件的 sha256 在服务启动、runner 启动、**每次加载**时校验；进程间用「可执行文件 + config.yaml」哈希互认，服务启动后改动 config.yaml 或替换可执行文件 → 拒绝加载（只写日志，无语音）（改配置后需重启服务）。
 
 ## 2. 安装与现场操作（机器人先用原厂遥控器站稳在 WalkRun，FSM 802）
 ```bash
