@@ -37,7 +37,7 @@ struct SealReport {
 };
 // Installation check: config.yaml valid and for this framework version, no file of an OLDER package left in the directory (authorize.sh, config/*.conf, PACKAGE.SHA256 ...),
 // and, when include_assets, every dance's model files present with the sha256 recorded in config.yaml.
-SealReport check_seal(const Paths& p, bool include_assets);
+SealReport check_seal(const Paths& p, bool include_assets, bool all_dances = true);  // all_dances=false: only the selected dance's files are hashed (a runner verifies its own dance; the service verified all enabled dances at start-up)
 
 // ---- process scan (/proc)
 struct ProcInfo {

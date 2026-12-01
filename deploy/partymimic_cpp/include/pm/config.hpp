@@ -3,10 +3,12 @@
 //   framework: V2.5.0              must equal the version of this executable
 //   package: my_package            free label, recorded in the logs
 //   keys:
-//     go: L1+A                     executes the loaded dance (all dances)
-//   dances:                        the FIRST entry is the default dance (pre-warmed standby runner)
+//     prepare: F1+F3               enters dance selection (SELECT_WAIT): nothing is loaded or armed; the next dance chord starts that dance
+//   dances:                        the FIRST ENABLED entry is the default dance (pre-warmed standby runner first)
 //     - name: shuo_ai_ni
-//       load: F1+F3                chord that loads + checks THIS dance (READY is then held until `go`)
+//       trigger: L1+A              chord that STARTS this dance (only accepted after `prepare`): load + real-time admission + announcement + take-over
+//       enabled: true              (default true) false = shipped but not usable: no trigger is active, not warmed, files not verified (enable by editing this line)
+//       experimental: false        (default false) informational label shown in the chord table / logs
 //       run_s: 7.1                 dance window in seconds (motion length rounded up to 0.1 s; <= runtime.max_run_s)
 //       onnx: assets/shuo_ai_ni/policy.onnx
 //       params: assets/shuo_ai_ni/policy_params.txt
@@ -37,15 +39,16 @@ struct ModeSpec {
 struct DanceCfg {
   std::string name, onnx, params, motion;        // paths relative to the package root (under assets/)
   std::string sha_onnx, sha_params, sha_motion;  // 64 hex
-  std::string load_text;                         // "F1+F3"
-  uint16_t load_keys = 0;
+  std::string trigger_text;                      // "L1+A"
+  uint16_t trigger_keys = 0;
+  bool enabled = true, experimental = false;
   double run_s = 0;
 };
 
 struct Config {
   std::string path, file_sha256, framework, package;
-  std::string go_text = "L1+A";
-  uint16_t go_keys = 0;
+  std::string prepare_text = "F1+F3";
+  uint16_t prepare_keys = 0;
   std::vector<DanceCfg> dances;
   std::vector<ModeSpec> modes;
   KV runtime;                         // former site.conf keys: "key v1 v2 ..."
@@ -54,6 +57,8 @@ struct Config {
 
   bool ok() const { return err.empty(); }
   const DanceCfg* find(const std::string& name) const;
+  const DanceCfg* first_enabled() const;
+  int n_enabled() const;
   const ModeSpec* mode(const std::string& name) const;
   static Config load(const std::string& path);
   static Config parse(const std::string& text, const std::string& path_label);   // tests

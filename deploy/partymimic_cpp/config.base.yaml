@@ -1,8 +1,10 @@
-# PartyMimic deployment config.yaml (V2.5) - THE single configuration of the fixed C++ template. Edit, then ./stop.sh && ./start.sh (no recompilation, no rebuild).
-#   dances   : one entry per dance. The FIRST entry is the default dance (pre-warmed standby runner). `load` = the chord that loads + checks that dance (READY is held until `go`).
-#              Adding a dance = copy its model files to assets/<name>/ (policy.onnx, policy_params.txt, motion.bin), add an entry with their sha256 (./pm package / ./partymimic.sh bundle does this for you).
-#   keys     : `go` executes the loaded dance. FIXED and not configurable (protections): START x2 = hand back to WalkRun, L2+B = emergency PASSIVE, the e-stop file, guard / guardian / stability exit.
-#              Chords need >= 2 keys, must not contain START or L2+B together, must not contain each other. Available keys: R1 L1 START SELECT R2 L2 F1 F3 A B X Y UP RIGHT DOWN LEFT.
+# PartyMimic deployment config.yaml (V2.6) - THE single configuration of the fixed C++ template. Edit, then ./stop.sh && ./start.sh (no recompilation, no rebuild).
+#   keys     : `prepare` (default F1+F3) ENTERS dance selection: nothing is loaded or armed, the service waits (no timeout) for a dance chord. START x2 = hand back to WalkRun, L2+B = emergency PASSIVE,
+#              the e-stop file, guard / guardian / stability exit are FIXED (not configurable). Chords need >= 2 keys, must not contain START or L2+B together, must not contain each other.
+#              Available keys: R1 L1 START SELECT R2 L2 F1 F3 A B X Y UP RIGHT DOWN LEFT.
+#   dances   : one entry per dance. `trigger` = the chord that STARTS that dance (only after `prepare`): load + real-time admission + announcement + take-over. Slots: L1+A L1+B L1+X L1+Y R1+A R1+B R1+X R1+Y.
+#              `enabled: false` = shipped but unusable (no trigger, not warmed, files not verified); enable = change to true + restart. `experimental: true` = label only.
+#              The first ENABLED dance is the default (pre-warmed first). Adding a dance = copy its model files to assets/<name>/ and add an entry with their sha256 (./partymimic.sh dance-entry does this).
 #   modes    : test modes of ./start.sh --mode (check | hold | exit | clip2 | clip4 | dance); `run_s: dance` = the loaded dance's own window.
 #   runtime  : the former config/site.conf keys (same names, same range checks, same defaults).
 # Generated packages fill `framework`, `package` and `dances` (./pm package / ./partymimic.sh bundle); everything else is this file.
@@ -10,7 +12,7 @@
 framework: %FRAMEWORK%
 package: %PACKAGE%
 keys:
-  go: L1+A
+  prepare: F1+F3
 %DANCES%
 modes:
   - name: check
@@ -143,16 +145,19 @@ runtime:
   settle_timeout_s: 20  # ... else HOLD (ack.sh) with the missing condition in the reason
   guard_torque_ff: 0  # EXPERIMENTAL, default OFF (also: start.sh --torque-ff): send the TRAINING actuator torque as LowCmd.tau when the target is clipped at a joint limit
 
-  # V1.6.1: there is NO READY timeout: after F1+F3 the service stays READY until L1+A (run) or START x2 (cancel). No key here can grant or require a manual authorisation.
-  # ---- V1.6 announce_wait: after L1+A the service says 开始舞蹈，请保持安全距离 and the runner takes over ONLY after that voice has finished + announce_wait_s.
+  # There is NO selection timeout: after F1+F3 the service waits until a dance chord (start), START x2 / L2+B (cancel). No key here can grant or require a manual authorisation.
+  # ---- V1.6 announce_wait: after the dance chord the service says 开始舞蹈，请保持安全距离 and the runner takes over ONLY after that voice has finished + announce_wait_s.
   # The G1 audio service has no "playback finished" callback (TtsMaker returns once the request is accepted): finished = TtsMaker returned + estimated speaking time (announce_s_per_char per character + 0.3 s),
   # and never later than announce_max_s after the announcement began (hard upper bound: the wait can never hang). During the wait the robot is NOT taken over: START x2 / L2+B / e-stop / SIGTERM / guardian loss /
   # lowstate timeout / tilt / FSM change cancel it (nothing is sent). 0 = take over right after the announcement; the voice itself is unchanged.
-  announce_wait_s: 1.0  # [0, 5] s waited AFTER the announcement finished (safety lead time). L1+A -> first motion = the go phrase (estimated 3.9 s = 12 characters x announce_s_per_char + 0.3 s; ~2.6-3 s spoken in reality) + this wait = ~4.9 s at most, i.e. >= 2 s of silence between the end of the phrase and the first motion
+  announce_wait_s: 0.5  # [0, 5] s waited AFTER the announcement finished (safety lead time). L1+A -> first motion = the go phrase (estimated 3.9 s = 12 characters x announce_s_per_char + 0.3 s; ~2.6-3 s spoken in reality) + this wait = ~4.9 s at most, i.e. >= 2 s of silence between the end of the phrase and the first motion
   announce_max_s: 6.0  # [1, 10] s: upper bound for "announcement finished" counted from the start of the announcement (must cover the estimated speaking time of the 12-character go phrase, 3.9 s, plus the tail of a phrase still being spoken: 舞蹈准备就绪 2.1 s)
   # ---- V2.5 standby_max: how many dances keep a PRE-WARMED runner (model + DDS monitors loaded, no lock / no writer / no RPC) while the service is idle: the default (first) dance, then the others in config order,
   # started one after the other. A load chord of a pre-warmed dance reaches READY in a fraction of a second; a dance without a standby is loaded cold (+1.5-3 s, slower on the robot). While a load / run is
   # in progress ALL other standbys are stopped (one runner at a time during the check and the run) and are re-warmed after the run has settled. 1 = default dance only.
   standby_max: 3  # [1, 8]
+  # ---- V2.6 log rotation (service start + after every settled run): keep the newest log_keep_runs run directories and at most log_max_mb MB of them (oldest first; the current run is never removed).
+  log_keep_runs: 20  # [1, 10000]
+  log_max_mb: 2048  # [100, 1000000]
   announce_s_per_char: 0.30  # [0.1, 1.0] s per Chinese character, conservative estimate of the TTS speaking time
 

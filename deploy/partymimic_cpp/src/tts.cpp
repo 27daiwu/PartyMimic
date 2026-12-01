@@ -125,6 +125,11 @@ uint64_t Tts::say(const std::string& text, bool force) {
   }
   logf("[TTS] %s%s", text.c_str(), emergency ? "  (emergency: queued ahead, normal announcements purged)" : "");
   if (!I.running) return 0;
+  if (force && !emergency) {  // V2.6: a forced phrase (the dance-start announcement) supersedes QUEUED stale normal phrases (检查中 / 舞蹈准备就绪 that were not spoken yet): the safety announcement must not wait behind them
+    for (auto it = I.q.begin(); it != I.q.end();) {
+      if (!it->emergency) { I.recs[it->id].dropped = true; it = I.q.erase(it); I.queued--; } else ++it;
+    }
+  }
   if (emergency) {  // an emergency phrase never waits behind a normal one: purge every queued normal phrase, then go first
     for (auto it = I.q.begin(); it != I.q.end();) {
       if (!it->emergency) { I.recs[it->id].dropped = true; it = I.q.erase(it); I.queued--; } else ++it;

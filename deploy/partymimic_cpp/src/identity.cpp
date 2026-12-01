@@ -59,7 +59,7 @@ std::string SealReport::summary() const {
   return s;
 }
 
-SealReport check_seal(const Paths& p, bool include_assets) {
+SealReport check_seal(const Paths& p, bool include_assets, bool all_dances) {
   SealReport r;
   auto bad = [&](const std::string& m) { r.ok = false; r.problems.push_back(m); };
   if (!g_id_set) bad("identity not initialised");
@@ -72,6 +72,8 @@ SealReport check_seal(const Paths& p, bool include_assets) {
   }
   if (include_assets && p.cfg.ok()) {
     for (auto& d : p.cfg.dances) {
+      if (!d.enabled) continue;                                   // a DISABLED dance is never verified or loaded (enable it by editing config.yaml)
+      if (!all_dances && d.name != p.dance.name) continue;        // a runner verifies only ITS dance (the service verified all of them at start-up)
       struct { const std::string* path; const std::string* want; const char* what; } fs[] = {{&d.onnx, &d.sha_onnx, "onnx"}, {&d.params, &d.sha_params, "params"}, {&d.motion, &d.sha_motion, "motion"}};
       for (auto& f : fs) {
         std::string got;
@@ -80,16 +82,18 @@ SealReport check_seal(const Paths& p, bool include_assets) {
       }
     }
   }
-  if (include_assets && p.cfg.ok() && r.ok && p.cfg.dances.size() > 1) {  // the guardian / release tool hold the robot with ONE parameter set: every dance of a config must share the robot-level numbers
+  std::vector<const DanceCfg*> en;
+  if (p.cfg.ok()) for (auto& d : p.cfg.dances) if (d.enabled) en.push_back(&d);
+  if (all_dances && include_assets && p.cfg.ok() && r.ok && en.size() > 1) {  // the guardian / release tool hold the robot with ONE parameter set: every ENABLED dance of a config must share the robot-level numbers (checked once, by the service)
     Params ref;
     std::string e;
-    if (!Params::load(p.root + "/" + p.cfg.dances[0].params, ref, e)) bad("dance " + p.cfg.dances[0].name + ": " + e);
-    else for (size_t k = 1; k < p.cfg.dances.size(); k++) {
+    if (!Params::load(p.root + "/" + en[0]->params, ref, e)) bad("dance " + en[0]->name + ": " + e);
+    else for (size_t k = 1; k < en.size(); k++) {
       Params q;
-      if (!Params::load(p.root + "/" + p.cfg.dances[k].params, q, e)) { bad("dance " + p.cfg.dances[k].name + ": " + e); continue; }
+      if (!Params::load(p.root + "/" + en[k]->params, q, e)) { bad("dance " + en[k]->name + ": " + e); continue; }
       const bool same = q.names == ref.names && q.kp.isApprox(ref.kp, 0) && q.kd.isApprox(ref.kd, 0) && q.pos_lo.isApprox(ref.pos_lo, 0) && q.pos_hi.isApprox(ref.pos_hi, 0) && q.vel_lim.isApprox(ref.vel_lim, 0) &&
                         q.effort_lim.isApprox(ref.effort_lim, 0) && q.vel_known == ref.vel_known;
-      if (!same) bad("dance " + p.cfg.dances[k].name + ": kp / kd / limits differ from dance " + p.cfg.dances[0].name + " (the guardian holds the robot with one parameter set: all dances of one config.yaml must share them)");
+      if (!same) bad("dance " + en[k]->name + ": kp / kd / limits differ from dance " + en[0]->name + " (the guardian holds the robot with one parameter set: all enabled dances of one config.yaml must share them)");
     }
   }
   return r;

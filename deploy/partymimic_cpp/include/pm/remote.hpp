@@ -17,8 +17,7 @@ enum KeyBit : uint16_t {
   K_R1 = 1u << 0, K_L1 = 1u << 1, K_START = 1u << 2, K_SELECT = 1u << 3, K_R2 = 1u << 4, K_L2 = 1u << 5, K_F1 = 1u << 6, K_F3 = 1u << 7,
   K_A = 1u << 8, K_B = 1u << 9, K_X = 1u << 10, K_Y = 1u << 11, K_UP = 1u << 12, K_RIGHT = 1u << 13, K_DOWN = 1u << 14, K_LEFT = 1u << 15
 };
-constexpr uint16_t COMBO_LOAD = K_F1 | K_F3;  // F1+F3: load Policy + real-time checks
-constexpr uint16_t COMBO_GO = K_L1 | K_A;     // L1+A : execute
+constexpr uint16_t COMBO_PREPARE = K_F1 | K_F3;  // F1+F3: enter dance selection (default of keys.prepare)
 constexpr uint16_t COMBO_DAMP = K_L2 | K_B;   // L2+B : factory damping chord (keys.log: byte2=0x20 byte3=0x02) -> emergency PASSIVE during the run
 
 inline uint16_t keys_from_wireless(const std::array<uint8_t, 40>& w) {

@@ -51,4 +51,10 @@ bool sha256_file(const std::string& path, std::string& hex);
 // Unitree HG LowCmd CRC: poly 0x04c11db7, init 0xffffffff, no reflection, no final xor, over 32-bit words
 uint32_t crc32_words(const uint32_t* ptr, uint32_t len);
 
+// V2.6 log rotation: keeps the newest `keep` run directories of <logs>/runs and at most `max_mb` in total. Only directories named like a run (YYYYMMDD_HHMMSS[_x]) directly under <logs>/runs are ever removed;
+// `protect` (the current run directory) and the target of <logs>/latest are never removed. Returns a one-line summary ("" = nothing removed).
+std::string rotate_logs(const std::string& logs, int keep, double max_mb, const std::string& protect);
+// first IPv4 interface in 192.168.123.0/24 ("" = none)
+std::string detect_robot_iface();
+
 }  // namespace pm

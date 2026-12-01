@@ -34,6 +34,8 @@ bool parse_chord(const std::string& text, uint16_t& bits, std::string& err) {
 }
 
 const DanceCfg* Config::find(const std::string& name) const { for (auto& d : dances) if (d.name == name) return &d; return nullptr; }
+const DanceCfg* Config::first_enabled() const { for (auto& d : dances) if (d.enabled) return &d; return nullptr; }
+int Config::n_enabled() const { int n = 0; for (auto& d : dances) n += d.enabled ? 1 : 0; return n; }
 const ModeSpec* Config::mode(const std::string& name) const { for (auto& m : modes) if (m.name == name) return &m; return nullptr; }
 
 namespace {
@@ -72,12 +74,12 @@ Config Config::parse(const std::string& text, const std::string& label) {
   if (c.err.empty() && c.framework != PM_VERSION) bad("framework '" + c.framework + "' != this executable's " + PM_VERSION + " (config.yaml of another framework version: regenerate the package)");
   scalar(y, "package", c.package, false);
   // ---- keys
-  c.go_keys = COMBO_GO;
+  c.prepare_keys = COMBO_PREPARE;
   if (const Yaml* k = y.get("keys")) {
     if (k->type != Yaml::Map) bad("'keys' must be a mapping" + at(*k));
-    else for (auto& kv : k->map) if (kv.first != "go") bad("unknown key binding '" + kv.first + "' (only `go` is configurable; START x2 and L2+B are fixed protections)" + at(kv.second));
+    else for (auto& kv : k->map) if (kv.first != "prepare") bad("unknown key binding '" + kv.first + "' (only `prepare` is configurable" + (kv.first == "go" ? "; V2.6: there is no global execute key any more - every dance has its own `trigger` chord" : "") + "; START x2 and L2+B are fixed protections)" + at(kv.second));
     std::string g;
-    if (c.err.empty() && k->get("go") && scalar(*k, "go", g, false)) { c.go_text = g; if (!parse_chord(g, c.go_keys, e)) bad("keys.go: " + e); }
+    if (c.err.empty() && k->get("prepare") && scalar(*k, "prepare", g, false)) { c.prepare_text = g; if (!parse_chord(g, c.prepare_keys, e)) bad("keys.prepare: " + e); }
   }
   // ---- runtime
   if (const Yaml* r = y.get("runtime")) {
@@ -116,15 +118,18 @@ Config Config::parse(const std::string& text, const std::string& label) {
   else if (ds->seq.size() > 8) bad("at most 8 dances");
   else for (auto& d : ds->seq) {
     if (d.type != Yaml::Map) { bad("every dance must be a mapping" + at(d)); continue; }
-    static const std::set<std::string> dk = {"name", "load", "run_s", "onnx", "params", "motion", "sha256"};
-    for (auto& kv : d.map) if (!dk.count(kv.first)) bad("unknown dance key '" + kv.first + "'" + at(kv.second));
+    static const std::set<std::string> dk = {"name", "trigger", "enabled", "experimental", "run_s", "onnx", "params", "motion", "sha256"};
+    for (auto& kv : d.map) if (!dk.count(kv.first)) bad("unknown dance key '" + kv.first + "'" + (kv.first == "load" ? " (V2.6: `load` was renamed `trigger`; F1+F3 is `keys.prepare`)" : "") + at(kv.second));
     DanceCfg x;
     std::string rs;
-    scalar(d, "name", x.name, true); scalar(d, "load", x.load_text, true); scalar(d, "run_s", rs, true); scalar(d, "onnx", x.onnx, true); scalar(d, "params", x.params, true); scalar(d, "motion", x.motion, true);
+    scalar(d, "name", x.name, true); scalar(d, "run_s", rs, true); scalar(d, "onnx", x.onnx, true); scalar(d, "params", x.params, true); scalar(d, "motion", x.motion, true);
     if (!c.err.empty()) continue;
     if (!valid_name(x.name)) { bad("bad dance name '" + x.name + "' (letters, digits, _ and -)" + at(d)); continue; }
     if (c.find(x.name)) { bad("duplicate dance '" + x.name + "'" + at(d)); continue; }
-    if (!parse_chord(x.load_text, x.load_keys, e)) { bad("dance " + x.name + ": load: " + e + at(d)); continue; }
+    for (const char* bk : {"enabled", "experimental"}) if (const Yaml* v = d.get(bk)) { bool b = false; if (!v->as_bool(b)) { bad("dance " + x.name + ": " + bk + " must be true|false" + at(*v)); break; } (std::string(bk) == "enabled" ? x.enabled : x.experimental) = b; }
+    if (!c.err.empty()) continue;
+    if (d.get("trigger")) { scalar(d, "trigger", x.trigger_text, true); if (!c.err.empty()) continue; if (!parse_chord(x.trigger_text, x.trigger_keys, e)) { bad("dance " + x.name + ": trigger: " + e + at(d)); continue; } }
+    else if (x.enabled) { bad("dance " + x.name + ": an enabled dance needs a `trigger` chord (L1+A, L1+B, L1+X, L1+Y, R1+A, R1+B, R1+X or R1+Y)" + at(d)); continue; }
     { char* en = nullptr; x.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(x.run_s > 0 && x.run_s <= CFG_ABS_MAX_RUN_S)) { bad("dance " + x.name + ": run_s must be a number in (0, 60]" + at(d)); continue; } }
     for (const std::string* p : {&x.onnx, &x.params, &x.motion}) if (!valid_asset_path(*p)) { bad("dance " + x.name + ": path '" + *p + "' must be a relative path under assets/ (no '..')" + at(d)); break; }
     if (!c.err.empty()) continue;
@@ -137,10 +142,11 @@ Config Config::parse(const std::string& text, const std::string& label) {
     if (c.err.empty()) c.dances.push_back(x);
   }
   if (!c.err.empty()) return c;
-  // ---- key bindings: protections stay reachable and unambiguous
+  // ---- key bindings: protections stay reachable and unambiguous. ALL configured chords are checked (also of disabled dances: enabling one later must never create a conflict).
   const uint16_t DAMP = COMBO_DAMP;
-  std::vector<std::pair<std::string, uint16_t>> all = {{"keys.go", c.go_keys}};
-  for (auto& d : c.dances) all.push_back({"dance " + d.name + " load", d.load_keys});
+  if (c.n_enabled() == 0) bad("no dance is enabled (every dance has `enabled: false`)");
+  std::vector<std::pair<std::string, uint16_t>> all = {{"keys.prepare", c.prepare_keys}};
+  for (auto& d : c.dances) if (d.trigger_keys) all.push_back({"dance " + d.name + " trigger", d.trigger_keys});
   for (auto& a : all) {
     if (a.second & K_START) bad(a.first + ": START is reserved for the double-click hand-back (protection)");
     if ((a.second & DAMP) == DAMP) bad(a.first + ": must not contain L2+B (emergency PASSIVE chord)");

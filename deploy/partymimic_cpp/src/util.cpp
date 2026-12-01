@@ -2,6 +2,13 @@
 #include "pm/util.hpp"
 
 #include <sys/stat.h>
+#include <algorithm>
+#include <dirent.h>
+#include <ftw.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <climits>
+#include <vector>
 #include <unistd.h>
 
 #include <cstring>
@@ -217,4 +224,75 @@ uint32_t crc32_words(const uint32_t* ptr, uint32_t len) {
   return crc;
 }
 
+}  // namespace pm
+
+namespace pm {
+namespace {
+long long g_du_acc = 0;
+int du_cb(const char*, const struct stat* sb, int, struct FTW*) { g_du_acc += (long long)sb->st_blocks * 512; return 0; }
+int rm_cb(const char* path, const struct stat*, int, struct FTW*) { return ::remove(path); }
+long long dir_bytes(const std::string& d) { g_du_acc = 0; nftw(d.c_str(), du_cb, 16, FTW_PHYS); return g_du_acc; }
+bool is_run_name(const std::string& n) {   // YYYYMMDD_HHMMSS[_suffix]
+  if (n.size() < 15 || n[8] != '_') return false;
+  for (int i = 0; i < 15; i++) if (i != 8 && !isdigit((unsigned char)n[i])) return false;
+  return true;
+}
+}  // namespace
+
+std::string rotate_logs(const std::string& logs, int keep, double max_mb, const std::string& protect) {
+  const std::string runs = logs + "/runs";
+  DIR* d = opendir(runs.c_str());
+  if (!d) return "";
+  std::vector<std::string> names;
+  while (dirent* e = readdir(d)) { std::string n = e->d_name; if (is_run_name(n)) names.push_back(n); }
+  closedir(d);
+  std::sort(names.begin(), names.end());   // oldest first (the names are timestamps)
+  char rp[PATH_MAX];
+  std::string latest = realpath((logs + "/latest").c_str(), rp) ? rp : "";
+  std::string prot = !protect.empty() && realpath(protect.c_str(), rp) ? rp : "";
+  std::vector<long long> sz;
+  long long total = 0;
+  for (auto& n : names) { long long b = dir_bytes(runs + "/" + n); sz.push_back(b); total += b; }
+  int removed = 0;
+  long long freed = 0;
+  size_t left = names.size();
+  for (size_t i = 0; i < names.size(); i++) {
+    const bool over = (int)left > keep || (double)total / 1048576.0 > max_mb;
+    if (!over) break;
+    const std::string full = runs + "/" + names[i];
+    const std::string real = realpath(full.c_str(), rp) ? rp : full;
+    if (real == latest || real == prot || i + 1 == names.size()) continue;   // never the current / latest / newest run
+    nftw(full.c_str(), rm_cb, 16, FTW_DEPTH | FTW_PHYS);
+    total -= sz[i]; freed += sz[i]; left--; removed++;
+  }
+  // the per-start guardian logs and standby outputs: bounded by count
+  {
+    const std::string gd = logs + "/guardian";
+    DIR* g = opendir(gd.c_str());
+    if (g) {
+      std::vector<std::string> gn;
+      while (dirent* e = readdir(g)) { std::string n = e->d_name; if (n.rfind("guardian_", 0) == 0) gn.push_back(n); }
+      closedir(g);
+      std::sort(gn.begin(), gn.end());
+      for (size_t i = 0; i + 60 < gn.size(); i++) { std::string f = gd + "/" + gn[i]; struct stat sb; if (::lstat(f.c_str(), &sb) == 0) { if (S_ISDIR(sb.st_mode)) nftw(f.c_str(), rm_cb, 16, FTW_DEPTH | FTW_PHYS); else ::unlink(f.c_str()); } }
+    }
+  }
+  if (!removed) return "";
+  char b[200];
+  snprintf(b, sizeof b, "log rotation: removed %d old run director%s (%.0f MB freed); kept %zu (limit %d runs / %.0f MB)", removed, removed == 1 ? "y" : "ies", freed / 1048576.0, left, keep, max_mb);
+  return b;
+}
+
+std::string detect_robot_iface() {
+  ifaddrs* ifa = nullptr;
+  std::string out;
+  if (getifaddrs(&ifa) != 0) return out;
+  for (ifaddrs* p = ifa; p; p = p->ifa_next) {
+    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+    const uint32_t ip = ntohl(((sockaddr_in*)p->ifa_addr)->sin_addr.s_addr);
+    if ((ip & 0xFFFFFF00u) == 0xC0A87B00u) { out = p->ifa_name; break; }   // 192.168.123.x
+  }
+  freeifaddrs(ifa);
+  return out;
+}
 }  // namespace pm

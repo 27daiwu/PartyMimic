@@ -1,7 +1,8 @@
 #include <cmath>
 // Service: ONE process that listens to the remote controller, speaks, and manages the guardian and the runner.
-//   F1+F3 (chord) : load the model + real-time admission (read-only)  -> READY or BLOCKED
-//   L1+A  (chord) : (only from READY) hand the robot from the factory WalkRun to PartyMimic, run the dance window, hand back to WalkRun
+//   F1+F3 (keys.prepare)   : enter dance SELECTION (SELECT_WAIT). Only a light service-side precheck (comm / guardian / lock / e-stop / attitude); nothing is loaded or armed, no timeout.
+//   dance trigger chord    : (only in SELECT_WAIT, ONE per selection) load THAT dance + real-time admission (read-only) -> keys released -> announcement -> take-over from the factory WalkRun,
+//                            run the dance window, hand back to WalkRun. A trigger in IDLE does nothing (L1+A is also a factory chord). After the run the service is IDLE: the next run needs F1+F3 again.
 //   START x2      : at ANY stage: abort. Before ARM: nothing was ever sent. After ARM: the runner's own START handler stops + hands back (WalkRun if the
 //                   attitude is normal, PASSIVE if severe/unknown) and the independent guardian is the backup.
 // V1.6.1: after EVERY run (clean or not) the service settles back to IDLE by itself and keeps listening; READY has no timeout; no authorisation / acknowledgement exists. The next F1+F3 real-time admission refuses an unsafe state.
@@ -42,9 +43,9 @@ extern char** environ;
 namespace pm {
 namespace {
 
-enum class St { IDLE, LOADING, READY, RUNNING, SETTLE };  // SETTLE: a run ended (normal OR abnormal); waiting for the runner / lock / guardian (+ WalkRun / attitude after a recoverable end) before IDLE. V1.6.1: no HOLD, no ack
+enum class St { IDLE, SELECT_WAIT, LOADING, READY, RUNNING, SETTLE };  // SETTLE: a run ended (normal OR abnormal); waiting for the runner / lock / guardian (+ WalkRun / attitude after a recoverable end) before IDLE. V1.6.1: no HOLD, no ack
 const char* st_name(St s) {
-  switch (s) { case St::IDLE: return "IDLE"; case St::LOADING: return "LOADING"; case St::READY: return "READY"; case St::RUNNING: return "RUNNING"; case St::SETTLE: return "SETTLE"; }
+  switch (s) { case St::IDLE: return "IDLE"; case St::SELECT_WAIT: return "SELECT_WAIT"; case St::LOADING: return "LOADING"; case St::READY: return "READY"; case St::RUNNING: return "RUNNING"; case St::SETTLE: return "SETTLE"; }
   return "?";
 }
 std::string rc_text(int rc) {
@@ -85,31 +86,42 @@ class Machine {
   int last_rc = -1;
   void go(St s, double now) { state = s; since = now; }
 
-  Acts chord_load(double now, bool guardian_ok) {
+  bool pre_go = false;             // RUNNING but the keys are not yet released / the announcement has not started: nothing is in control, START x2 simply terminates the prepared runner
+  bool guardian_ok_now = true;     // set by the service before runner_status()
+  // F1+F3: enter dance selection. `precheck_fail` = "" when the service-side precheck passed (comm fresh, guardian alive, control lock free, no e-stop latch, attitude normal).
+  Acts chord_prepare(double now, const std::string& precheck_fail) {
     if (state == St::SETTLE) return {{Act::NOTE, "F1+F3 ignored: the last run just ended, waiting until " + settle_why + " (no ack needed, a few seconds)"}};
     if (state != St::IDLE) return {{Act::NOTE, std::string("F1+F3 ignored in state ") + st_name(state)}};
     if (!block_why.empty()) return {{Act::NOTE, "F1+F3 REFUSED (nothing was loaded, the robot is not touched): " + block_why}};
-    if (!guardian_ok) return {{Act::NOTE, "guardian not alive: F1+F3 ignored - " + (guardian_why.empty() ? std::string("it is restarted automatically; try again in a few seconds") : guardian_why)}};
+    if (!precheck_fail.empty()) return {{Act::NOTE, "F1+F3 precheck FAILED (still IDLE, nothing was loaded): " + precheck_fail}};
+    user_abort = false; loading_blocked = false; block_cancelled = false;
+    go(St::SELECT_WAIT, now);
+    deadline = -1;  // no timeout: waits for a dance trigger / START x2 / L2+B
+    return {{Act::NOTE, "F1+F3 accepted: precheck passed, waiting for a dance trigger chord (nothing is loaded or armed; no timeout; START x2 / L2+B cancel)"}, {Act::SAY, PH_CHECKING}, {Act::SAY, PH_READY}};
+  }
+  // a dance's own trigger chord: ONLY in SELECT_WAIT, ONE per selection
+  Acts chord_trigger(const std::string& dance, const std::string& chord, double now, bool guardian_ok) {
+    if (state != St::SELECT_WAIT) return {{Act::NOTE, "trigger " + chord + " (" + dance + ") ignored in state " + st_name(state) + (state == St::IDLE ? ": press F1+F3 first (a dance never starts without the preparation chord)" : "")}};
+    if (!armed) { /* check mode: the runner only runs the read-only admission */ }
+    if (!block_why.empty()) { go(St::IDLE, now); return {{Act::NOTE, "trigger " + chord + " REFUSED, back to IDLE (nothing was loaded): " + block_why}}; }
+    if (!guardian_ok) { go(St::IDLE, now); return {{Act::NOTE, "trigger " + chord + " REFUSED, back to IDLE: guardian not alive - " + (guardian_why.empty() ? std::string("it is restarted automatically") : guardian_why)}}; }
     user_abort = false; loading_blocked = false; block_cancelled = false;
     go(St::LOADING, now);
     deadline = now + cfg.load_timeout_s;
-    return {{Act::NOTE, "load chord accepted: real-time check starts"}, {Act::SAY, PH_CHECKING}, {Act::SPAWN, ""}};
+    return {{Act::NOTE, "trigger " + chord + " accepted: dance " + dance + " - load + real-time admission, then keys released -> announcement -> take-over (no further confirmation)"}, {Act::SPAWN, ""}};
   }
-  Acts chord_go(double now, bool guardian_ok) {
-    if (!armed) return {{Act::NOTE, "service is in check mode (read-only): L1+A ignored, the robot is not touched"}};
-    if (state != St::READY) return {{Act::NOTE, std::string("L1+A ignored in state ") + st_name(state) + " (needs READY: press F1+F3 first)"}};
-    if (!block_why.empty()) { user_abort = true; return {{Act::NOTE, "L1+A REFUSED, the prepared runner is cancelled (nothing was sent): " + block_why}, {Act::TERMINATE, "blocked at GO"}}; }
-    if (!guardian_ok) { user_abort = true; return {{Act::NOTE, "guardian not alive: refusing GO, aborting the prepared runner"}, {Act::TERMINATE, "guardian dead at GO"}}; }
-    go(St::RUNNING, now);
-    deadline = now + cfg.run_max_s;
-    abort_deadline = -1;
-    return {{Act::GO, ""}};
+  Acts cancel_select(double now, const char* why) {
+    if (state != St::SELECT_WAIT) return {};
+    go(St::IDLE, now);
+    return {{Act::NOTE, std::string("dance selection cancelled (") + why + "): back to IDLE, nothing was loaded"}};
   }
   Acts start_double(double now) {
+    if (state == St::SELECT_WAIT) { go(St::IDLE, now); return {{Act::NOTE, "START x2 in SELECT_WAIT: selection cancelled, back to IDLE (nothing was loaded)"}, {Act::SAY, PH_START2}}; }
     if (state == St::LOADING || state == St::READY) {
       user_abort = true;
       return {{Act::NOTE, "START x2: abort before control was taken"}, {Act::SAY, PH_START2}, {Act::TERMINATE, "START x2"}};
     }
+    if (state == St::RUNNING && pre_go) { user_abort = true; pre_go = false; return {{Act::NOTE, "START x2 before the take-over sequence began: the prepared runner is cancelled (nothing was sent)"}, {Act::SAY, PH_START2}, {Act::TERMINATE, "START x2"}}; }
     if (state == St::RUNNING) {
       user_abort = true;
       abort_deadline = now + cfg.abort_escalate_s;
@@ -121,10 +133,14 @@ class Machine {
     if (state == St::LOADING && (phase == "REPORTED" || phase == "REFUSED")) loading_blocked = true;  // V1.8: the admission of THIS load ended in a verdict: nothing may turn it into READY any more
     if (state == St::LOADING && phase == "READY" && (loading_blocked || !ready_ok))
       return {{Act::NOTE, loading_blocked ? "READY status IGNORED: this load already ended with a BLOCKED/REFUSED verdict (a status that does not belong to the admission result is never READY)" : "READY status IGNORED: it carries no passed-admission verdict (ready_ok)"}};
-    if (state == St::LOADING && phase == "READY") {
-      go(St::READY, now);
-      deadline = -1;  // V1.6.1: READY has NO timeout: it is held until L1+A (run) or START x2 (cancel)
-      return {{Act::NOTE, "READY: model loaded, real-time admission passed. Held until L1+A (go) / START x2 (cancel); no timeout"}, {Act::SAY, PH_READY}};
+    if (state == St::LOADING && phase == "READY") {   // admission of THIS dance passed (ready_ok): the trigger IS the go: no READY hold, no stale READY can survive
+      if (!armed) return {{Act::NOTE, "READY (check mode, read-only): model loaded, real-time admission passed; the robot is never taken over in this mode"}};
+      if (!block_why.empty()) { user_abort = true; return {{Act::NOTE, "READY but blocked, the prepared runner is cancelled (nothing was sent): " + block_why}, {Act::TERMINATE, "blocked at READY"}}; }
+      if (!guardian_ok_now) { user_abort = true; return {{Act::NOTE, "guardian not alive: aborting the prepared runner (nothing was sent)"}, {Act::TERMINATE, "guardian dead at READY"}}; }
+      go(St::RUNNING, now);
+      deadline = now + cfg.run_max_s;
+      abort_deadline = -1;
+      return {{Act::NOTE, "READY: model loaded, real-time admission passed -> take-over sequence (keys released -> announcement -> take-over); START x2 / L2+B cancel"}, {Act::GO, ""}};
     }
     return {};
   }
@@ -159,6 +175,12 @@ class Machine {
         a.push_back({Act::CLEAN, ""});
       }
       return a;
+    }
+    if (state == St::SELECT_WAIT && !block_why.empty()) { go(St::IDLE, now); a.push_back({Act::NOTE, "dance selection cancelled (nothing was loaded): " + block_why}); return a; }
+    if (state == St::RUNNING && pre_go && !block_why.empty() && runner_alive && !block_cancelled) {
+      block_cancelled = true; user_abort = true; pre_go = false;
+      a.push_back({Act::NOTE, "take-over cancelled before it began (nothing was sent): " + block_why});
+      a.push_back({Act::TERMINATE, "blocked before take-over"});
     }
     if (state == St::READY && !block_why.empty() && runner_alive && !block_cancelled) {  // V1.8: a block appeared while READY (stale process / replaced file): cancel the prepared runner, nothing was sent
       block_cancelled = true; user_abort = true;
@@ -261,7 +283,7 @@ void term_child(Child& c, const std::string& why) {
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop.store(true); }
 
-struct Ev { enum K { KEYS, LOAD, GO, START2, DAMP } k; double t; uint16_t keys; uint8_t b2, b3; int dance = -1; };  // dance: index into config.yaml dances (LOAD)
+struct Ev { enum K { KEYS, PREPARE, TRIGGER, START2, DAMP, KT } k; double t; uint16_t keys; uint8_t b2, b3; int dance = -1; };  // dance: index into config.yaml dances (TRIGGER); KT = a --keytest chord (dance = slot index)
 
 class Service {
  public:
@@ -278,7 +300,7 @@ class Service {
     allow_partial_ = a.has("--allow-partial-authority") || site.allow_partial_authority;
     torque_ff_ = a.has("--torque-ff"); no_torque_ff_ = a.has("--no-torque-ff");
     standby_disabled_ = a.has("--no-standby");  // V1.5.1: no pre-warmed runner (F1+F3 then loads model + DDS itself)
-    default_dance_ = P.cfg.dances.front().name; cur_dance_ = default_dance_;
+    default_dance_ = P.cfg.first_enabled()->name; cur_dance_ = default_dance_; keytest_ = a.has("--keytest");
     explicit_run_s_ = a.kv.count("--run-s") != 0;
     if (a.kv.count("--mode")) {  // a named test mode (config.yaml modes) sets the window and the reference mode; explicit options override it (and then it is NOT the validated envelope)
       const std::string want = a.get("--mode");
@@ -291,9 +313,9 @@ class Service {
         if (mode_.check_only) armed_ = false;
       }
     }
-    run_s_ = window_for(P.cfg.dances.front());
+    run_s_ = window_for(*P.cfg.first_enabled());
     run_s_max_ = 0;
-    for (auto& d : P.cfg.dances) run_s_max_ = std::max(run_s_max_, window_for(d));
+    for (auto& d : P.cfg.dances) if (d.enabled) run_s_max_ = std::max(run_s_max_, window_for(d));
     m_ = std::unique_ptr<Machine>(new Machine(MachineCfg{90, run_s_max_ + 60.0, 2.5, site.settle_stable_s, site.settle_timeout_s}, armed_));
     self_ = P.root + "/build/partymimic";
     char b[4096];
@@ -322,6 +344,10 @@ class Service {
     return tts_.say(text, force);
   }
   void write_state();
+  std::string precheck();           // F1+F3: light service-side precheck ("" = passed); the dance's full real-time admission runs in the runner at the trigger
+  void log_chord_table();
+  void write_start(const char* result, const std::string& reason);   // logs/start_<pid>.json: ONE result per service start (listening | monitor_only | failed) read by start.sh
+  bool start_reported_ = false;
   void on_lowstate(const LinkState& st);
   bool guardian_ok();
   bool guardian_ok_running();
@@ -387,8 +413,12 @@ class Service {
   std::atomic<double> last_tilt_{0}, last_gyro_{0};
   std::atomic<uint16_t> last_keys_{0};
   uint16_t prev_keys_ = 0;
-  std::vector<std::unique_ptr<ChordDetector>> chords_load_;   // one per configured dance (config.yaml dances[].load)
-  std::unique_ptr<ChordDetector> chord_go_;
+  std::vector<std::pair<int, std::unique_ptr<ChordDetector>>> chords_trig_;   // one per ENABLED dance (config.yaml dances[].trigger): (dance index, detector)
+  std::unique_ptr<ChordDetector> chord_prep_;                                  // keys.prepare
+  std::vector<std::pair<std::string, std::unique_ptr<ChordDetector>>> chords_kt_;   // --keytest: prepare + the 8 trigger slots
+  bool keytest_ = false;
+  std::atomic<double> free_since_{0}, last_full_release_{0}, select_entered_{0};  // key release tracking (DDS thread): since when no key is down / last time all keys had been up for >= 0.2 s / when SELECT_WAIT was entered
+  std::atomic<bool> select_wait_{false};
   StartDoubleClick dbl_;
   DampCombo damp_;                          // L2+B: the same debounced rule as the control session (only while control is taken); the service only SPEAKS it, the runner does the PASSIVE exit
   std::atomic<bool> in_control_{false};     // runner phase GO_WAIT / ARM / RUN (set by the main loop)
@@ -404,7 +434,7 @@ class Service {
   double next_spare_t_ = 0;
   int standby_quick_fails_ = 0;
   bool pending_go_ = false;
-  double pending_go_t0_ = 0, keys_free_since_ = 0;
+  double pending_go_t0_ = 0;
   void release_gate();
   void announce_gate();   // V1.6: "开始执行" finished? -> ANNOUNCED file (the runner then waits announce_wait_s and takes over)
   // V1.6 announce_wait: GO file written -> runner in phase GO_WAIT (monitoring, NOT in control) -> announcement -> ANNOUNCED file -> runner waits announce_wait_s -> re-verification -> take-over
@@ -472,6 +502,35 @@ void Service::scan_environment(double now) {
   refresh_block();
 }
 
+// F1+F3 precheck (service side, read-only, instant): lowstate fresh, my guardian alive, control lock free, no e-stop latch, attitude normal. The runner repeats and extends all checks at the trigger.
+std::string Service::precheck() {
+  if (!armed_) return "";
+  const double age = last_lowstate_.load() > 0 ? mono() - last_lowstate_.load() : -1;
+  if (age < 0 || age > 0.5) return "no fresh rt/lowstate (age " + (age < 0 ? std::string("none") : std::to_string(age) + " s") + "): check the robot network / interface";
+  if (guardian_fatal_) return "guardian cannot start: " + guardian_why_;
+  if (!guardian_ok()) return "guardian not alive: " + (guardian_why_.empty() ? std::string("it is restarted automatically; try again in a few seconds") : guardian_why_);
+  if (lock_probe(DEFAULT_LOCK).held) return "the control lock is held by another process (another controller / an unfinished run)";
+  if (file_exists(DEFAULT_ESTOP)) return "the e-stop latch /tmp/partymimic_cpp_ESTOP exists (./ack.sh removes it)";
+  const double tilt = last_tilt_.load();
+  if (!(tilt < site_.max_entry_tilt_rad)) return "attitude not normal: tilt " + std::to_string(tilt) + " rad >= " + std::to_string(site_.max_entry_tilt_rad) + " rad";
+  return "";
+}
+
+void Service::write_start(const char* result, const std::string& reason) {
+  if (start_reported_) return;
+  start_reported_ = true;
+  ::mkdir(P_.logs.c_str(), 0775);
+  write_atomic(P_.logs + "/start_" + std::to_string((int)getpid()) + ".json", "{" + jnum("pid", getpid()) + "," + jstr("result", result) + "," + jstr("reason", reason) + "," + jnum("wall", wall()) + "}\n");
+}
+
+void Service::log_chord_table() {
+  logf("keys: prepare %s -> dance selection (nothing armed); START x2 = hand back to WalkRun; L2+B = emergency PASSIVE (fixed)", P_.cfg.prepare_text.c_str());
+  for (auto& d : P_.cfg.dances) {
+    if (d.enabled) logf("dance %s%s%s: trigger %s (after %s)  window %.1f s  (%s)", d.name.c_str(), d.name == default_dance_ ? " [default, pre-warmed first]" : "", d.experimental ? " [EXPERIMENTAL]" : "", d.trigger_text.c_str(), P_.cfg.prepare_text.c_str(), window_for(d), d.onnx.c_str());
+    else logf("dance %s: DISABLED (enabled: false): no trigger %s, not warmed, files not verified%s", d.name.c_str(), d.trigger_text.empty() ? "-" : d.trigger_text.c_str(), d.experimental ? " [EXPERIMENTAL]" : "");
+  }
+}
+
 void Service::write_state() {
   char b[2600];
   double age = last_lowstate_.load() > 0 ? mono() - last_lowstate_.load() : -1;
@@ -497,10 +556,14 @@ void Service::on_lowstate(const LinkState& st) {  // DDS reader thread: cheap, n
   double t = st.arrival;
   std::vector<Ev> evs;
   if (k != prev_keys_) { evs.push_back({Ev::KEYS, t, k, st.wireless[2], st.wireless[3]}); prev_keys_ = k; last_keys_ = k; }
-  for (size_t i = 0; i < chords_load_.size(); i++) if (chords_load_[i]->feed(t, k)) evs.push_back({Ev::LOAD, t, k, 0, 0, (int)i});
-  if (chord_go_->feed(t, k)) evs.push_back({Ev::GO, t, k, 0, 0});
+  if (k == 0) { if (free_since_.load() == 0) free_since_ = t; if (t - free_since_.load() >= 0.2) last_full_release_ = t; } else free_since_ = 0;
+  if (keytest_) { for (size_t i = 0; i < chords_kt_.size(); i++) if (chords_kt_[i].second->feed(t, k)) evs.push_back({Ev::KT, t, k, 0, 0, (int)i}); }
+  else {
+    if (chord_prep_->feed(t, k)) evs.push_back({Ev::PREPARE, t, k, 0, 0});
+    for (auto& ct : chords_trig_) if (ct.second->feed(t, k)) evs.push_back({Ev::TRIGGER, t, k, 0, 0, ct.first});
+  }
   if (dbl_.feed(t, start_pressed(k))) evs.push_back({Ev::START2, t, k, 0, 0});
-  if (damp_.feed(t, k, in_control_.load())) evs.push_back({Ev::DAMP, t, k, 0, 0});
+  if (!keytest_ && damp_.feed(t, k, in_control_.load() || select_wait_.load())) evs.push_back({Ev::DAMP, t, k, 0, 0});
   if (evs.empty()) return;
   std::lock_guard<std::mutex> lk(qm_);
   for (auto& e : evs) q_.push_back(e);
@@ -617,7 +680,7 @@ void Service::spawn_spare() {
   for (auto& kv : pool_) if (kv.second.phase != "STANDBY" && !kv.second.dying) return;   // one model load at a time
   if ((int)pool_.size() + 1 >= site_.standby_max) return;
   for (auto& d : P_.cfg.dances) {
-    if (d.name == default_dance_ || pool_.count(d.name) || spare_disabled_.count(d.name)) continue;
+    if (!d.enabled || d.name == default_dance_ || pool_.count(d.name) || spare_disabled_.count(d.name)) continue;
     Spare sp;
     sp.dance = d.name; sp.status_file = P_.logs + "/runner_status_" + d.name + ".json"; sp.trigger_file = P_.logs + "/TRIGGER_" + d.name; sp.t_spawn = now;
     ::unlink(sp.status_file.c_str()); ::unlink(sp.trigger_file.c_str());
@@ -738,8 +801,8 @@ void Service::do_acts(const Acts& acts) {
       case Act::SAY: say_(a.s); break;
       case Act::SPAWN: spawn_runner(); break;
       case Act::GO:  // the GO file is written only after every key is released (the factory remote also sees L1+A): see release_gate()
-        pending_go_ = true; pending_go_t0_ = mono(); keys_free_since_ = 0;
-        log_state("GO requested (L1+A): waiting for all keys to be released before the runner takes control");
+        pending_go_ = true; pending_go_t0_ = mono(); m_->pre_go = true;
+        log_state("take-over requested: waiting for all keys to be released (>= 0.25 s) before the announcement starts");
         break;
       case Act::TERMINATE: term_child(runner_, a.s); break;
       case Act::CLEAN: reset_run_state(); break;
@@ -771,7 +834,7 @@ void Service::reset_run_state() {
   ::unlink(trigger_file_.c_str());
   ::unlink(status_file_.c_str());
   runner_phase_.clear();
-  pending_go_ = false; pending_go_t0_ = 0; keys_free_since_ = 0;
+  pending_go_ = false; pending_go_t0_ = 0; m_->pre_go = false;
   pending_guardian_report_ = false; summary_logged_ = false;
   if (escalation_latched_ && !runner_.alive()) {  // the latch the SERVICE wrote at an escalation is removed once the run has settled; an operator latch (./stop.sh --estop) is never touched
     std::string d;
@@ -779,7 +842,8 @@ void Service::reset_run_state() {
     escalation_latched_ = false;
   }
   m_->user_abort = false; m_->escalated = false; m_->g_warned = false; m_->exit_recoverable = false; m_->deadline = m_->abort_deadline = -1;
-  svc_event("run_state_cleared", jstr("note", "go/status files removed, phase + abort/escalation flags reset; the next runner is a new process (fresh Policy history, previous action and reference index)"));
+  { const std::string rs = rotate_logs(P_.logs, site_.log_keep_runs, site_.log_max_mb, run_dir_); if (!rs.empty()) logf("%s", rs.c_str()); }
+    svc_event("run_state_cleared", jstr("note", "go/status files removed, phase + abort/escalation flags reset; the next runner is a new process (fresh Policy history, previous action and reference index)"));
 }
 
 // one line per finished run + the voice announcement of the outcome (details: logs/runs/<time>/run_report.json)
@@ -859,26 +923,27 @@ void Service::release_gate() {
   if (!pending_go_) return;
   double now = mono();
   if (!runner_.alive()) { pending_go_ = false; return; }
-  if (last_keys_.load() == 0) {
-    if (keys_free_since_ == 0) keys_free_since_ = now;
-    if (now - keys_free_since_ >= 0.25) {
+  const double free_for = (last_keys_.load() == 0 && free_since_.load() > 0) ? now - free_since_.load() : 0;   // keys are tracked continuously: a release that happened during the admission counts at once
+  if (free_for >= 0.25) {
+    {
       // V1.6: GO now means "keys released, start the announcement": the runner enters GO_WAIT (monitoring, robot NOT taken over), the service says 开始执行, and only after the announcement has FINISHED
       // (+ announce_wait_s, measured by the runner) does the runner re-verify and take over. See announce_gate().
       ::unlink(announced_file_.c_str());
       go_ph_ = GoPhase();
-      go_ph_.on = true; go_ph_.t0 = now;
+      go_ph_.on = true; go_ph_.t0 = now; m_->pre_go = false;
       char b[160];
       snprintf(b, sizeof b, "{\"wall\":%.3f,\"runner_pid\":%d,\"announce\":1,\"announce_max_s\":%.2f}\n", wall(), (int)runner_.pid, site_.announce_max_s);
       write_atomic(go_file_, b);
       pending_go_ = false;
-      log_state("GO issued: announcing 开始舞蹈，请保持安全距离; the runner takes control only after the announcement finished + announce_wait_s (ARM -> take-over -> motion window -> hand-back)");
+      log_state("keys released, announcing 开始舞蹈，请保持安全距离; the runner takes control only after the announcement finished + announce_wait_s (ARM -> take-over -> motion window -> hand-back)");
       go_ph_.ticket = say_(PH_GO, "go", true);  // force: the take-over waits for THIS announcement
       svc_event("announce_begin", jstr("text", PH_GO) + "," + jnum("ticket", (double)go_ph_.ticket) + "," + jnum("announce_max_s", site_.announce_max_s) + "," + jnum("announce_wait_s", site_.announce_wait_s));
     }
-  } else keys_free_since_ = 0;
+  }
   if (pending_go_ && now - pending_go_t0_ > 3.0) {
     pending_go_ = false;
     m_->user_abort = true;
+    m_->pre_go = false;
     log_state("GO cancelled: keys were not released within 3 s (the prepared runner is stopped, nothing was sent)");
     term_child(runner_, "GO keys not released");
   }
@@ -930,6 +995,7 @@ void Service::tick_children() {
           logf("runner REFUSED: %s", why.c_str());
           if (why.rfind("VERSION MISMATCH", 0) == 0 || why.rfind("ARTIFACT MISMATCH", 0) == 0) latch_identity(why.rfind("VERSION", 0) == 0 ? why : "VERSION MISMATCH: " + why, !reported_voiced_);
         }
+        m_->guardian_ok_now = guardian_ok_running() || guardian_ok();
         do_acts(m_->runner_status(ph, now, json_find_raw(st, "ready_ok") == "true"));
         if (ph == "REPORTED" && !reported_voiced_) report_summary(-1, m_->user_abort, m_->state);  // P5.1: announce the REAL result as soon as the report exists (the runner keeps recording the post-exit state for a few more seconds)
       }
@@ -989,14 +1055,36 @@ void Service::handle_event(const Ev& ev) {
         fflush(keysf_);
       }
       break;
-    case Ev::LOAD:
-      if (ev.dance >= 0 && ev.dance < (int)P_.cfg.dances.size()) cur_dance_ = P_.cfg.dances[ev.dance].name;
-      log_state("load chord " + P_.cfg.dances[ev.dance < 0 ? 0 : ev.dance].load_text + " detected (dance " + cur_dance_ + ")");
-      svc_event("dance_selected", jstr("dance", cur_dance_));
-      m_->guardian_why = guardian_why_; do_acts(m_->chord_load(now, gok)); break;
-    case Ev::GO: log_state("go chord " + P_.cfg.go_text + " detected (dance " + cur_dance_ + ")"); do_acts(m_->chord_go(now, gok)); break;
+    case Ev::PREPARE: {
+      log_state("prepare chord " + P_.cfg.prepare_text + " detected");
+      svc_event("prepare_chord", jstr("state", st_name(m_->state)));
+      m_->guardian_why = guardian_why_;
+      Acts a = m_->chord_prepare(now, precheck());
+      if (m_->state == St::SELECT_WAIT) { select_entered_ = ev.t; select_wait_ = true; }
+      do_acts(a);
+      break;
+    }
+    case Ev::TRIGGER: {
+      const DanceCfg& d = P_.cfg.dances[ev.dance];
+      log_state("trigger chord " + d.trigger_text + " detected (dance " + d.name + ")");
+      svc_event("trigger_chord", jstr("dance", d.name) + "," + jstr("chord", d.trigger_text) + "," + jstr("state", st_name(m_->state)));
+      if (m_->state == St::SELECT_WAIT && last_full_release_.load() <= select_entered_.load()) {   // the preparation chord and the trigger chord must be separated by a full key release
+        log_state("trigger " + d.trigger_text + " ignored: all keys must be released after F1+F3 before a dance chord (release everything, then press the dance chord)");
+        break;
+      }
+      if (m_->state == St::SELECT_WAIT) { cur_dance_ = d.name; svc_event("dance_selected", jstr("dance", cur_dance_)); }
+      m_->guardian_why = guardian_why_;
+      do_acts(m_->chord_trigger(d.name, d.trigger_text, now, gok));
+      break;
+    }
+    case Ev::KT: log_state("KEYTEST: recognised chord " + chords_kt_[ev.dance].first + " (exact set, held >= 0.15 s); nothing is armed"); break;
     case Ev::START2: log_state("START double-click detected"); do_acts(m_->start_double(now)); break;
     case Ev::DAMP:
+      if (m_->state == St::SELECT_WAIT) {   // L2+B before any dance was started: cancel the selection (nothing was loaded or armed)
+        do_acts(m_->cancel_select(now, "L2+B"));
+        say_(PH_DAMP, "l2b");
+        break;
+      }
       log_state("L2+B detected during control: emergency PASSIVE (damping) is executed by the runner; spoken once");
       svc_event("l2b_detected", jstr("phase", runner_phase_));
       say_(PH_DAMP, "l2b");
@@ -1009,13 +1097,14 @@ int Service::run() {
   for (const char* d : {"/runs", "/guardian"}) ::mkdir((P_.logs + d).c_str(), 0775);
   state_file_ = P_.logs + "/state.json"; status_file_ = P_.logs + "/runner_status.json"; go_file_ = P_.logs + "/GO"; trigger_file_ = P_.logs + "/TRIGGER"; announced_file_ = P_.logs + "/ANNOUNCED";
   int lockfd = ::open((P_.logs + "/service.lock").c_str(), O_RDWR | O_CREAT, 0664);
-  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { std::string who; read_file(P_.logs + "/service.pid", who); fprintf(stderr, "another partymimic service (pid %s) already holds %s/service.lock: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), P_.logs.c_str()); return 2; }
+  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { std::string who; read_file(P_.logs + "/service.pid", who); fprintf(stderr, "another partymimic service (pid %s) already holds %s/service.lock: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), P_.logs.c_str()); write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./stop.sh (or ./stop.sh --stale)"); return 2; }
   // V1.8: ONE service per machine (real) / sim universe, locked in /tmp (a replaced logs/ directory used to make logs/service.lock useless: an old V1.6 service and the new one ran side by side)
   static int lock2 = -1;
   lock2 = ::open(service_lock_path(sim_).c_str(), O_RDWR | O_CREAT, 0666);
   if (lock2 < 0 || ::flock(lock2, LOCK_EX | LOCK_NB) != 0) {
     std::string who; read_file(service_lock_path(sim_), who);
     fprintf(stderr, "another partymimic service (pid %s) already holds %s: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), service_lock_path(sim_).c_str());
+    write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./stop.sh (or ./stop.sh --stale)");
     return 2;
   }
   { char b[32]; int n = snprintf(b, sizeof b, "%d\n", (int)getpid()); if (::ftruncate(lock2, 0) == 0 && ::write(lock2, b, (size_t)n) < 0) {} }
@@ -1025,9 +1114,10 @@ int Service::run() {
   {  // Identity gate: config.yaml valid, one installation, every dance's model files == config.yaml sha256. Mismatch = refuse to start (nothing is spawned, nothing is sent).
     std::string why;
     logf("identity: %s", identity_line().c_str());
-    if (!identity_gate(P_, "", true, why)) {
+    if (!identity_gate(P_, "", true, why, true)) {
       logf("REFUSED TO START: %s", why.c_str());
       fprintf(stderr, "service: %s\n", why.c_str());
+      write_start("failed", why);
       return 2;
     }
     std::vector<ProcInfo> st = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
@@ -1042,6 +1132,7 @@ int Service::run() {
       if (!st.empty()) {
         logf("REFUSED TO START: stale framework processes remain (listed above). Two frameworks on one robot share the remote controller, TRIGGER/GO files, the control lock and the guardian heartbeat. Stop them: ./stop.sh --stale");
         fprintf(stderr, "service: stale partymimic processes are running:\n%s  -> ./stop.sh --stale (or ./start.sh, which does the cautious clean-up itself)\n", procs_text(st).c_str());
+        write_start("failed", "stale partymimic processes are running (cleanup refused or incomplete): " + procs_text(st));
         return 2;
       }
       logf("cleanup done: no other framework process remains");
@@ -1057,35 +1148,44 @@ int Service::run() {
   for (int s : {SIGTERM, SIGINT, SIGHUP}) sigaction(s, &sa, nullptr);
   signal(SIGPIPE, SIG_IGN);
 
-  if (!mode_err_.empty()) { fprintf(stderr, "service: %s\n", mode_err_.c_str()); logf("service: %s", mode_err_.c_str()); return 2; }
-  if (iface_.empty()) { fprintf(stderr, "service: --iface IFACE required\n"); return 2; }
-  if (!sim_ && iface_ == "lo") { fprintf(stderr, "service: the loopback interface is only for the test robot (--sim); give the robot network interface\n"); return 2; }
+  if (!mode_err_.empty()) { fprintf(stderr, "service: %s\n", mode_err_.c_str()); logf("service: %s", mode_err_.c_str()); write_start("failed", mode_err_); return 2; }
+  if (iface_.empty()) iface_ = detect_robot_iface();   // V2.6: the service finds the 192.168.123.x interface itself
+  if (iface_.empty()) { fprintf(stderr, "service: no 192.168.123.x interface found: --iface IFACE required\n"); write_start("failed", "no 192.168.123.x network interface found: give --iface IFACE"); return 2; }
+  if (!sim_ && iface_ == "lo") { fprintf(stderr, "service: the loopback interface is only for the test robot (--sim); give the robot network interface\n"); write_start("failed", "loopback interface is only for --sim"); return 2; }
   logf("service starting: target=%s iface=%s domain=%d entry_fsm=%s armed=%d run_s=%.2f ref=%s authority=%.2f", sim_ ? "sim" : "real", iface_.c_str(), domain_,
        a_.kv.count("--entry-fsm") ? a_.get("--entry-fsm").c_str() : "config.yaml", (int)armed_, run_s_, ref_mode_.c_str(), authority_);
-  for (auto& d : P_.cfg.dances) logf("dance %s%s: load %s -> go %s  window %.1f s  (%s)", d.name.c_str(), d.name == default_dance_ ? " [default, pre-warmed]" : "", d.load_text.c_str(), P_.cfg.go_text.c_str(), window_for(d), d.onnx.c_str());
+  log_chord_table();
   if (!site_.err.empty()) logf("CONFIG ERROR in config.yaml: %s  (every runner will REFUSE until it is fixed)", site_.err.c_str());
   for (auto& w : site_.warnings) logf("WARNING: %s", w.c_str());
   if (run_s_ > LEGACY_MAX_RUN_S + 1e-9 || authority_ > LEGACY_MAX_AUTHORITY + 1e-9)
     logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f); allowed only if config.yaml runtime max_run_s=%.2f / max_authority=%.2f permit it (compile-time limits %.0f s / %.1f)", run_s_, authority_, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site_.max_run_s, site_.max_authority, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY);
   if (!armed_) logf("CHECK MODE (not armed): F1+F3 runs the read-only load + checks and reports READY/BLOCKED (control is never taken); L1+A does nothing.");
 
-  for (auto& d : P_.cfg.dances) chords_load_.emplace_back(new ChordDetector(d.load_keys));
-  chord_go_.reset(new ChordDetector(P_.cfg.go_keys));
+  chord_prep_.reset(new ChordDetector(P_.cfg.prepare_keys));
+  for (size_t i = 0; i < P_.cfg.dances.size(); i++) if (P_.cfg.dances[i].enabled) chords_trig_.emplace_back((int)i, new ChordDetector(P_.cfg.dances[i].trigger_keys));
+  if (keytest_) {   // --keytest: listen-only; every slot chord + the prepare chord are recognised and logged, nothing is armed, no runner / guardian / standby is started, nothing is spoken
+    armed_ = false;
+    chords_kt_.emplace_back(P_.cfg.prepare_text, new ChordDetector(P_.cfg.prepare_keys));
+    for (const char* slot : {"L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y"}) { uint16_t bits = 0; std::string e; parse_chord(slot, bits, e); chords_kt_.emplace_back(slot, new ChordDetector(bits)); }
+    logf("KEYTEST MODE: listening only. Press each chord (hold ~0.3 s, then release everything): the recognised chord is logged as 'KEYTEST: recognised chord ...' and shown in logs/keys.log. The robot is never touched.");
+  }
   LinkOpts lo;
   lo.rpc = false;          // this process never calls the sport service: it cannot switch control
   lo.observe_cmd = false;  // and never creates a command writer
   Link link(iface_, domain_, lo);
   link.add_state_listener([this](const LinkState& st) { on_lowstate(st); });
-  tts_.start(site_.tts && !a_.has("--no-tts"), site_.tts_volume, site_.announce_s_per_char);
-  say_(PH_STARTED, "start");
+  tts_.start(site_.tts && !a_.has("--no-tts") && !keytest_, site_.tts_volume, site_.announce_s_per_char);
+  if (!keytest_) say_(PH_STARTED, "start");
   if (have_mode_) {
     logf("test mode: %s (%s) ref=%s run_s=%.2f validated=%d%s%s", mode_.name.c_str(), mode_.desc.c_str(), ref_mode_.c_str(), run_s_, (int)mode_.validated, mode_.check_only ? " CHECK ONLY (never armed)" : "", mode_overrides_ ? " [explicit options override the mode: not the validated envelope]" : "");
   }
   svc_event("service_start", jstr("mode", have_mode_ ? mode_.name : "custom") + "," + jstr("iface", iface_) + "," + jbool("armed", armed_) + "," + jnum("run_s", run_s_) + "," + jstr("ref_mode", ref_mode_));
 
   double t_state = 0, t_g = 0, t_pool = 0;
+  const double t_start = mono();
+  { const std::string rs = rotate_logs(P_.logs, site_.log_keep_runs, site_.log_max_mb, ""); if (!rs.empty()) logf("%s", rs.c_str()); }
   scan_environment(0);
-  ensure_guardian();
+  if (!keytest_) ensure_guardian();
   while (!g_stop) {
     {
       std::unique_lock<std::mutex> lk(qm_);
@@ -1101,6 +1201,7 @@ int Service::run() {
     double now = mono();
     scan_environment(now);
     tick_children();
+    select_wait_ = m_->state == St::SELECT_WAIT;
     release_gate();
     announce_gate();
     // the guardian ends by itself once the runner has handed control back ("normal end"): that is NOT a failure while the runner is in/after EXIT
@@ -1109,14 +1210,25 @@ int Service::run() {
     in_control_ = runner_phase_ == "GO_WAIT" || runner_phase_ == "ARM" || runner_phase_ == "RUN";   // L2+B is spoken from the go announcement on (during GO_WAIT the runner cancels, from ARM on it damps)
     const bool in_control = runner_phase_ == "ARM" || runner_phase_ == "RUN" || runner_phase_ == "GO_WAIT";  // GO_WAIT (V1.6): not in control yet, but a dead guardian must cancel the take-over
     do_acts(m_->tick(now, runner_.alive(), guardian_ok_running() || !in_control, m_->state == St::SETTLE ? settle_status() : Settle(), runner_phase_ == "REPORTED"));
-    if (now - t_g > 0.5) { t_g = now; ensure_guardian(); }
-    if (m_->state == St::IDLE && !run_active_ && !runner_.alive() && !pending_go_) spawn_standby();  // V1.5.1: model + DDS pre-warm at start-up and after every finished run
+    if (now - t_g > 0.5) { t_g = now; if (!keytest_) ensure_guardian(); }
+    const bool idle_like = m_->state == St::IDLE || m_->state == St::SELECT_WAIT;   // standbys keep warming while the operator selects a dance
+    if (!keytest_ && idle_like && !run_active_ && !runner_.alive() && !pending_go_) spawn_standby();  // V1.5.1: model + DDS pre-warm at start-up and after every finished run
     if (now - t_pool > 0.1) {   // V2.5: the other dances' standbys (one after the other, only while IDLE and after the default dance's standby is ready)
       t_pool = now;
       poll_spares(now);
-      if (!standby_disabled_ && site_.standby_max > 1 && m_->state == St::IDLE && !run_active_ && !pending_go_ && runner_.alive() && standby_proc_ && runner_phase_ == "STANDBY") spawn_spare();
+      if (!keytest_ && !standby_disabled_ && site_.standby_max > 1 && idle_like && !run_active_ && !pending_go_ && runner_.alive() && standby_proc_ && runner_phase_ == "STANDBY") spawn_spare();
     }
     if (now - t_state > 0.5) { t_state = now; write_state(); }
+    if (!start_reported_) {   // ONE result per start: listening (armed, guardian alive, fresh lowstate) | monitor_only (check mode / --keytest) | failed
+      const bool state_ok = last_lowstate_.load() > 0 && now - last_lowstate_.load() < 1.0;
+      if (guardian_fatal_ && !keytest_) write_start("failed", "guardian cannot start: " + guardian_why_);
+      else if (!identity_fatal_.empty()) write_start("failed", identity_fatal_);
+      else if (state_ok && keytest_) write_start("monitor_only", "--keytest: listening only, nothing is armed");
+      else if (state_ok && guardian_ok()) {
+        if (!armed_) write_start("monitor_only", "check mode: read-only admission only, nothing is armed");
+        else write_start("listening", "ready: guardian alive, rt/lowstate fresh; F1+F3 -> dance trigger");
+      } else if (now - t_start > 20.0) write_start("failed", std::string(state_ok ? "" : "no rt/lowstate within 20 s (check the robot network / --iface)") + (guardian_ok() ? "" : (state_ok ? "" : "; ") + std::string("guardian not alive: ") + guardian_why_));
+    }
   }
   logf("service stopping");
   if (runner_.alive()) {
@@ -1142,7 +1254,8 @@ int run_service(int argc, char** argv, const Paths& P0) {
   Args a;
   std::string err;
   if (!a.parse(argc, argv, flags_service(), err)) { fprintf(stderr, "service: %s\n", err.c_str()); return 2; }
-  if (!P.select_dance("", err)) { fprintf(stderr, "service: %s\n", err.c_str()); log_set_file(P.logs + "/service.log"); ::mkdir(P.logs.c_str(), 0775); logf("REFUSED TO START: %s", err.c_str()); return 2; }
+  if (!P.select_dance("", err)) { fprintf(stderr, "service: %s\n", err.c_str()); log_set_file(P.logs + "/service.log"); ::mkdir(P.logs.c_str(), 0775); logf("REFUSED TO START: %s", err.c_str());
+    write_atomic(P.logs + "/start_" + std::to_string((int)getpid()) + ".json", "{" + jnum("pid", getpid()) + "," + jstr("result", "failed") + "," + jstr("reason", err) + "}\n"); return 2; }
   Site site = Site::from_config(P.cfg);
   Service s(a, P, site);
   return s.run();

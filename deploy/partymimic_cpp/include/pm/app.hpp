@@ -39,14 +39,14 @@ struct Paths {
   Config cfg;          // config.yaml, loaded by resolve(); cfg.err != "" = INVALID (every consumer refuses)
   DanceFiles dance;    // set by select_dance()
   static Paths resolve();  // PM_ROOT env, else <dir of the executable>/..; PM_CONFIG overrides the config.yaml path (dev / tests)
-  bool select_dance(const std::string& name, std::string& err);  // "" = the first (default) dance
+  bool select_dance(const std::string& name, std::string& err);  // "" = the first ENABLED (default) dance; a disabled dance is refused
 };
 
 // P4.1: ONE definition of which options are value-less flags per subcommand, used by BOTH the parser of the subcommand and the code that builds its command line
 // (service -> guardian / runner). A flag missing from a parser's list is read as "--key value" and fails with "missing value for --flag": that is exactly the
 // P4 field bug (service forwarded --accept-unvalidated to a guardian whose parser did not know it -> 178 restarts, F1+F3 refused).
 // The guardian is also given the runner-only flags and IGNORES them (never forwarded any more, but accepted so the two can never disagree again).
-inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby"}; return s; }
+inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby", "--keytest", "--cleanup-stale"}; return s; }
 inline const std::set<std::string>& flags_runner() { static const std::set<std::string> s{"--sim", "--allow-partial-authority", "--check-only", "--torque-ff", "--no-torque-ff", "--standby"}; return s; }
 inline const std::set<std::string>& flags_guardian() { static const std::set<std::string> s{"--sim", "--allow-partial-authority"}; return s; }
 struct GuardianCmd { std::string self, iface, report, entry_fsm, expect_id, dance; int domain = 0; bool sim = false; };
@@ -96,7 +96,9 @@ struct Site {
   double log_min_free_mb = 100.0;   // admission FAIL below this free space in the log directory (the run could not be recorded)
   // V1.6 announce_wait: after L1+A the service says 开始执行; the runner takes over only after that announcement has FINISHED + announce_wait_s (the audio service gives no completion callback:
   // finish = TtsMaker returned + estimated speaking time, capped at announce_max_s after the announcement began; see EXIT_POLICY.md / README "开始执行播报后等待")
-  double announce_wait_s = 1.0, announce_max_s = 6.0, announce_s_per_char = 0.30;
+  double announce_wait_s = 0.5, announce_max_s = 6.0, announce_s_per_char = 0.30;
+  int log_keep_runs = 20;        // V2.6 log rotation (service start + after every settled run): newest N run directories are kept ...
+  double log_max_mb = 2048; // ... and the run directories together never exceed this (oldest removed first; the current / latest run is never removed)
   int standby_max = 3;   // V2.5: how many dances keep a PRE-WARMED standby runner while idle (the default dance first, then the others in config order, one at a time); 1 = only the default dance (the V2.3 behaviour)
   static Site from_config(const Config& c);
 };
@@ -127,7 +129,7 @@ WriterVerdict oem_writer_verdict(const Writers& w, const std::map<std::string, u
 
 // Identity gate of every process (service / runner / guardian / release): config.yaml valid, no file of an older package, (assets match config.yaml) and the id of the process that
 // started this one (--expect-id) equals ours. Returns false and fills `why` ("VERSION MISMATCH: ...") otherwise. Never touches DDS.
-bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why);
+bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why, bool all_dances = false);  // service / check: all_dances=true
 
 // flush and _exit WITHOUT running destructors: tearing down the DDS participant / reader threads can crash or hang the exit path
 [[noreturn]] void fast_exit(int rc);
@@ -156,3 +158,4 @@ std::string json_find_string(const std::string& doc, const std::string& key);  /
 std::string json_find_raw(const std::string& doc, const std::string& key);     // first "key":<raw token>
 
 }  // namespace pm
+

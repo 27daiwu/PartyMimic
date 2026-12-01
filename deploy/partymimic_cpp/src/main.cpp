@@ -37,7 +37,8 @@ Paths Paths::resolve() {
 
 bool Paths::select_dance(const std::string& name, std::string& err) {
   if (!cfg.ok()) { err = cfg.err; return false; }
-  const DanceCfg* d = name.empty() ? &cfg.dances.front() : cfg.find(name);
+  const DanceCfg* d = name.empty() ? cfg.first_enabled() : cfg.find(name);
+  if (d && !d->enabled) { err = "dance '" + d->name + "' is DISABLED in config.yaml (enabled: false): set enabled: true (and restart) to use it"; return false; }
   if (!d) { err = "unknown dance '" + name + "' (config.yaml dances: " + [&] { std::string s; for (auto& x : cfg.dances) s += (s.empty() ? "" : ", ") + x.name; return s; }() + ")"; return false; }
   dance.name = d->name; dance.onnx = root + "/" + d->onnx; dance.params = root + "/" + d->params; dance.motion = root + "/" + d->motion;
   dance.sha_onnx = d->sha_onnx; dance.sha_params = d->sha_params; dance.sha_motion = d->sha_motion; dance.run_s = d->run_s;
@@ -123,6 +124,8 @@ Site Site::from_config(const Config& cfg) {
   s.announce_max_s = kv.num("announce_max_s", s.announce_max_s);
   s.announce_s_per_char = kv.num("announce_s_per_char", s.announce_s_per_char);
   s.standby_max = (int)kv.num("standby_max", s.standby_max);
+  s.log_keep_runs = (int)kv.num("log_keep_runs", s.log_keep_runs);
+  s.log_max_mb = kv.num("log_max_mb", s.log_max_mb);
   s.max_run_s = kv.num("max_run_s", s.max_run_s);
   s.max_authority = kv.num("max_authority", s.max_authority);
   s.watchdog_s = kv.num("watchdog_s", s.watchdog_s);
@@ -175,7 +178,7 @@ Site Site::from_config(const Config& cfg) {
       "torque_meas_fault_frac", "torque_meas_fault_ticks", "max_tilt_rad", "max_gyro_rad_s", "pos_margin_rad", "target_speed_frac", "torque_cmd_frac", "diverge_rad", "diverge_ticks",
       "loop_overrun_factor", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
       "l2b_hold_s", "exit_confirm_timeout_s", "exit_fsm_poll_s", "exit_dwell_s", "exit_stable_window_s", "exit_min_stable_polls", "exit_mismatch_fail_s", "exit_unconfirmed_hold_s",
-      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "announce_s_per_char", "standby_max", "package_id"};
+      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "log_keep_runs", "log_max_mb", "announce_s_per_char", "standby_max", "package_id"};
   for (auto& kvp : kv.m) {
     bool k = false;
     for (const char* n : known) k = k || kvp.first == n;
@@ -204,6 +207,8 @@ Site Site::from_config(const Config& cfg) {
   if (!(s.announce_max_s >= 1 && s.announce_max_s <= 10)) bad("config.yaml runtime: announce_max_s must be in [1, 10] s");
   if (!(s.announce_s_per_char >= 0.1 && s.announce_s_per_char <= 1.0)) bad("config.yaml runtime: announce_s_per_char must be in [0.1, 1.0] s");
   if (!(s.standby_max >= 1 && s.standby_max <= 8)) bad("config.yaml runtime: standby_max must be an integer in [1, 8]");
+  if (!(s.log_keep_runs >= 1 && s.log_keep_runs <= 10000)) bad("config.yaml runtime: log_keep_runs must be an integer in [1, 10000]");
+  if (!(s.log_max_mb >= 100 && s.log_max_mb <= 1000000)) bad("config.yaml runtime: log_max_mb must be in [100, 1000000]");
   return s;
 }
 
@@ -252,14 +257,14 @@ std::string manifest_json(const Paths& p, const ArtifactHashes& h, const std::st
 }
 
 // installation check + the runtime-section range checks (the same checks every runner / guardian applies: a bad value is refused HERE, before anything starts)
-static SealReport full_check(const Paths& p, bool include_assets) {
-  SealReport r = check_seal(p, include_assets);
+static SealReport full_check(const Paths& p, bool include_assets, bool all_dances = true) {
+  SealReport r = check_seal(p, include_assets, all_dances);
   if (p.cfg.ok()) { Site s = Site::from_config(p.cfg); if (!s.err.empty()) { r.ok = false; r.problems.push_back(s.err); } }
   return r;
 }
 
-bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why) {
-  SealReport r = full_check(p, include_assets);
+bool identity_gate(const Paths& p, const std::string& expect_id, bool include_assets, std::string& why, bool all_dances) {
+  SealReport r = full_check(p, include_assets, all_dances);
   if (!expect_id.empty() && expect_id != self_identity().package_id) { r.ok = false; r.problems.push_back("started by a process with identity " + expect_id + " but this process is " + self_identity().package_id + " (the executable or config.yaml changed after the service started: stop and start the service)"); }
   for (auto& w : r.warnings) logf("identity WARNING: %s", w.c_str());
   if (r.ok) return true;
@@ -281,8 +286,12 @@ int run_check(int argc, char** argv, const Paths& p) {
   printf("%s | %s\n", identity_line().c_str(), r.summary().c_str());
   for (auto& w : r.warnings) printf("WARNING: %s\n", w.c_str());
   if (r.ok) {
-    for (auto& d : p.cfg.dances) printf("  dance %-16s load %-12s window %.1f s  onnx/params/motion sha256 OK\n", d.name.c_str(), d.load_text.c_str(), d.run_s);
-    printf("  go: %s   (fixed: START x2 hand back, L2+B emergency PASSIVE)\n", p.cfg.go_text.c_str());
+    printf("  prepare: %s   (enters dance selection; nothing is loaded or armed)\n", p.cfg.prepare_text.c_str());
+    for (auto& d : p.cfg.dances) {
+      if (d.enabled) printf("  dance %-16s trigger %-8s window %5.1f s  %s onnx/params/motion sha256 OK\n", d.name.c_str(), d.trigger_text.c_str(), d.run_s, d.experimental ? "[EXPERIMENTAL, enabled]" : "");
+      else printf("  dance %-16s trigger %-8s window %5.1f s  DISABLED (enabled: false: no trigger, not warmed, not verified)%s\n", d.name.c_str(), d.trigger_text.empty() ? "-" : d.trigger_text.c_str(), d.run_s, d.experimental ? " [EXPERIMENTAL]" : "");
+    }
+    printf("  fixed: START x2 = hand back to WalkRun, L2+B = emergency PASSIVE (not configurable)\n");
   }
   return r.ok ? 0 : 2;
 }
@@ -299,7 +308,8 @@ int run_cfg(int argc, char** argv, const Paths& p) {
     }
     return 0;
   }
-  if (what == "dances") { for (auto& d : p.cfg.dances) printf("%s %s %g\n", d.name.c_str(), d.load_text.c_str(), d.run_s); return 0; }
+  if (what == "dances") { for (auto& d : p.cfg.dances) printf("%s %s %g %d %d\n", d.name.c_str(), d.trigger_text.empty() ? "-" : d.trigger_text.c_str(), d.run_s, d.enabled ? 1 : 0, d.experimental ? 1 : 0); return 0; }
+  if (what == "prepare") { printf("%s\n", p.cfg.prepare_text.c_str()); return 0; }
   if (what == "get" && argc > 1) {  // runtime value (first token), "" when unset
     const std::string k = argv[1];
     if (p.cfg.runtime.has(k) && !p.cfg.runtime.m.at(k).empty()) printf("%s\n", p.cfg.runtime.m.at(k)[0].c_str());
