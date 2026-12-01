@@ -66,6 +66,6 @@ if [ -z "$RES" ]; then
 fi
 case "$(field result)" in
   listening)    echo "OK: listening (pid $PID) - $(field reason)"; chord_table;;
-  monitor_only) echo "OK: monitor only (pid $PID) - $(field reason)"; [ $KT -eq 1 ] && echo "  press each chord, then: grep KEYTEST $LOGS/service.log";;
+  monitor_only) echo "OK: monitor only (pid $PID) - $(field reason)"; if [ $KT -eq 1 ]; then echo "  press each chord, then: grep KEYTEST $LOGS/service.log"; fi;;
   *)            echo "FAILED: $(field reason)"; echo "  (details: $LOGS/service.log)"; exit 1;;
 esac

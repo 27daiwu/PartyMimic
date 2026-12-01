@@ -39,7 +39,8 @@ tmux attach -t pm1c-kun                                     # 进入后台会话
 ./partymimic.sh kun --postprocess conservative              # 用后处理参考训练（→ 实验 run，包为 EXPERIMENTAL）
 ./partymimic.sh repack kun                                  # 不重训不重评，重新打包最终模型
 ./partymimic.sh kun --from sim2sim                          # 分阶段（--from/--to/--only/--stages）：import train select export sim2sim package report
-./partymimic.sh register kun && ./partymimic.sh bundle shuo_ai_ni diy kun   # 多舞蹈包：先登记已准入模型，再合并（新增舞蹈只改 config.yaml + assets，不重编译）
+./partymimic.sh list                                        # 舞蹈库（训练通过准入后自动登记到 library/）
+./partymimic.sh pack --dances shuo_ai_ni,diy,kun            # 多舞蹈部署包（1..16 支，自动分配组合键；不带参数 = 终端交互选择）
 ```
 产物都在 `results/<舞蹈>/`（git 忽略）：部署包 `results/<舞蹈>/runs/<run>/deploy/*.zip`（正式包 / `_EXPERIMENTAL` 实验包，见下）、选模与 Sim2Sim 报告 `reports/SELECTION_REPORT.md`、独立验证 `reports/UNIFIED_EVAL.md`。训练约 1.5 小时（RTX 4090，36.9 s 舞蹈）。**离线结论不等于真机结论。**
 
@@ -390,7 +391,7 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 | 数据 | `prepare <舞蹈> --source <Video2Robot 项目目录 \| .npz>`（原生 NPZ 导入 + QA；**V2.3 起不再支持 robot_motion.pkl**）、`preview`、`scan`（多舞蹈难度/缺陷扫描）、`refprep`（踝 roll 软限位 / 限速 / 地面标定 / 根-足一致，只写新文件）、`contact-refine` / `contact-qa`（接触修正与数据 QA 门）、`postprocess`（V2.4 可选动作后处理，默认关闭，见下） |
 | 训练 | `train` / `resume` / `stop` / `status`（tmux + 自动续训监督器 + 评估守护 + TensorBoard）、`finetune` / `ftstatus`（基于已训练 run 的 resume 式微调） |
 | 评估/导出 | `eval [--select]`、`export`、`sim2sim`（失败则不准入）、`quality` / `replay`（动作质量、闭环回放、四宫格视频）、`snapshot`（复现快照，`--verify` 校验） |
-| 部署 | `register`（已准入模型 → 模型注册表）、`bundle`（已登记模型 → 多舞蹈部署包）、`package`（= register + 单舞蹈 bundle；准入 PASS 才出包；部署配置 `cpp_g1_v4`）、`analyze --logs <真机日志>` |
+| 部署 | `register`（已准入模型 → 舞蹈库）、`pack`（舞蹈库 → 多舞蹈部署包，`bundle` 为别名）、`package`（= register + 单舞蹈 bundle；准入 PASS 才出包；部署配置 `cpp_g1_v4`）、`analyze --logs <真机日志>` |
 | A 线（片段包） | `python -m pmpipe.clippack --dance D --parent <run> --tag T --start S --end E`：从已准入模型 + 舞蹈参考生成连续片段部署包；`python -m pmpipe.clip` 单独构造片段；`pmpipe/clipsim.py` 做带完整指标的 Sim2Sim |
 
 同一舞蹈可有多个 run：加 `--run-id <名>`。产物按舞蹈隔离在 `results/<舞蹈>/`（可用环境变量 `PM_RESULTS` 指向别处，例如仓库外的归档目录）。
@@ -402,55 +403,46 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 训练中评估守护按固定工况网格评估；训练后对候选做硬复评（不同种子、24 次重复、超分布工况）。规则：nominal 100% 存活且鲁棒存活 ≥ 0.90 才合格；平衡分在最优 2 分内视为同档，同档取还原度最高（`pmpipe/selection.py`，评估守护、硬复评、报告共用）。
 Sim2Sim（主 .venv，仓库自带 `assets/g1/g1_mode_13_15.xml` 与 `pipeline/sim2sim/g1_robot.py`）= C++ guard 等价控制链 + 200 Hz PD + MuJoCo，每工况 24 个初态（10 个真机 WalkRun 站姿 `pipeline/ref_data/walkrun_real_runs` + 14 个插值采样，CLI `--n` 为采样数），15 种工况（延迟/摩擦/KP/推力/噪声）。`pm/admission.json` 中 `real_robot_admission` 仅当 评估合格 ∧ ONNX 一致 ∧ Sim2Sim 通过 才为 `PASS`；**PASS 只表示离线门槛通过，不是真机结论。** 仅供离线检查可用 `--allow-unadmitted`（包名带 `_UNADMITTED`）。
 
-### 部署包（V2.3：固定 C++ 模板 + config.yaml，多舞蹈，运行期加载）
-- **一个固定模板** `deploy/partymimic_cpp`：所有包的 C++ 源码/脚本完全相同；**一个配置** `config.yaml`（舞蹈 / 按键 / 模型路径 / 运行参数 / 测试模式）；`assets/<舞蹈>/{policy.onnx, policy_params.txt, motion.bin}` 在运行期加载，完整性 = config.yaml 里每个舞蹈的 sha256（服务启动 / runner 启动 / 每次加载都校验）。**加舞蹈 = 加模型文件 + 改 YAML，不重新编译。** 不再有每包生成的 `frozen.hpp` / `selfcheck_golden.hpp` / `version.hpp` / `PACKAGE_ID.json` / `PACKAGE.SHA256`。
-- 一键流程：`./partymimic.sh <输入>` 末尾自动 `register` + 单舞蹈包。多舞蹈：先对每个舞蹈 `./partymimic.sh register <舞蹈>[/<run>]`（模型进 `results/_registry/<名>/`，`./partymimic.sh models` 列表），再 `./partymimic.sh bundle A B:F1+X C …`（第一个 = 默认舞蹈，加载键 F1+F3；其余按顺序取 `F1+X, F1+Y, F3+X, F3+Y …`，或 `名:键` 指定）。包的等级 = 各舞蹈中最差的等级（见「正式包 vs 实验包」）；准入未通过的模型登记不了（`--allow-unadmitted` 仅供离线检查）。
-- 按键：`go`（L1+A）执行当前已加载的舞蹈；每个舞蹈一个加载键（≥2 个键、互不包含、不含 START、不同时含 L2 与 B）。**双击 START、L2+B、e-stop、guard / guardian / 失稳退出不可配置。** 默认单舞蹈包的操作与 V1.8 完全一致（F1+F3 / L1+A / 双击 START / L2+B）。
-- 打包器做的事（`pmpipe/package.py`）：复制固定模板文件 → 由模板 `config.base.yaml` 渲染 `config.yaml`（长舞蹈自动写 `runtime.max_run_s`；超过 60 s 编译期上限则拒绝，不截断）→ 强制规则（无授权/确认/交互输入、READY 无超时、identity / 残留清理 / 准入裁决 / 单 guardian / e-stop 存在）→ x86 上**只编译一次模板**（`.cache/devbuild/`，按源码哈希缓存）并对暂存包跑 `partymimic check` + `selfcheck` + C++ 与 Python 复刻的动作对拍 → zip（显式 0755 权限，unzip/bsdtar 解压后即可执行）→ 解压后再 `check`。
-- 机载（aarch64）：`unzip … && cd partymimic_cpp && ./build.sh && ./start.sh`，操作、退出策略、日志与安全门见包内 `README.md` / `EXIT_POLICY.md` / `LOGGING.md` / `SAFETY_AUDIT.md`（即 [`deploy/partymimic_cpp/README.md`](deploy/partymimic_cpp/README.md) 等）。真机日志用 `./export_logs.sh` 导出后 `./pm analyze <舞蹈> --logs <tar.gz>` 分析。
-- 进程身份与残留：每个进程的身份 = 可执行文件 + config.yaml 的哈希，service / runner / guardian / release 互认；服务启动后改 config.yaml 或替换可执行文件 → 拒绝加载（改配置后需重启服务）。`/tmp` 单实例锁与残留进程清理（`partymimic procs`）保持不变。
+### 舞蹈库与打包（V2.6）
+- **舞蹈库** `library/`（git 忽略，`PM_LIBRARY` 可改位置）：训练通过离线准入后，`./partymimic.sh <输入>` 在 Sim2Sim 之后自动登记最终模型（`policy.onnx / policy_params.txt / motion.bin / meta.json`，自包含，带 sha256），训练与打包解耦；清理 `results/` 不影响已登记的资产。`./partymimic.sh list [--json]` 列出名称、来源 run、迭代、时长、等级（FORMAL / EXPERIMENTAL）、准入与 Sim2Sim 结果、体积。
+- **打包**：`./partymimic.sh pack`（终端里选编号）或 `./partymimic.sh pack --dances a,b,c [--chords a:L1+B,b:R1+X] [--disable x,y] [--out DIR] [--pkg-name N]`，1..16 支。组合键按给定顺序自动分配：`L1+A, L1+B, L1+X, L1+Y, R1+A, R1+B, R1+X, R1+Y, L2+A, L2+X, L2+Y, R2+A/B/X/Y`，之后是 `L1/R1/L2/R2 + 上/下/左/右`；**永不分配 `L2+B`**（紧急阻尼）。生成 `config.yaml`、校验资产 sha256 与机器人级参数一致性、跑开发机检查，输出 zip + sha256 + 体积表。所有舞蹈默认 `enabled: true`（实验模型也一样，仅作标记）；`--disable` 或改 `config.yaml` 的 `enabled:` 一行即可关掉某支舞。包等级：只要有一个**已启用**成员是实验模型，整包就是 EXPERIMENTAL（`EXPERIMENTAL_NOT_A_RELEASE.txt`）。`bundle` 是 `pack --dances` 的别名。
+- **固定 C++ 模板** `deploy/partymimic_cpp`：所有包的源码/脚本相同；**一个配置** `config.yaml` 管 `keys.prepare`、各舞蹈（`name / trigger / enabled / run_s / onnx / params / motion / sha256`）、测试模式和运行参数（含日志轮转 `log_keep_runs` 默认 20 / `log_max_mb` 默认 2048）。新增舞蹈 = 拷贝 `assets/<名>/` + 加一段 YAML，**不重新编译**；C++ 里没有任何舞蹈与按键的对应关系。长舞蹈自动写 `runtime.max_run_s`，超过 60 s 编译期上限则拒绝。
+- **包里只有运行必需文件**：源码 + `CMakeLists.txt` + `build.sh`（机载编译）、`start.sh / stop.sh / status.sh / ack.sh / export_logs.sh`、`config.yaml`、`assets/`、ONNX Runtime（含许可证）、`ADMISSION.json`（准入记录）、`PACKAGE_INFO.md`（等级与简要信息）。没有教程、测试代码和研究报告；操作说明只在本 README。
 
 ### 真机验证（ARM64）
-
-PC 为 x86，**没有 aarch64 交叉编译器**，部署包由机载电脑原生编译（`./build.sh`，离线，不连接机器人）；PC 上只做了 x86 回环（loopback）验证。以下命令也写在每个包的 `QUICKSTART_操作说明.md`（由 `package.py` 生成）里。
-
+PC 为 x86，**没有 aarch64 交叉编译器**：部署包由机载电脑原生编译（`./build.sh`，离线）；PC 上只做过 x86 回环（loopback）验证。
 ```bash
-# ---- PC：查看 / 拷贝（先看包里有什么：等级、舞蹈、加载键、sha256 一致性、精确体积表）
-./partymimic.sh pack-info results/<舞蹈>/runs/<run>/deploy/<包>.zip           # 多舞蹈包：results/_bundles/*.zip
-scp <包>.zip <包>.zip.sha256 unitree@192.168.123.164:~/                       # IP / 用户名按实际
-# ---- 机载：校验 → 全新目录解压 → 原生编译（g++>=7, cmake>=3.16, Eigen3, Unitree SDK2 + CycloneDDS 在 /usr/local；ONNX Runtime 优先系统自带，否则用包内 aarch64 版）
+# ---- PC：看包 → 拷贝（IP / 用户名按实际）
+./partymimic.sh pack-info <包>.zip            # 等级、舞蹈、组合键、sha256 一致性、体积表
+scp <包>.zip <包>.zip.sha256 unitree@192.168.123.164:~/
+# ---- 机载：校验 → 全新目录解压 → 编译（g++>=7, cmake>=3.16, Eigen3, Unitree SDK2 + CycloneDDS 在 /usr/local；ONNX Runtime 优先系统自带，否则用包内 aarch64 版）
 ssh unitree@192.168.123.164
 sha256sum -c <包>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q <包>.zip -d ~/pm_new && cd ~/pm_new/partymimic_cpp
-./build.sh --jobs 4          # 自带 check + selfcheck，必须全 PASS；失败就不要上机，发回屏幕输出和 build.make.log
-./start.sh --list            # 舞蹈 ↔ 加载键 对照表 + 测试模式；./status.sh 看服务 / 最近加载的舞蹈；./build/partymimic check 重新校验 config.yaml 和模型 sha256
-./start.sh                   # 只监听，机器人不动（旧残留进程自动谨慎清理，旧版本先 cd <旧目录> && ./stop.sh --stale）
-# ---- 首次安全测试顺序（每种模式独立；机器人先用原厂遥控器站稳在 WalkRun，吊带 / 急停在手）
-./start.sh --mode check      # 只读检查，永不武装
-./stop.sh && ./start.sh --mode hold     # 接管后保持第 0 帧 3 s 再交还（真机 3/3 有证据）
-./stop.sh && ./start.sh --mode exit     # 运动中双击 START 验证退出 → WalkRun 恢复
-./stop.sh && ./start.sh                 # 默认 = 完整舞蹈
-# ---- 日志回传
-./export_logs.sh             # → export/partymimic_logs_*.tar.gz（+ .sha256）；--light 去掉大二进制流
-scp unitree@192.168.123.164:~/pm_new/partymimic_cpp/export/partymimic_logs_*.tar.gz .      # 回传整个 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）
-./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>                                          # PC 上分析
+./build.sh --jobs 4          # 含 check + selfcheck，必须全 PASS，失败就不要上机
+./start.sh                   # 启动服务（只监听，机器人不动；旧残留进程自动谨慎清理）；结果行：listening / monitor_only / failed + 原因
+./start.sh --list            # 组合键 ↔ 舞蹈对照表；./status.sh 看当前状态
+./stop.sh                    # 停止
 ```
-**遥控器操作（不变）与语音**——舞蹈名不会被播报，靠加载键区分（`./start.sh --list`、`./status.sh` 的 `loaded dance` 行、日志 `dance_selected`）：
+**首次上机**：机器人先用原厂遥控器站稳在 WalkRun，吊带 / 急停在手，先 `./start.sh --mode hold`（接管后保持第 0 帧 3 s 再交还，真机有证据）→ `--mode exit`（运动中双击 START 验证退出）→ 再默认模式跑舞蹈；每种模式前 `./stop.sh`。
 
-| 操作 | 作用 | 语音（全部 6 句） |
+**现场操作**：`./start.sh` → **F1+F3 进入舞蹈待选** → **按该舞蹈自己的组合键直接开始**。没有独立执行键，没有二次确认。
+
+| 操作 | 作用 | 语音（全部 6 句，不报舞蹈名） |
 |---|---|---|
-| 启动 `./start.sh` | 服务开始监听 | “程序启动成功” |
-| 加载键：默认舞蹈 `F1+F3`，其它舞蹈 `F1+X` / `F1+Y` / `F3+X`…（见按键表） | 加载该舞蹈 + 实时准入检查（机器人不动），通过后一直 READY | “检查中” → “舞蹈准备就绪”（失败只写日志） |
-| `L1+A` | 仅 READY：播报（约 3–4 s）+ 1 s 缓冲后接管（L1+A 到首个动作约 4.4–4.9 s）并播放已加载的舞蹈 | “开始舞蹈，请保持安全距离” |
-| 双击 `START` | 任何阶段中断，交还 WalkRun | “急停” |
-| `L2+B`（≥ 0.1 s） | 运行期紧急 PASSIVE（独立通道） | “阻尼模式” |
+| `./start.sh` | 服务开始监听 | “程序启动成功” |
+| `F1+F3` | 进入待选（只做通信 / 姿态 / 独占控制检查，不加载、不武装；无超时） | “检查中” → “舞蹈准备就绪” |
+| 舞蹈键（见 `config.yaml`；默认 shuo_ai_ni `L1+A`、diy `L1+B`、kun `L1+X`，其余槽位留空） | 仅待选时有效：加载该舞蹈 + 实时准入（完整 sha256）→ 松键 → 播报 → 接管并播放；一次待选只接受一次选择，加载或运行中不排队、不切舞，长按不重复 | “开始舞蹈，请保持安全距离” |
+| 双击 `START` | 任何阶段中断，请求并确认 WalkRun | “急停” |
+| `L2+B`（≥ 0.1 s） | 运行期紧急阻尼（PASSIVE，独立通道） | “阻尼模式” |
+| 结束 / 异常恢复 | 自动交还 WalkRun，回到监听；**再按 F1+F3 即可，不用重启程序** | 无（原因写日志） |
 
-**机载加舞蹈（不重新编译）**：模型先 `./partymimic.sh register <舞蹈>[/<run>]` 登记，然后
-```bash
-./partymimic.sh dance-entry <登记名> [--load F3+X] [--config <机载 config.yaml 的拷贝>]   # 打印 YAML 块（含 sha256）+ scp 命令；检查按键冲突 / 窗口是否需抬高 max_run_s / 机器人级参数是否与现有舞蹈一致
-./partymimic.sh dance-entry <登记名> --apply <解压的包目录>                                  # 直接改包目录：拷贝 assets/<名>/、追加 YAML 块、必要时抬高 max_run_s；再把目录 / 变动文件 scp 过去
-# 机载： ./build/partymimic check && ./stop.sh && ./start.sh        （服务运行中改 config.yaml 会被拒绝加载，需重启服务）
-```
-**包体积**（`pack-info` / `bundle` 输出精确表）：3 舞蹈包 zip 110.4 MB / 解压 131.3 MB；**每个舞蹈 ≈ 37.5 MB（fp32 的 policy.onnx 权重 35 MB，deflate 只压到 92%，不改数值无法再小）**，固定部分（aarch64 ONNX Runtime 库 17.6 MB + 源码 + 脚本 + 文档）解压 18.9 MB / zip 7.0 MB。已装机的机器人加舞蹈只需拷贝新舞蹈的 `assets/<名>/` + 改 YAML，不必重发整包。离线结论 ≠ 真机结论；含 EXPERIMENTAL 成员的包整体为 EXPERIMENTAL。
+- 两组组合键之间必须全松手；待选之外按舞蹈键什么都不做（`L1+A` 同时是原厂组合键）。准入失败（姿态 / 资源 / 版本 / 残留进程）回到监听，原因只写日志（`logs/service.log`）。
+- 组合键要求 ≥ 2 键、不含 START、不含 L2+B、互不包含；`config.yaml` 违反即拒绝启动并给出原因。
+- **组合键与原厂遥控器的冲突未在真机上验证**：仅 `L1+A` 已知原厂也能看到；其余组合在原厂 WalkRun 下是否会触发原厂动作，只能上机确认。不确定时可先用 `./start.sh --keytest`（可选调试：只监听并记录识别到的组合，永不武装）逐个试。
+- 语音时长：开始舞蹈的播报按每字 0.30 s 估算（约 3.9 s），播完再等 `announce_wait_s`（默认 0.5 s）才接管；真机上的实际时长未验证，嫌慢可缩短提示语。
+- 日志：`logs/runs/<时间>/`（`field_summary.txt` 一页摘要）；`./export_logs.sh` 打包（`--light` 去大二进制流）；回传 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）；PC 上 `./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。
+- **机载加舞蹈（不重新编译）**：`./partymimic.sh dance-entry <库名> [--load L1+Y] [--config <机载 config.yaml 的拷贝>]` 打印 YAML 块（含 sha256），并检查组合键冲突和 `max_run_s`；`--apply <解压的包目录>` 直接写入；机载 `./build/partymimic check && ./stop.sh && ./start.sh`（运行中改 `config.yaml` 会被拒绝加载，需重启服务）。
+- 体积：每个舞蹈约 37.5 MB（fp32 权重，不改数值无法再小），固定部分约 19 MB；3 舞蹈包 zip 约 110 MB。
 
 ### 测试
 ```bash
@@ -468,7 +460,7 @@ pipeline/ref_data/      真机站姿与难度缓存       assets/oem_poses.json 
 .cache/                 torch.compile 缓存、模板 dev 构建缓存 devbuild（git 忽略，可重建）
 ```
 - **默认不追踪**运行产物、日志、模型权重、实验报告：`results/`、`logs/`、`deploy/dist*`、`*.pt`、`*.onnx`（仅 `checkpoints/*.pt` 与部署框架自带 `deploy/partymimic_cpp/assets/` 例外）、`*.npz`、`*.mp4`、`*.zip` 见 `.gitignore`。
-- 重要实机成功基线（V1.9 A1 / A2 / F5 部署包及其 admission、训练权重、各阶段 results）归档在仓库外 `/home/unitree/workwpace/zjy_ws/PartyMimic_archive/`（与仓库同级的固定路径，见其 `MANIFEST.md`，含部署包 sha256；不依赖回收站）；需要时 `PM_RESULTS=../PartyMimic_archive/results ./pm status <舞蹈>` 读取。P3 离线框架分支以 `git/p3_branches.bundle` 保存。
+- 历史训练结果与旧部署包已由使用者主动清理，不再保留；旧的研究代码可从 Git 历史找回（提交 `64b13fd`、标签 `v2.4-frozen`），不重写历史。
 - 已删除的阶段性工具（A/B 对照、V1.6 ftcompare/v16-export、V1.7 标签消融、硬件审计、限幅对比、V1.9 B1/B2 研究脚本与消融配置等）保留在 Git 历史中（提交 `64b13fd`），不重写历史。
 
 ## Attribution and license
