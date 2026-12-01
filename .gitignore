@@ -8,6 +8,9 @@ __pycache__/
 # ---- third-party data (downloaded by tools/download_data.sh) and generated assets
 /data
 
+# ---- dance library (admitted deployment models, independent of results/)
+library/
+
 # ---- run products: never tracked by default (archive them outside the repo, see README "Git 约定")
 results/
 logs/

@@ -115,7 +115,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
   // ---- dances
   const Yaml* ds = y.get("dances");
   if (!ds || ds->type != Yaml::Seq || ds->seq.empty()) bad("'dances' must be a non-empty list");
-  else if (ds->seq.size() > 8) bad("at most 8 dances");
+  else if (ds->seq.size() > 16) bad("at most 16 dances");
   else for (auto& d : ds->seq) {
     if (d.type != Yaml::Map) { bad("every dance must be a mapping" + at(d)); continue; }
     static const std::set<std::string> dk = {"name", "trigger", "enabled", "experimental", "run_s", "onnx", "params", "motion", "sha256"};

@@ -24,15 +24,18 @@ class TestRender(unittest.TestCase):
     def test_default_and_explicit_chords(self):
         from pmpipe import package as P
         t, i = P.render_config([_entry("a"), _entry("b"), _entry("c")], "pk")
-        self.assertEqual(i["chords"], {"a": "F1+F3", "b": "F1+X", "c": "F1+Y"})
-        t, i = P.render_config([_entry("a"), _entry("b", chord="F1+F3")], "pk")
-        self.assertEqual(i["chords"], {"a": "F1+X", "b": "F1+F3"})   # an explicit chord is never handed out twice
+        self.assertEqual(i["chords"], {"a": "L1+A", "b": "L1+B", "c": "L1+X"})
+        t, i = P.render_config([_entry("a"), _entry("b", chord="L1+A")], "pk")
+        self.assertEqual(i["chords"], {"a": "L1+B", "b": "L1+A"})   # an explicit chord is never handed out twice
+        self.assertIn("trigger: L1+B", t); self.assertIn("enabled: true", t); self.assertNotIn("load:", t)
         self.assertIn("framework: " + P.framework_version(), t)
         self.assertIn("onnx: " + "a" * 64, t)
         with self.assertRaises(SystemExit):
             P.render_config([_entry("a"), _entry("a")], "pk")        # duplicate names
         with self.assertRaises(SystemExit):
-            P.render_config([_entry("d%d" % k) for k in range(9)], "pk")
+            P.render_config([_entry("d%d" % k) for k in range(17)], "pk")                # at most 16 dances
+        t, i = P.render_config([_entry("d%d" % k) for k in range(16)], "pk")
+        self.assertEqual(len(set(i["chords"].values())), 16)
 
     def test_long_dance_writes_max_run_override_and_refuses_beyond_ceiling(self):
         from pmpipe import package as P
@@ -76,7 +79,7 @@ class TestRegistry(unittest.TestCase):
     def test_register_roundtrip_idempotent_and_guards(self):
         from pmpipe import registry as R
         with tempfile.TemporaryDirectory() as td:
-            os.environ["PM_REGISTRY"] = str(Path(td) / "reg")
+            os.environ["PM_LIBRARY"] = str(Path(td) / "reg")
             try:
                 run = self._run(td)
                 m = R.register(run, grade="formal", log=lambda *a, **k: None)
@@ -88,13 +91,13 @@ class TestRegistry(unittest.TestCase):
                 self.assertEqual(R.default_name(self._run(td, run_id="exp_i6000")), "dd_exp_i6000")  # an experiment never takes the plain dance name
                 with self.assertRaises(SystemExit):
                     R.register(self._run(td, admitted=False), name="other", grade="formal", log=lambda *a, **k: None)   # not admitted
-                (Path(os.environ["PM_REGISTRY"]) / "dd" / "motion.bin").write_bytes(b"tampered")
+                (Path(os.environ["PM_LIBRARY"]) / "dd" / "motion.bin").write_bytes(b"tampered")
                 with self.assertRaises(SystemExit):
                     R.load("dd")                                                                # edited after registration
                 with self.assertRaises(SystemExit):
                     R.check_name("../x")
             finally:
-                os.environ.pop("PM_REGISTRY", None)
+                os.environ.pop("PM_LIBRARY", None)
 
 
 class TestRules(unittest.TestCase):
@@ -117,14 +120,15 @@ class TestRules(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
             (st / "PACKAGE.SHA256").unlink()
-            (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 1.0", "announce_wait_s: 9"))
+            (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 0.5", "announce_wait_s: 9"))
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
-        self.assertEqual(P.framework_version(), "V2.5.0")
+        self.assertEqual(P.framework_version(), "V2.6.0")
         files = P.framework_files()
-        for need in ("start.sh", "src/runner.cpp", "include/pm/guard.hpp", "include/pm/config.hpp", "src/yamlmini.cpp", "EXIT_POLICY.md"):
+        for need in ("start.sh", "src/runner.cpp", "include/pm/guard.hpp", "include/pm/config.hpp", "src/yamlmini.cpp"):
             self.assertIn(need, files)
         self.assertFalse([f for f in files if f.startswith(("dev/", "analysis/", "assets/", "build/"))])
+        self.assertFalse([f for f in files if f.endswith(".md")])                    # V2.6: no tutorial documents in the package
 
     def test_old_deploy_configs_are_refused(self):
         from pmpipe import package as P
@@ -133,20 +137,85 @@ class TestRules(unittest.TestCase):
 
 
 class TestBundleGrade(unittest.TestCase):
-    def test_grade_is_the_worst_of_its_dances(self):
+    def test_grade_experimental_if_any_enabled_member_is_experimental(self):
         from pmpipe import package as P, registry as R
         from pmpipe.core import load_cfg
         dcfg = load_cfg("deploy", "cpp_g1_v4")
         seen = {}
-        orig_load, orig_build = R.load, P.build_package
+        orig_load, orig_build, orig_pc = R.load, P.build_package, P._params_consistency
         R.load = lambda n: dict(_entry(n, grade="experimental" if n == "e" else "formal"), grade_reasons=["x"] if n == "e" else [])
-        P.build_package = lambda entries, dcfg, pname, out_dir, grade="formal", grade_reasons=(), *a, **k: seen.update(grade=grade, names=[e["name"] for e in entries], why=list(grade_reasons), pname=pname) or dict(grade=grade)
+        P.build_package = lambda entries, dcfg, pname, out_dir, grade="formal", grade_reasons=(), *a, **k: seen.update(grade=grade, entries=entries, why=list(grade_reasons), pname=pname) or {}
+        P._params_consistency = lambda e: ""
         try:
             P.bundle(["a", "b"], dcfg, out_dir=Path(tempfile.mkdtemp())); self.assertEqual(seen["grade"], "formal"); self.assertNotIn("EXPERIMENTAL", seen["pname"])
             P.bundle(["a", "e"], dcfg, out_dir=Path(tempfile.mkdtemp())); self.assertEqual(seen["grade"], "experimental"); self.assertTrue(seen["pname"].endswith("_EXPERIMENTAL"))
-            P.bundle(["a:F1+X"], dcfg, out_dir=Path(tempfile.mkdtemp()), experimental=True); self.assertEqual(seen["grade"], "experimental")
+            self.assertTrue(all(e["enabled"] for e in seen["entries"]))              # an experimental dance is enabled like any other (marking only)
+            P.bundle(["a", "e"], dcfg, out_dir=Path(tempfile.mkdtemp()), disable=["e"]); self.assertEqual(seen["grade"], "formal")   # an experimental member turned off does not change the grade
+            self.assertEqual([e["enabled"] for e in seen["entries"]], [True, False])
+            P.bundle(["a:L1+Y"], dcfg, out_dir=Path(tempfile.mkdtemp()), experimental=True); self.assertEqual(seen["grade"], "experimental")
+            with self.assertRaises(SystemExit):
+                P.bundle(["a"], dcfg, out_dir=Path(tempfile.mkdtemp()), disable=["zzz"])
         finally:
-            R.load, P.build_package = orig_load, orig_build
+            R.load, P.build_package, P._params_consistency = orig_load, orig_build, orig_pc
+
+
+class TestChords(unittest.TestCase):
+    def test_auto_assignment_order_validity_and_never_l2b(self):
+        from pmpipe import package as P
+        names = [f"d{k}" for k in range(16)]
+        ch = P.assign_chords(names)
+        self.assertEqual(list(ch.values())[:11], ["L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y", "L2+A", "L2+X", "L2+Y"])   # L2+B skipped (emergency chord)
+        self.assertEqual(len(set(ch.values())), 16)
+        for n, c in ch.items():
+            ks = set(c.split("+"))
+            self.assertFalse({"L2", "B"} <= ks, c); self.assertNotIn("START", ks); self.assertGreaterEqual(len(ks), 2)
+            self.assertFalse(P.chord_problems(c, {k: v for k, v in ch.items() if k != n}), c)
+        self.assertNotIn("L2+B", ch.values())
+        with self.assertRaises(SystemExit):
+            P.assign_chords(names + ["x"])                                              # 17
+        self.assertEqual(P.assign_chords(["a", "b"], {"b": "R1+X"}), {"a": "L1+A", "b": "R1+X"})
+        with self.assertRaises(SystemExit):
+            P.assign_chords(["a", "b"], {"a": "L1+A", "b": "L1+A+X"})                   # explicit conflict: clear error
+
+
+class TestLibrary(unittest.TestCase):
+    def test_library_is_independent_of_results_and_listed(self):
+        from pmpipe import package as P, registry as R
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td) / "library"
+            for n, grade in (("alpha", "formal"), ("beta", "experimental")):
+                d = lib / n; d.mkdir(parents=True)
+                for f in R.FILES:
+                    shutil.copy2(SSB / f, d / f)
+                R.write_json(d / "meta.json", dict(name=n, dance="x", run="r", iteration=7, grade=grade, admitted=True, window_s=9.0, dance_s=8.9, registered="t", onnx_sha256=R.sha256(d / "policy.onnx"),
+                                                   params_sha256=R.sha256(d / "policy_params.txt"), motion_sha256=R.sha256(d / "motion.bin"), admission={"sim2sim": {"passed": True, "mean": 1.0}}))
+            os.environ["PM_LIBRARY"] = str(lib); os.environ["PM_RESULTS"] = str(Path(td) / "no_results_dir_at_all")
+            try:
+                self.assertEqual(R.registry_root(), lib)
+                m = R.load("alpha")                                                     # valid with results/ deleted (self-contained copy)
+                self.assertEqual(m["grade"], "formal")
+                txt = P.list_library()
+                for need in ("alpha", "beta", "EXPERIMENTAL", "FORMAL", "L1+A", "L1+B", "PASS"):
+                    self.assertIn(need, txt)
+                import json as _j
+                self.assertEqual([r["default_chord"] for r in _j.loads(P.list_library(as_json=True))], ["L1+A", "L1+B"])
+                self.assertEqual(R.migrate(lib, Path(td) / "lib2", rename={"beta": "gamma"}), ["alpha", "gamma"])
+            finally:
+                os.environ.pop("PM_LIBRARY", None); os.environ.pop("PM_RESULTS", None)
+
+    def test_pack_arguments_and_params_consistency(self):
+        from pmpipe import cli
+        a = cli.build_parser().parse_args(["pack", "--dances", "a,b", "--chords", "a:L1+B", "--disable", "b", "--out", "/tmp/x", "--pkg-name", "n"])
+        self.assertEqual((a.dances, a.chords, a.disable), ("a,b", "a:L1+B", "b"))
+        cli.build_parser().parse_args(["library", "--json"]); cli.build_parser().parse_args(["bundle", "a", "b"])
+        from pmpipe import package as P
+        with tempfile.TemporaryDirectory() as td:
+            d1, d2 = Path(td) / "1", Path(td) / "2"
+            for d in (d1, d2):
+                d.mkdir(); shutil.copy2(SSB / "policy_params.txt", d / "policy_params.txt")
+            self.assertEqual(P._params_consistency([dict(name="a", dir=str(d1)), dict(name="b", dir=str(d2))]), "")
+            t = (d2 / "policy_params.txt").read_text().replace("\nkp 29 40.17923863450712", "\nkp 29 41.5", 1); (d2 / "policy_params.txt").write_text(t)
+            self.assertIn("different robot-level parameters", P._params_consistency([dict(name="a", dir=str(d1)), dict(name="b", dir=str(d2))]))
 
 
 class TestV25Docs(unittest.TestCase):
@@ -155,20 +224,18 @@ class TestV25Docs(unittest.TestCase):
         from pmpipe import package as P
         ents = [_entry("a"), _entry("b", window=45.5)]
         cfgtxt, ci = P.render_config(ents, "pk")
-        pk, qs = P._notes(ents, ci, dict(name="cpp_g1_v4"), dict(passed=True, attempted=True), "experimental", ["x"], True, {"r": "ok"}, "pk", P.size_table([("assets/a/policy.onnx", 100, 90), ("third_party/onnxruntime/lib/libonnxruntime.so.1", 50, 20), ("start.sh", 10, 5)]))
-        return ents, cfgtxt, pk, qs
+        ents[1]["enabled"] = False
+        cfgtxt, ci = P.render_config(ents, "pk")
+        pk = P._notes(ents, ci, dict(name="cpp_g1_v4"), dict(passed=True, attempted=True), "experimental", ["x"], True, {"r": "ok"}, "pk", P.size_table([("assets/a/policy.onnx", 100, 90), ("third_party/onnxruntime/lib/libonnxruntime.so.1", 50, 20), ("start.sh", 10, 5)]))
+        return ents, cfgtxt, pk
 
-    def test_quickstart_has_six_voice_phrases_and_arm64_commands(self):
+    def test_package_info_is_short_and_marks_grade_chords_and_enabled(self):
         with tempfile.TemporaryDirectory() as t:
-            ents, cfgtxt, pk, qs = self._stage(t)
-        for ph in ("程序启动成功", "检查中", "舞蹈准备就绪", "开始舞蹈，请保持安全距离", "急停", "阻尼模式"):
-            self.assertIn(f"“{ph}”", qs)
-        for old in ("开始执行", "执行完成", "紧急被动", "正在加载", "准备就绪”"):
-            self.assertNotIn(old, qs.replace("舞蹈准备就绪", ""))
-        for need in ("sha256sum -c", "./build.sh --jobs", "./start.sh --list", "./export_logs.sh", "dance-entry", "F1+F3", "F1+X", "--mode check", "--mode hold", "--mode exit", "./stop.sh --estop"):
-            self.assertIn(need, qs)
-        self.assertIn("EXPERIMENTAL", qs); self.assertNotIn("授权码", qs)
-        self.assertIn("包体积", pk)
+            ents, cfgtxt, info = self._stage(t)
+        for need in ("EXPERIMENTAL", "L1+A", "L1+B", "启用", "禁用", "包体积", "F1+F3"):
+            self.assertIn(need, info)
+        self.assertLess(len(info.splitlines()), 40)                                    # a status page, not a tutorial
+        self.assertNotIn("sha256sum -c", info)
 
     def test_size_table_exact_and_per_dance(self):
         from pmpipe import package as P
@@ -180,10 +247,12 @@ class TestV25Docs(unittest.TestCase):
 
     def test_chord_rules_match_the_binary_rules(self):
         from pmpipe import package as P
-        self.assertEqual(P.chord_problems("F3+X", {"a": "F1+F3"}), [])
-        for bad in ("F1", "START+X", "L2+B+X", "L1+A", "L1+A+X", "F1+Foo", "F1+F1"):
+        self.assertEqual(P.chord_problems("L1+B", {"a": "L1+A"}), [])
+        for bad in ("F1", "START+X", "L2+B+X", "F1+F3", "F1+F3+X", "L1+Foo", "L1+L1"):
             self.assertTrue(P.chord_problems(bad, {}), bad)
-        self.assertTrue(P.chord_problems("F1+F3+X", {"a": "F1+F3"}))      # contains another dance's chord
+        self.assertTrue(P.chord_problems("L1+A+X", {"a": "L1+A"}))
+        self.assertTrue(P.chord_problems("F1+F3+X", {"a": "F1+F3"}))      # contains another dance's chord / the prepare chord
+        self.assertTrue(P.chord_problems("F1+F3+L1"))                      # contains the prepare chord F1+F3
 
     def test_dance_entry_apply_and_pack_info(self):
         from pmpipe import package as P, registry as REG
@@ -195,21 +264,21 @@ class TestV25Docs(unittest.TestCase):
             from pmpipe.core import sha256, write_json
             write_json(reg / "meta.json", dict(name="newdance", dance="n", run="r", iteration=1, grade="experimental", admitted=True, window_s=9.0, onnx_sha256=sha256(reg / "policy.onnx"),
                                                params_sha256=sha256(reg / "policy_params.txt"), motion_sha256=sha256(reg / "motion.bin")))
-            os.environ["PM_REGISTRY"] = str(t / "reg")
+            os.environ["PM_LIBRARY"] = str(t / "reg")
             try:
                 pk = t / "pkg"; (pk / "assets").mkdir(parents=True)
                 ents = [_entry("a")]
                 cfg, _ = P.render_config(ents, "pk"); (pk / "config.yaml").write_text(cfg)
                 shutil.copytree(SSB, pk / "assets/a")
                 r = P.dance_entry("newdance", apply_dir=pk)
-                self.assertEqual(r["load"], "F1+X"); self.assertTrue((pk / "assets/newdance/policy.onnx").is_file())
+                self.assertEqual(r["load"], "L1+B"); self.assertTrue((pk / "assets/newdance/policy.onnx").is_file())
                 self.assertIn("name: newdance", (pk / "config.yaml").read_text())
                 with self.assertRaises(SystemExit):
                     P.dance_entry("newdance", apply_dir=pk)                       # already there
                 with self.assertRaises(SystemExit):
-                    P.dance_entry("newdance", load="F1+F3", config=pk / "config.yaml")  # (name clash is reported first) / chord clash
+                    P.dance_entry("newdance", load="L1+A", config=pk / "config.yaml")  # (name clash is reported first) / chord clash
             finally:
-                os.environ.pop("PM_REGISTRY", None)
+                os.environ.pop("PM_LIBRARY", None)
         self.assertTrue(callable(P.pack_info))
 
 

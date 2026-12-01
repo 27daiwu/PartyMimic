@@ -1166,7 +1166,7 @@ int Service::run() {
   if (keytest_) {   // --keytest: listen-only; every slot chord + the prepare chord are recognised and logged, nothing is armed, no runner / guardian / standby is started, nothing is spoken
     armed_ = false;
     chords_kt_.emplace_back(P_.cfg.prepare_text, new ChordDetector(P_.cfg.prepare_keys));
-    for (const char* slot : {"L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y"}) { uint16_t bits = 0; std::string e; parse_chord(slot, bits, e); chords_kt_.emplace_back(slot, new ChordDetector(bits)); }
+    for (const char* slot : {"L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y", "L2+A", "L2+X", "L2+Y", "R2+A", "R2+B", "R2+X", "R2+Y", "L1+UP", "L1+DOWN", "L1+LEFT", "L1+RIGHT", "R1+UP", "R1+DOWN", "R1+LEFT", "R1+RIGHT"}) { uint16_t bits = 0; std::string e; parse_chord(slot, bits, e); chords_kt_.emplace_back(slot, new ChordDetector(bits)); }
     logf("KEYTEST MODE: listening only. Press each chord (hold ~0.3 s, then release everything): the recognised chord is logged as 'KEYTEST: recognised chord ...' and shown in logs/keys.log. The robot is never touched.");
   }
   LinkOpts lo;

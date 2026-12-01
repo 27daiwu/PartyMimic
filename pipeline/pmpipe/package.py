@@ -23,6 +23,7 @@ import re
 import shutil
 import stat as _stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -31,8 +32,13 @@ from . import registry as REG
 from .core import CPP, PY, REPO, Logger, Run, die, now, read_json, sh, sha256, write_json
 
 ORT_PY = REPO / ".venv/lib/python3.12/site-packages/onnxruntime/capi"
-CHORDS = ["F1+F3", "F1+X", "F1+Y", "F3+X", "F3+Y", "F1+UP", "F1+DOWN", "F3+UP"]  # default load chords in package order (all >= 2 keys, never START / L2+B, never L1+A)
-SHIPPED_DOCS = ("README.md", "EXIT_POLICY.md", "LOGGING.md", "SAFETY_AUDIT.md")
+PREPARE_CHORD = "F1+F3"
+# Default dance trigger chords, in assignment order (user vocabulary R1/R2/L1/L2 + A/B/X/Y/UP/DOWN/LEFT/RIGHT). L2+B is the emergency chord and is NEVER assigned; every chord is >= 2 keys, has no START, is pairwise
+# exclusive with all others and with the prepare chord (validated by chord_problems before use). The assignments are written into config.yaml: nothing in the C++ binary maps a dance to a key.
+CHORD_ORDER = ["L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y", "L2+A", "L2+X", "L2+Y", "R2+A", "R2+B", "R2+X", "R2+Y",
+               "L1+UP", "L1+DOWN", "L1+LEFT", "L1+RIGHT", "R1+UP", "R1+DOWN", "R1+LEFT", "R1+RIGHT", "L2+UP", "L2+DOWN", "L2+LEFT", "L2+RIGHT", "R2+UP", "R2+DOWN", "R2+LEFT", "R2+RIGHT"]
+MAX_DANCES = 16
+SHIPPED_DOCS = ()   # V2.6: no tutorial documents in the package; operator documentation lives in the root README.md
 SCRIPTS = ("build.sh", "start.sh", "stop.sh", "ack.sh", "status.sh", "export_logs.sh")
 ceil1 = REG.ceil1
 
@@ -83,24 +89,68 @@ def _set_runtime(text: str, key: str, value: str) -> str:
     return re.sub(r"^runtime:\s*$", f"runtime:\n  {key}: {value}", text, count=1, flags=re.M)
 
 
+CHORD_KEYS = ("R1", "L1", "START", "SELECT", "R2", "L2", "F1", "F3", "A", "B", "X", "Y", "UP", "RIGHT", "DOWN", "LEFT")
+
+
+def chord_problems(chord: str, others: dict[str, str] | None = None, prepare: str = PREPARE_CHORD) -> list[str]:
+    """Rules of config.yaml key bindings (same as the C++ validator): >= 2 known keys, no START, never L2+B, no equal / containing / contained chord of another dance or of the prepare chord."""
+    ks = chord.split("+")
+    bad = []
+    if len(ks) < 2:
+        bad.append("a chord needs >= 2 keys")
+    if len(set(ks)) != len(ks):
+        bad.append("duplicate key in the chord")
+    for k in ks:
+        if k not in CHORD_KEYS:
+            bad.append(f"unknown key '{k}' (known: {' '.join(CHORD_KEYS)})")
+    if "START" in ks:
+        bad.append("START is reserved (double START = hand back)")
+    if "L2" in ks and "B" in ks:
+        bad.append("L2 and B together are reserved (emergency PASSIVE)")
+    for n, o in {**(others or {}), "<prepare>": prepare}.items():
+        oks = set(o.split("+"))
+        if set(ks) <= oks or oks <= set(ks):
+            bad.append(f"chord {chord} equals / contains / is contained in {o} ({'the prepare chord' if n == '<prepare>' else 'dance ' + n})")
+    return bad
+
+
+def assign_chords(names: list[str], explicit: dict[str, str] | None = None, prepare: str = PREPARE_CHORD) -> dict[str, str]:
+    """name -> trigger chord. `explicit` wins (validated: a conflict is a clear error); the others take the first free chord of CHORD_ORDER, in the order of `names`."""
+    if len(names) > MAX_DANCES:
+        die(f"at most {MAX_DANCES} dances per package (config.yaml supports {MAX_DANCES} trigger chords)", 6)
+    explicit = {k: v for k, v in (explicit or {}).items() if v and k in names}
+    out: dict[str, str] = {}
+    for n, c in explicit.items():
+        bad = chord_problems(c, out, prepare)
+        if bad:
+            die(f"chord {c} for dance '{n}': " + "; ".join(bad), 6)
+        out[n] = c
+    for n in names:
+        if n in out:
+            continue
+        free = next((c for c in CHORD_ORDER if not chord_problems(c, out, prepare)), None)
+        if not free:
+            die("no free trigger chord left", 6)
+        out[n] = free
+    return {n: out[n] for n in names}
+
+
 def render_config(entries: list[dict], package: str, site_overrides: dict | None = None, chords: dict | None = None) -> tuple[str, dict]:
-    """config.yaml of a package from the framework template. entries = registry metas (+ optional "chord"). The first entry is the default dance (F1+F3)."""
+    """config.yaml of a package from the framework template. entries = library metas (+ optional "chord" / "enabled"). The first ENABLED entry is the default dance."""
     if not entries:
         die("a package needs at least one dance", 6)
     names = [e["name"] for e in entries]
     if len(set(names)) != len(names):
         die(f"duplicate dance names in one package: {names}", 6)
-    if len(entries) > 8:
-        die("at most 8 dances per package", 6)
+    if len(entries) > MAX_DANCES:
+        die(f"at most {MAX_DANCES} dances per package", 6)
+    if not any(e.get("enabled", True) for e in entries):
+        die("a package needs at least one enabled dance", 6)
     explicit = {e["name"]: (e.get("chord") or (chords or {}).get(e["name"])) for e in entries}
-    free = [c for c in CHORDS if c not in explicit.values()]
-    used = []
+    used = assign_chords(names, explicit)
     blocks = []
-    for i, e in enumerate(entries):
-        ch = explicit[e["name"]] or free.pop(0)
-        used.append(ch)
-        blocks.append(f"  - name: {e['name']}\n    load: {ch}\n    run_s: {e['window_s']:g}\n    onnx: assets/{e['name']}/policy.onnx\n    params: assets/{e['name']}/policy_params.txt\n    motion: assets/{e['name']}/motion.bin\n"
-                      f"    sha256:\n      onnx: {e['onnx_sha256']}\n      params: {e['params_sha256']}\n      motion: {e['motion_sha256']}\n")
+    for e in entries:
+        blocks.append(dance_block(e, used[e["name"]], bool(e.get("enabled", True))))
     t = (CPP / "config.base.yaml").read_text().replace("%FRAMEWORK%", framework_version()).replace("%PACKAGE%", package).replace("%DANCES%", "dances:\n" + "".join(blocks))
     caps = run_caps(max(e["dance_s"] for e in entries), site_overrides)
     if caps["truncated"]:
@@ -111,10 +161,9 @@ def render_config(entries: list[dict], package: str, site_overrides: dict | None
         ov["max_run_s"] = f"{caps['max_run_s']:g}"
     for k, v in ov.items():
         t = _set_runtime(t, k, str(v))
-    return t, dict(caps=caps, chords=dict(zip(names, used)), site_overrides=ov)
+    return t, dict(caps=caps, chords=used, site_overrides=ov)
 
 
-# ----------------------------------------------------------------------------------------------------------------------------- rules
 def start_sh_prompts(text: str) -> list[str]:
     """non-comment lines of a script that read input. The ONLY allowed `read` is the mode-table parser (`while read -r name ref rs val voice desc ... < <(...)`)."""
     out = []
@@ -150,12 +199,12 @@ def template_rules(stage: Path, dcfg: dict) -> dict:
         src = (stage / "src/runner.cpp").read_text() + (stage / "src/service.cpp").read_text()
         if re.search(r"READY_TIMEOUT|READY timed out|ready_timeout", src):
             die("template package rule: the runner/service still has a READY timeout", 6)
-        out["ready"] = "READY has no timeout (held until the go chord / START x2)"
+        out["ready"] = "no READY hold and no selection timeout (the dance chord starts the sequence; START x2 / L2+B cancel)"
     for f, pat in (("src/service.cpp", "identity_gate"), ("src/runner.cpp", "identity_gate"), ("src/guardian.cpp", "identity_gate"), ("src/service.cpp", "cleanup_stale"), ("src/runner.cpp", "ready_ok"),
                    ("src/guardian.cpp", "guardian_lock_path"), ("src/service.cpp", "DEFAULT_ESTOP"), ("src/guard.cpp", "filter_command")):
         if pat not in (stage / f).read_text():
             die(f"template package rule: {f} does not contain `{pat}` (identity gate / residue clean-up / ready verdict / single guardian / e-stop / guard)", 6)
-    for f, pats in (("start.sh", ("check", "procs")), ("stop.sh", ("--stale", "procs")), ("build.sh", ("check",)), ("status.sh", ("procs",))):
+    for f, pats in (("start.sh", ("cleanup-stale", "start_")), ("stop.sh", ("--stale", "procs")), ("build.sh", ("check",))):
         txt = (stage / f).read_text()
         for pat in pats:
             if pat not in txt:
@@ -423,39 +472,15 @@ def stage_size_table(stage: Path, files: list[Path] | None = None) -> dict:
     return size_table(items)
 
 
-CHORD_KEYS = ("R1", "L1", "START", "SELECT", "R2", "L2", "F1", "F3", "A", "B", "X", "Y", "UP", "RIGHT", "DOWN", "LEFT")
-
-
-def chord_problems(chord: str, others: dict[str, str], go: str = "L1+A") -> list[str]:
-    """Rules of config.yaml key bindings (same as the C++ validator): >= 2 known keys, no START, not L2+B together, no equal / containing / contained chord of another dance or of `go`."""
-    ks = chord.split("+")
-    bad = []
-    if len(ks) < 2:
-        bad.append("a load chord needs >= 2 keys")
-    if len(set(ks)) != len(ks):
-        bad.append("duplicate key in the chord")
-    for k in ks:
-        if k not in CHORD_KEYS:
-            bad.append(f"unknown key '{k}' (known: {' '.join(CHORD_KEYS)})")
-    if "START" in ks:
-        bad.append("START is reserved (double START = hand back)")
-    if "L2" in ks and "B" in ks:
-        bad.append("L2 and B together are reserved (emergency PASSIVE)")
-    for n, o in {**others, "<go>": go}.items():
-        oks = set(o.split("+"))
-        if set(ks) <= oks or oks <= set(ks):
-            bad.append(f"chord {chord} equals / contains / is contained in {o} ({'the go chord' if n == '<go>' else 'dance ' + n})")
-    return bad
-
-
 def _yaml_cfg(text: str) -> dict:
     import yaml
     return yaml.safe_load(text) or {}
 
 
-def dance_block(m: dict, chord: str) -> str:
+def dance_block(m: dict, chord: str, enabled: bool = True) -> str:
     n = m["name"]
-    return (f"  - name: {n}\n    load: {chord}\n    run_s: {m['window_s']:g}\n    onnx: assets/{n}/policy.onnx\n    params: assets/{n}/policy_params.txt\n    motion: assets/{n}/motion.bin\n"
+    exp = "    experimental: true\n" if m.get("grade") not in (None, "formal") else ""
+    return (f"  - name: {n}\n    trigger: {chord}\n    enabled: {'true' if enabled else 'false'}\n{exp}    run_s: {m['window_s']:g}\n    onnx: assets/{n}/policy.onnx\n    params: assets/{n}/policy_params.txt\n    motion: assets/{n}/motion.bin\n"
             f"    sha256:\n      onnx: {m['onnx_sha256']}\n      params: {m['params_sha256']}\n      motion: {m['motion_sha256']}\n")
 
 
@@ -466,20 +491,19 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
     m = REG.load(name)
     cfgp = (Path(apply_dir) / "config.yaml") if apply_dir else (Path(config) if config else None)
     cfg = _yaml_cfg(cfgp.read_text()) if cfgp else {}
-    ex = {d["name"]: d["load"] for d in cfg.get("dances", [])}
-    go = (cfg.get("keys") or {}).get("go", "L1+A")
-    if name in ex:
+    ex = {d["name"]: d["trigger"] for d in cfg.get("dances", []) if d.get("trigger")}
+    prep = (cfg.get("keys") or {}).get("prepare", PREPARE_CHORD)
+    if name in [d["name"] for d in cfg.get("dances", [])]:
         die(f"dance '{name}' is already in {cfgp}", 6)
-    if len(ex) >= 8:
-        die("at most 8 dances per config.yaml", 6)
+    if len(cfg.get("dances", [])) >= MAX_DANCES:
+        die(f"at most {MAX_DANCES} dances per config.yaml", 6)
     if not load:
-        free = [c for c in CHORDS if not chord_problems(c, ex, go)]
-        if not free:
-            die("no free default load chord left: give --load KEY+KEY", 6)
-        load = free[0]
-    bad = chord_problems(load, ex, go)
+        load = next((c for c in CHORD_ORDER if not chord_problems(c, ex, prep)), None)
+        if not load:
+            die("no free default trigger chord left: give --load KEY+KEY", 6)
+    bad = chord_problems(load, ex, prep)
     if bad:
-        die(f"load chord {load}: " + "; ".join(bad), 6)
+        die(f"trigger chord {load}: " + "; ".join(bad), 6)
     mx = float(((cfg.get("runtime") or {}).get("max_run_s", base_runtime_default("max_run_s"))))
     need = max([float(m["window_s"])] + [float(d.get("run_s", 0)) for d in cfg.get("dances", [])])   # runtime.max_run_s must cover EVERY dance of the config
     notes = []
@@ -537,14 +561,14 @@ def pack_info(zpath: Path) -> dict:
                     bad.append(f"{d['name']}: {d[f]} sha256 differs from config.yaml")
         unadm = "partymimic_cpp/UNADMITTED_DO_NOT_DEPLOY.txt" in names
     return dict(zip=str(zpath), sha256=sha256(zpath), bytes=zpath.stat().st_size, package=cfg.get("package"), framework=cfg.get("framework"), grade=("UNADMITTED" if unadm else ("EXPERIMENTAL" if exp else "FORMAL")),
-                experimental_reasons=exp, dances=[dict(name=d["name"], load=d["load"], window_s=d["run_s"], onnx_sha256=d["sha256"]["onnx"]) for d in cfg.get("dances", [])], go=(cfg.get("keys") or {}).get("go"),
+                experimental_reasons=exp, dances=[dict(name=d["name"], trigger=d.get("trigger"), enabled=d.get("enabled", True), experimental=bool(d.get("experimental")), window_s=d["run_s"], onnx_sha256=d["sha256"]["onnx"]) for d in cfg.get("dances", [])], prepare=(cfg.get("keys") or {}).get("prepare"),
                 max_run_s=(cfg.get("runtime") or {}).get("max_run_s"), problems=bad, size=zip_size_table(zpath), built=adm.get("built"))
 
 
 def pack_info_text(i: dict) -> str:
     L = [f"package   : {i['package']}  (framework {i['framework']})  grade {i['grade']}", f"zip       : {i['zip']}", f"            {i['bytes'] / 1e6:.2f} MB  sha256 {i['sha256']}",
-         f"go chord  : {i['go']}   runtime.max_run_s {i['max_run_s']}", "dances    :"]
-    L += [f"  {d['name']:<22s} load {d['load']:<8s} window {d['window_s']} s  onnx sha256 {d['onnx_sha256'][:12]}…" for d in i["dances"]]
+         f"prepare   : {i['prepare']}   runtime.max_run_s {i['max_run_s']}", "dances    :"]
+    L += [f"  {d['name']:<22s} trigger {str(d['trigger']):<8s} window {d['window_s']} s  {'enabled ' if d['enabled'] else 'DISABLED'}{' EXPERIMENTAL' if d['experimental'] else ''}  onnx sha256 {d['onnx_sha256'][:12]}…" for d in i["dances"]]
     if i["experimental_reasons"]:
         L.append("EXPERIMENTAL: " + i["experimental_reasons"].splitlines()[0])
     L.append("integrity : " + ("config.yaml sha256 == every model file: OK" if not i["problems"] else "PROBLEMS: " + "; ".join(i["problems"])))
@@ -556,78 +580,28 @@ def _suffix(grade: str, admitted: bool) -> str:
     return ("" if admitted else "_UNADMITTED") + ("" if grade == "formal" else "_EXPERIMENTAL")
 
 
-VOICE_ROWS = [("程序启动成功", "`./start.sh` 启动成功，服务开始监听（机器人不动）"), ("检查中", "按下某个舞蹈的加载键，开始实时准入检查（机器人不动）"), ("舞蹈准备就绪", "加载检查通过：READY，一直保持（无超时）直到执行键"),
-              ("开始舞蹈，请保持安全距离", "READY 时按执行键 L1+A：先播报（约 3–4 s），播报结束再等 1 s 才接管并开始动作（L1+A 到首个动作约 4.4–4.9 s）（动作开始前的唯一提示）"), ("急停", "双击 START：任何阶段中断并交还 WalkRun（接管前什么都不发）"),
-              ("阻尼模式", "L2+B（≥ 0.1 s）：运行期紧急 PASSIVE（独立通道，原有行为）")]
+VOICE_ROWS = [("程序启动成功", "`./start.sh` 启动成功，服务开始监听（机器人不动）"), ("检查中", "F1+F3 被接受（进入舞蹈选择）"), ("舞蹈准备就绪", "进入舞蹈选择，等待舞蹈键"),
+              ("开始舞蹈，请保持安全距离", "按下某个舞蹈键：实时准入检查（静默）通过后先播报，播报结束再等 announce_wait_s（默认 0.5 s）才接管"), ("急停", "双击 START（照常交还 WalkRun）"), ("阻尼模式", "L2+B（原有 PASSIVE 路径）")]
 
 
 def voice_md() -> list[str]:
-    return ["| 语音 | 触发条件 |", "|---|---|"] + [f"| “{a}” | {b} |" for a, b in VOICE_ROWS] + ["", "- **只有这 6 句语音，舞蹈名不会被播报**；其余信息（检查失败原因、版本不一致、残留进程、异常退出、舞蹈名）只写日志：`logs/service.log`、`logs/latest/`、`./status.sh`。",
-            "- 怎么知道加载的是哪个舞蹈：① 加载键与舞蹈一一对应（`./start.sh --list` 打印按键表）；② `./status.sh` 的 `loaded dance` 行（最近一次加载键）；③ 日志 `logs/service.log` 的 `dance_selected` / `load chord … (dance …)`。"]
+    return ["| 语音 | 触发条件 |", "|---|---|"] + [f"| “{a}” | {b} |" for a, b in VOICE_ROWS]
 
 
-def _notes(entries: list[dict], cfginfo: dict, dcfg: dict, rep: dict, grade: str, why: list[str], admitted: bool, rules: dict, pname: str = "<package>", size: dict | None = None) -> tuple[str, str]:
+def _notes(entries: list[dict], cfginfo: dict, dcfg: dict, rep: dict, grade: str, why: list[str], admitted: bool, rules: dict, pname: str = "<package>", size: dict | None = None) -> str:
+    """The ONLY generated document of a package: a short status page (grade, dances, chords, sizes). Operator documentation = the root README.md of the repository."""
     chords = cfginfo["chords"]
-    rows = "\n".join(f"| `{e['name']}` | `{chords[e['name']]}` | {e['dance_s']:.2f} s（窗口 {e['window_s']:g} s） | {e['grade']} | {'PASS' if e.get('admitted') else '**未准入**'} | `{e['onnx_sha256'][:12]}…` | {e['dance']}/{e['run']} it{e['iteration']} |" for e in entries)
-    caps = cfginfo["caps"]
+    rows = "\n".join(f"| `{e['name']}` | `{chords[e['name']]}` | {'启用' if e.get('enabled', True) else '禁用'} | {e['dance_s']:.2f} s（窗口 {e['window_s']:g} s） | {e['grade']} | {'PASS' if e.get('admitted') else '**未准入**'} | `{e['onnx_sha256'][:12]}…` |" for e in entries)
     par = rep.get("python_replica_vs_cpp_max_abs") or {}
     parx = "，".join(f"{k} {v:.1e}" for k, v in par.items() if isinstance(v, float)) or "-"
-    info = [f"# PartyMimic 部署包（固定 C++ 模板 {framework_version()}，config.yaml 驱动）", "",
-            f"- 生成 {now()}；部署配置 `{dcfg['name']}`；**包等级：{grade.upper()}**" + (f"（{'；'.join(why)}）" if why else ""),
-            f"- **准入状态：{'离线准入 PASS（Sim2Sim / ONNX 一致性 / 评估均通过）——仅允许进入有保护的真机试验，尚无任何真机结论' if admitted else '❌ UNADMITTED：离线准入未通过，禁止上机，仅供离线检查'}**",
-            f"- 开发机 x86 模板构建 + check + selfcheck：{'PASS' if rep.get('passed') else ('跳过' if not rep.get('attempted') else 'FAIL')}；C++ 与 Python 复刻最大动作差：{parx}（机载 aarch64 的 `./build.sh` 会再跑一次 check + selfcheck）",
-            f"- 最长舞蹈 {caps['dance_seconds']:.2f} s，窗口 {caps['dance_window_s']:g} s" + (f"；**config.yaml runtime.max_run_s 覆盖为 {caps['max_run_s']:g}**（框架默认 {caps['site_default_max_run_s']:g} s，编译期上限 {caps['compile_time_ceiling_s']:g} s）。" if caps["override"] else "。"), "",
-            "## 舞蹈与按键（config.yaml）", "", "| 舞蹈 | 加载键 | 时长 | 等级 | 准入 | policy.onnx sha256 | 来源 |", "|---|---|---|---|---|---|---|", rows, "",
-            "- **执行键 `L1+A`（所有舞蹈相同）**；双击 START = 交还 WalkRun、L2+B = 紧急 PASSIVE 为固定保护，不可配置。第一个舞蹈 = 默认（预热 runner），加载键保持 `F1+F3`。",
-            "- 加舞蹈不需要重新编译：见 `QUICKSTART_操作说明.md` §7。配置错误（sha256 不符 / 缺文件 / 按键冲突 / YAML 错）会拒绝启动并写明原因。",
-            "- 上机步骤、遥控器操作、日志导出：`QUICKSTART_操作说明.md`。无任何人工授权 / 确认步骤。", ""]
+    L = [f"# PartyMimic 部署包 {pname}（固定 C++ 模板 {framework_version()}，config.yaml 驱动）", "",
+         f"- 生成 {now()}；**包等级：{grade.upper()}**" + (f"（{'；'.join(why)}）" if why else ""),
+         f"- 离线准入：{'PASS（Sim2Sim / ONNX 一致性 / 评估）——只允许进入有保护的真机试验，尚无真机结论' if admitted else '**UNADMITTED：禁止上机**'}；开发机 x86 check + selfcheck：{'PASS' if rep.get('passed') else ('跳过' if not rep.get('attempted') else 'FAIL')}；C++ 与 Python 复刻最大动作差：{parx}",
+         f"- 按键：`{PREPARE_CHORD}`（可在 config.yaml 改）进入舞蹈选择 → 再按该舞蹈自己的舞蹈键启动；双击 START = 交还 WalkRun，L2+B = 紧急阻尼（固定，不可配置）。操作步骤见仓库根目录 README.md。", "",
+         "| 舞蹈 | 舞蹈键 | 状态 | 时长 | 等级 | 准入 | policy.onnx sha256 |", "|---|---|---|---|---|---|---|", rows, ""]
     if size:
-        info += ["## 包体积", "", size_md(size) + "（含本说明文档的估计值）", ""]
-    info += [f"模板规则检查（打包器强制）：{len(rules)} 项全部通过（明细见 ADMISSION.json 的 rules）。"]
-    ch = ["`" + chords[e["name"]] + "`" for e in entries]
-    tbl = ["| 舞蹈 | 加载键 | 窗口 |", "|---|---|---|"] + [f"| {e['name']} | `{chords[e['name']]}` | {e['window_s']:g} s |" for e in entries]
-    first = entries[0]["name"]
-    qs = [f"# 机载操作说明（ARM64，{pname}，{grade.upper()}）", "",
-          "> 离线结论（Sim2Sim / selfcheck 全部通过）**不是真机结论**；本程序不会替你切 FSM，机器人要先由原厂遥控器站稳在 WalkRun（FSM 802）。吊带 / 急停在手。无任何授权或确认步骤。", "",
-          "## 1. 拷贝与校验（PC → 机载电脑；IP / 用户名按实际，G1 PC2 常见 `192.168.123.164` / `unitree`）", "```bash",
-          f"# PC 上（zip 与同名 .sha256 一起）", f"scp {pname}.zip {pname}.zip.sha256 unitree@192.168.123.164:~/", "ssh unitree@192.168.123.164", "",
-          f"# 机载上", f"cd ~ && sha256sum -c {pname}.zip.sha256            # 必须输出 OK", "# 旧版本先停掉（在旧目录里）：  cd <旧目录> && ./stop.sh --stale",
-          f"rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q {pname}.zip -d ~/pm_new && cd ~/pm_new/partymimic_cpp     # 解压到全新目录，绝不覆盖旧目录", "```", "",
-          "## 2. 机载编译（原生 aarch64，离线，不连接机器人；约 1–3 分钟）", "```bash",
-          "./build.sh --jobs 4        # 自带 check（config.yaml + 每个模型 sha256）+ selfcheck，必须全 PASS；失败就不要上机，把屏幕输出和 build.make.log 发回", "```",
-          "- 需要：g++ ≥ 7、cmake ≥ 3.16、make、sha256sum；Eigen3 头文件（`/usr/include/eigen3`）；Unitree SDK2（`/usr/local/lib/libunitree_sdk2.a` 或 `/opt/unitree_robotics/lib`）+ CycloneDDS（`libddsc` / `libddscxx`，在 `/usr/local`）；ONNX Runtime 优先用系统自带，否则用包内 `third_party/onnxruntime`（aarch64，1.22.0）。",
-          "- 缺库时 build.sh 直接说明缺什么；`ldd` 报 `not found` 时先 `export LD_LIBRARY_PATH=/home/unitree/wbc_install/libs:$LD_LIBRARY_PATH`。编译日志：`build.cmake.log` / `build.make.log`。", "",
-          "## 3. 启动 / 查看 / 停止", "```bash",
-          "./start.sh                 # 直接启动（只监听，机器人不动；自动谨慎清理本框架的旧残留进程，清不掉则拒绝启动并说明原因）",
-          "./start.sh --list         # 列出本包的舞蹈（加载键 / 窗口）与测试模式", "./status.sh                # 一屏状态（服务、模式、guardian、上次运行结果）", "./build/partymimic check  # 重新校验 config.yaml 与全部模型 sha256（可随时执行，不碰机器人）",
-          "./stop.sh                 # 停服务（运行中立即交还 WalkRun）", "./stop.sh --estop         # 同时锁存软件急停（PASSIVE）；之后 ./ack.sh 清除", "./stop.sh --stale         # 另外清理本框架的其它残留进程", "```", "",
-          "## 4. 首次上机的安全测试顺序（每种模式独立，任意顺序均可；建议由轻到重）", "```bash",
-          "./start.sh --mode check    # 只读检查：永不武装，不下发电机指令。遥控器 加载键 → 语音“检查中”→“舞蹈准备就绪”",
-          "./stop.sh && ./start.sh --mode hold    # 接管后保持舞蹈第 0 帧 3 s 再交还 WalkRun（真机 3/3 有证据的最小动作）",
-          "./stop.sh && ./start.sh --mode exit    # 保持第 0 帧最长 8 s；运动中双击 START 验证退出 → WalkRun 恢复",
-          "./stop.sh && ./start.sh --mode clip2   # （可选）播放舞蹈前 2 s；clip4 = 前 4 s",
-          "./stop.sh && ./start.sh                # 默认 = 完整舞蹈（dance）", "```", "",
-          "## 5. 遥控器操作（与既有版本完全一致）", "", *tbl, "",
-          "| 操作 | 作用 |", "|---|---|",
-          f"| 加载键（上表；默认舞蹈 {chords[first]}） | 加载该舞蹈并做实时准入检查（机器人不动）；通过后一直保持 READY（无超时）。换另一舞蹈的加载键会换掉预热 runner（冷启动，慢约 1–3 s）。检查失败（只写日志，无语音）则不要继续，看 `logs/latest/` 与 `logs/service.log` |",
-          "| **L1+A**（执行键） | 仅 READY 时：语音“开始舞蹈，请保持安全距离”，播报结束 + 1 s 后接管（约 4.4–4.9 s）并播放已加载的舞蹈，结束后自动回 WalkRun |",
-          "| **双击 START** | 任何阶段中断并交还 WalkRun（接管前什么都不发）；语音“急停” |", "| **L2+B**（≥ 0.1 s） | 运行期紧急保护（Passive，独立通道）；语音“阻尼模式” |",
-          "| 异常 / 失稳 | 自动请求 WalkRun 并确认；服务回到 IDLE，站稳后可再次 加载键 → L1+A；倒地 / 不在 WalkRun 时加载会被拒绝（只写日志） |", "",
-          "### 语音 ↔ 触发条件", "", *voice_md(), "",
-          "## 6. 日志导出与回传", "```bash",
-          "./export_logs.sh            # → export/partymimic_logs_<主机>_<时间>.tar.gz（+ .sha256）；--light 不含大的二进制流（obs.bin / state_stream.bin）",
-          "# PC 上取回：", "scp unitree@192.168.123.164:~/pm_new/partymimic_cpp/export/partymimic_logs_*.tar.gz .", "```",
-          "- 请发回：整个 tar.gz（默认完整版，回放 / Sim2Sim 初态需要）、操作时的现象备注（按了什么键、语音、机器人表现）、`./build.sh` 的屏幕输出（如有失败）。",
-          "- 每次运行后先看 `logs/latest/field_summary.txt` 与 `anomaly_summary.txt`。PC 上分析：`./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。", "",
-          "## 7. 加舞蹈（不用重新编译）", "```bash",
-          "# PC 上（模型已 ./partymimic.sh register 登记）：打印 YAML 块（含 sha256）+ 拷贝命令，并检查按键冲突 / 窗口是否需要抬高 max_run_s / 与现有舞蹈的机器人级参数是否一致",
-          "./partymimic.sh dance-entry <登记名> [--load F3+X] [--config <机载 config.yaml 的拷贝>]",
-          "# 或直接改解压好的包目录（拷贝 assets/<名>/、追加 YAML 块、必要时抬高 max_run_s），再把整个目录 / 变动文件 scp 过去：",
-          "./partymimic.sh dance-entry <登记名> --apply <包目录>",
-          "# 机载上：", "./build/partymimic check      # 校验（不编译）", "./stop.sh && ./start.sh", "```",
-          "- 同一个 config.yaml 的所有舞蹈必须共用 kp / kd / 关节限位 / 力矩速度上限（guardian 只用一份参数）；不一致、按键冲突、缺文件、sha256 不符、YAML 错误都会让服务**拒绝启动**并写明原因。服务运行中改 config.yaml 会被拒绝加载（日志记录“版本不一致”，无语音），需重启服务。", "",
-          f"**离线结论，未上机**：已知风险与等级见 `PACKAGE_INFO.md`。本包等级 {grade.upper()}" + (f"：{'；'.join(why)}" if why else "。")]
-    return "\n".join(info) + "\n", "\n".join(qs) + "\n"
+        L += ["## 包体积", "", size_md(size), ""]
+    return "\n".join(L) + "\n"
 
 
 def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, grade: str = "formal", grade_reasons=(), allow_unadmitted: bool = False, build_check: bool | None = None,
@@ -666,20 +640,18 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
         die(f"C++ policy stack vs Python replica differ above {tol:g}: {bad}", 6)
     tc = dcfg.get("timeline") or {}
     tls = {e["name"]: timeline_check(e["frames"], e["fps"], e["window_s"], base_runtime_default("lead_in_s"), base_runtime_default("end_hold_s"), float(tc.get("min_failsafe_margin_s", 0.5))) for e in entries}
-    info = dict(package_grade=grade, grade_reasons=list(grade_reasons), package=pname, framework_version=framework_version(), template=True, deploy_config=dict(name=dcfg["name"], sha256=dcfg["_sha256"]),
-                dances=[dict(name=e["name"], dance=e["dance"], run=e["run"], iteration=e["iteration"], grade=e["grade"], admitted=e.get("admitted"), chord=cfginfo["chords"][e["name"]], window_s=e["window_s"],
+    info = dict(package_grade=grade, grade_reasons=list(grade_reasons), disabled=[e["name"] for e in entries if not e.get("enabled", True)], package=pname, framework_version=framework_version(), template=True, deploy_config=dict(name=dcfg["name"], sha256=dcfg["_sha256"]),
+                dances=[dict(name=e["name"], dance=e["dance"], run=e["run"], iteration=e["iteration"], grade=e["grade"], admitted=e.get("admitted"), chord=cfginfo["chords"][e["name"]], enabled=bool(e.get("enabled", True)), window_s=e["window_s"],
                              dance_seconds=e["dance_s"], sha256=dict(onnx=e["onnx_sha256"], params=e["params_sha256"], motion=e["motion_sha256"]), clip=e.get("clip"), run_timeline=tls[e["name"]],
                              sim2sim=(e.get("admission") or {}).get("sim2sim"), onnx_parity=(e.get("admission") or {}).get("onnx_parity"), eval_gate=(e.get("admission") or {}).get("eval_gate"),
                              admission_provenance=(e.get("admission") or {}).get("provenance")) for e in entries],
                 built=now(), admitted_offline=admitted, unadmitted_override=bool(allow_unadmitted and not admitted), run_caps=cfginfo["caps"], rules=rules, cpp_dev_selfcheck=rep,
-                real_robot_status="NOT TESTED ON THE ROBOT. This package never connects to a robot by itself; ./start.sh only listens, the robot moves only after the load chord (checks) and L1+A on the remote (no authorisation or confirmation step; see PACKAGE_INFO.md).")
+                real_robot_status="NOT TESTED ON THE ROBOT. This package never connects to a robot by itself; ./start.sh only listens, the robot moves only after F1+F3 and a dance chord on the remote (no authorisation or confirmation step; see the repository README.md).")
     info.update(extra and {k: v for k, v in extra.items() if k != "chords"} or {})
     sz = stage_size_table(stage)
     info["size_table"] = sz
     write_json(stage / "ADMISSION.json", info)
-    pk, qs = _notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules, pname, sz)
-    (stage / "PACKAGE_INFO.md").write_text(pk)
-    (stage / "QUICKSTART_操作说明.md").write_text(qs)
+    (stage / "PACKAGE_INFO.md").write_text(_notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules, pname, sz))
     if not admitted:
         (stage / "UNADMITTED_DO_NOT_DEPLOY.txt").write_text("Offline admission (Sim2Sim / ONNX parity / eval gate) did NOT pass. Do not put this package on a robot.\n")
     if grade != "formal":
@@ -730,33 +702,111 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     return res
 
 
+def pack_grade(entries: list[dict], force_experimental: bool = False) -> tuple[str, list[str]]:
+    """Package grade = EXPERIMENTAL when any ENABLED member is experimental (marking only: no behavioural difference). A disabled experimental member is listed in ADMISSION.json (`disabled`) and does not change the grade."""
+    why = []
+    for e in entries:
+        if e.get("grade") != "formal" and e.get("enabled", True):
+            why.append(f"{e['name']}: " + ("; ".join(e.get("grade_reasons") or []) or "experimental"))
+    if force_experimental:
+        why.append("requested with --experimental")
+    return ("experimental" if why else "formal"), why
+
+
 def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str | None = None, chords: dict | None = None, experimental: bool = False, allow_unadmitted: bool = False,
-           build_check: bool | None = None, log=None) -> dict:
-    """Package of registered models: names[i] may carry its own load chord via `name:F1+X`. The first name is the default dance (F1+F3). Grade = the worst grade of its dances."""
+           build_check: bool | None = None, log=None, disable: list[str] | None = None) -> dict:
+    """`./partymimic.sh pack --dances a,b,c`: ONE template package from library models. names[i] may carry its own trigger chord via `name:L1+B`; `chords` overrides; `disable` = dances shipped with
+    `enabled: false`. Chords are auto-assigned in CHORD_ORDER (never L2+B). The first ENABLED dance is the default (pre-warmed first)."""
     from .core import RESULTS
     if not dcfg.get("template"):
         die(f"deploy config {dcfg.get('name')} is a pre-V2.3 config: use --deploy-cfg cpp_g1_v4 (the default)", 6)
     entries, ch = [], dict(chords or {})
+    off = set(disable or [])
     for n in names:
         nm, _, c = n.partition(":")
         m = REG.load(nm)
         if c:
             ch[nm] = c
-        entries.append(dict(m, chord=ch.get(nm)))
-    why = []
-    for e in entries:
-        if e.get("grade") != "formal":
-            why.append(f"{e['name']}: " + ("; ".join(e.get("grade_reasons") or []) or "experimental"))
-    if experimental:
-        why.append("requested with --experimental")
-    if len(entries) > 1 and not why:
-        pass
-    grade = "experimental" if why else "formal"
+        entries.append(dict(m, chord=ch.get(nm), enabled=nm not in off))
+    miss = off - {e["name"] for e in entries}
+    if miss:
+        die(f"--disable names not in the package: {sorted(miss)}", 6)
+    pw = _params_consistency(entries)
+    if pw:
+        die(pw, 6)
+    grade, why = pack_grade(entries, experimental)
     ok = all(e.get("admitted") for e in entries)
-    pname = pname or (f"{dcfg.get('package_prefix', 'partymimic_cpp')}_bundle_" + "_".join(e["name"] for e in entries)[:80] + f"_{dcfg['name']}" + _suffix(grade, ok))
-    out_dir = out_dir or (RESULTS / "_bundles")
+    pname = pname or (f"{dcfg.get('package_prefix', 'partymimic_cpp')}_pack_" + "_".join(e["name"] for e in entries)[:80] + f"_{dcfg['name']}" + _suffix(grade, ok))
+    out_dir = out_dir or (REG.registry_root().parent / "dist")
     out_dir.mkdir(parents=True, exist_ok=True)
     return build_package(entries, dcfg, pname, out_dir, grade, why, allow_unadmitted, build_check, log, extra=dict(chords={e["name"]: e["chord"] for e in entries if e.get("chord")}))
+
+
+def _params_consistency(entries: list[dict]) -> str:
+    """Robot-level parameters (joint order, kp, kd, limits, velocity / effort limits) must be identical for every dance of one config.yaml (the guardian holds the robot with ONE parameter set)."""
+    def robot(m):
+        t = (Path(m["dir"]) / "policy_params.txt").read_text()
+        return [l for l in t.splitlines() if l.split(" ")[0] in ("joint_names", "kp", "kd", "pos_lo", "pos_hi", "vel_lim", "effort_lim")]
+    if len(entries) < 2:
+        return ""
+    ref = robot(entries[0])
+    for e in entries[1:]:
+        if robot(e) != ref:
+            return f"dance '{e['name']}' has different robot-level parameters (kp / kd / joint limits / velocity + effort limits) than '{entries[0]['name']}': all dances of one config.yaml must share them"
+    return ""
+
+
+def pack_summary(out: dict) -> str:
+    """Final table of `pack`: dance, chord, window, grade, enabled + the exact next commands."""
+    info = out.get("info") or {}
+    rows = info.get("dances") or []
+    L = [f"[pm] package grade: {str(out['grade']).upper()}   admitted={out['admitted']}   dev-selfcheck={out['selfcheck']}", f"[pm] package: {out['zip']}", f"     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB",
+         "", f"{'dance':<22} {'chord':<9} {'window':>8} {'grade':<13} enabled", "-" * 64,
+         f"{'(prepare)':<22} {PREPARE_CHORD:<9} {'':>8} {'':<13} (F1+F3 enters dance selection; then press a dance chord)"]
+    for r in rows:
+        L.append(f"{r['name']:<22} {r['chord']:<9} {r['window_s']:>7g}s {str(r['grade']).upper():<13} {'yes' if r.get('enabled', True) else 'NO (enabled: false)'}")
+    zp = Path(out["zip"])
+    L += ["", "next (PC -> robot, see README \"真机验证（ARM64）\"):", f"  scp {zp} {zp}.sha256 unitree@192.168.123.164:~/",
+          f"  ssh unitree@192.168.123.164 'cd ~ && sha256sum -c {zp.name}.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q {zp.name} -d ~/pm_new && cd ~/pm_new/partymimic_cpp && ./build.sh --jobs 4'",
+          "  on the robot: ./start.sh   (then remote: F1+F3 -> dance chord)"]
+    return "\n".join(L)
+
+
+def pack_interactive() -> list[str]:
+    """PC-side picker (TTY only, not a robot confirmation flow): numbered library list, type numbers and / or names separated by space or comma."""
+    ms = REG.list_models()
+    if not ms:
+        die("the dance library is empty", 6)
+    if not sys.stdin.isatty():
+        die("`pack` without --dances needs a terminal; give --dances a,b,c", 6)
+    print(list_library())
+    ans = input("dances to pack (numbers or names, comma / space separated; first = default): ").replace(",", " ").split()
+    names = []
+    for t in ans:
+        if t.isdigit() and 1 <= int(t) <= len(ms):
+            names.append(ms[int(t) - 1]["name"])
+        elif t in {m["name"] for m in ms}:
+            names.append(t)
+        else:
+            die(f"'{t}' is not in the library", 6)
+    if not names:
+        die("nothing selected", 6)
+    return names
+
+
+def list_library(as_json: bool = False) -> str:
+    """`./partymimic.sh list`: table of the dance library + the chord each dance would get by default (informational)."""
+    ms = REG.list_models()
+    ch = assign_chords([m["name"] for m in ms]) if ms and len(ms) <= MAX_DANCES else {}
+    if as_json:
+        return json.dumps([dict(m, default_chord=ch.get(m["name"])) for m in ms], indent=1, ensure_ascii=False, default=str)
+    L = [f"library: {REG.registry_root()}",
+         f"{'#':>2} {'name':<22} {'source (dance/run)':<26} {'it':>6} {'dur s':>6} {'window':>6} {'grade':<13} {'adm':<4} {'Sim2Sim':<8} {'size MB':>7}  {'default chord':<9} registered"]
+    for i, m in enumerate(ms, 1):
+        L.append(f"{i:>2} {m['name']:<22} {str(m['dance']) + '/' + str(m['run']):<26} {m['iteration']:>6} {m['dance_s'] or 0:>6.1f} {m['window_s'] or 0:>6g} {str(m['grade']).upper():<13} {'yes' if m['admitted'] else 'NO':<4} {m['sim2sim']:<8} {m['size_mb']:>7.1f}  {ch.get(m['name'], '-'):<9} {m['registered']}")
+    if not ms:
+        L.append("  (empty: finish a ./partymimic.sh run, or `./pm register <dance>[ --run-id R]`)")
+    return "\n".join(L)
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- V2.1 package grade

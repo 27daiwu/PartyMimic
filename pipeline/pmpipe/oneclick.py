@@ -177,6 +177,13 @@ def run_stages(a):
         st.set("sim2sim", admission=adm.get("real_robot_admission"), final=(adm.get("final") or {}).get("iteration"))
         if rc not in (0, 1):
             die(f"stage 'sim2sim' failed (rc={rc})", rc)
+        if adm_ok or a.allow_unadmitted:   # V2.6: an admitted run is registered into the dance library right away (training and packaging are decoupled: `--to sim2sim` still leaves a library entry)
+            rr = call_pm(log, "register", d.name, *common, *(["--experimental"] if a.experimental else []), *(["--allow-unadmitted"] if (a.allow_unadmitted and not adm_ok) else []), "--force")
+            if rr == 0:
+                say(f"[partymimic] registered in the dance library: ./partymimic.sh list   (pack: ./partymimic.sh pack --dances ...)")
+                st.set("register", ok=True)
+            else:
+                say("[partymimic] WARNING: library registration failed (see the log above); `./partymimic.sh register` can be repeated")
         if not adm_ok:
             say(f"[partymimic] offline admission is {adm.get('real_robot_admission')}: no formal or experimental package unless --allow-unadmitted (UNADMITTED, inspection only). See {d.run(rid).reports / 'SELECTION_REPORT.md'}")
             if not a.allow_unadmitted and "package" in stages:
@@ -442,8 +449,10 @@ def build_parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "models", "stop", "logs", "validate", "postprocess", "repack", "dance-entry", "pack-info", "-h", "--help"):
+    if argv and argv[0] not in ("run", "inspect", "status", "stages", "register", "bundle", "pack", "list", "models", "stop", "logs", "validate", "postprocess", "repack", "dance-entry", "pack-info", "-h", "--help"):
         argv = ["run", *argv]
+    if argv and argv[0] in ("pack", "bundle", "list", "models", "register", "dance-entry", "pack-info"):   # library commands are implemented once, in ./pm
+        sys.exit(call_pm(Logger(RESULTS / "_library_oneclick.log"), *(["library", *argv[1:]] if argv[0] == "list" else argv)))
     if argv and argv[0] == "postprocess":   # pass everything (incl. leading options) straight to `./pm postprocess`
         sys.exit(call_pm(Logger(RESULTS / "_registry_oneclick.log"), "postprocess", *argv[1:]))
     p = build_parser()

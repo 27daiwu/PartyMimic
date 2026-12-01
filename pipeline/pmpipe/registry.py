@@ -1,6 +1,7 @@
-"""Model registry (V2.3): admitted deployment models that a fixed C++ template package can load at runtime.
+"""Dance LIBRARY (V2.6; the V2.3 "model registry"): admitted deployment models that a fixed C++ template package can load at runtime.
 
-  <registry>/<name>/{policy.onnx, policy_params.txt, motion.bin, meta.json}      registry = $PM_REGISTRY or results/_registry  (git-ignored, outside any package)
+  <library>/<name>/{policy.onnx, policy_params.txt, motion.bin, meta.json}      library = $PM_LIBRARY (alias $PM_REGISTRY) or <repo>/library  (git-ignored, independent of results/)
+Every entry is a self-contained copy (sha256 in meta.json): it stays valid when results/<dance>/ is deleted.
 
 `register` copies the exported final model of an admitted run (read-only source) and records its provenance + grade. `bundle` (package.py) builds a (multi-)dance package from
 registered names: adding a dance to a package = registering its model + naming it in the bundle, never recompiling the C++ template."""
@@ -12,14 +13,23 @@ import re
 import shutil
 from pathlib import Path
 
-from .core import RESULTS, Run, die, now, read_json, say, sha256, write_json
+from .core import REPO, RESULTS, Run, die, now, read_json, say, sha256, write_json
 
 FILES = ("policy.onnx", "policy_params.txt", "motion.bin")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,40}")
 
 
+LIBRARY_ENV = ("PM_LIBRARY", "PM_REGISTRY")   # PM_REGISTRY: compatibility alias
+
+
 def registry_root() -> Path:
-    return Path(os.environ.get("PM_REGISTRY", RESULTS / "_registry"))
+    for k in LIBRARY_ENV:
+        if os.environ.get(k):
+            return Path(os.environ[k])
+    return REPO / "library"
+
+
+library_root = registry_root
 
 
 def ceil1(x: float) -> float:
@@ -40,7 +50,7 @@ def load(name: str) -> dict:
     d = model_dir(name)
     m = read_json(d / "meta.json")
     if not m or not all((d / f).is_file() for f in FILES):
-        die(f"no registered model '{name}' in {registry_root()} (register an admitted run first: ./partymimic.sh register <dance>[/<run>])")
+        die(f"no model '{name}' in the library {registry_root()} (register an admitted run first: ./partymimic.sh register <dance>[/<run>])")
     for f, h in (("policy.onnx", "onnx_sha256"), ("policy_params.txt", "params_sha256"), ("motion.bin", "motion_sha256")):
         if sha256(d / f) != m[h]:
             die(f"registry model '{name}': {f} differs from its meta.json sha256 (edited after registration): re-register it", 6)
@@ -49,13 +59,37 @@ def load(name: str) -> dict:
 
 
 def list_models() -> list[dict]:
+    """Rows of the library (cheap: reads meta.json only)."""
     out = []
     root = registry_root()
     if root.is_dir():
         for d in sorted(p for p in root.iterdir() if p.is_dir() and (p / "meta.json").exists()):
             m = read_json(d / "meta.json") or {}
-            out.append(dict(name=d.name, dance=m.get("dance"), run=m.get("run"), iteration=m.get("iteration"), grade=m.get("grade"), admitted=m.get("admitted"), window_s=m.get("window_s"), registered=m.get("registered")))
+            s2s = ((m.get("admission") or {}).get("sim2sim")) or {}
+            size = sum(f.stat().st_size for f in d.iterdir() if f.is_file())
+            out.append(dict(name=d.name, dance=m.get("dance"), run=m.get("run"), iteration=m.get("iteration"), grade=m.get("grade"), admitted=m.get("admitted"), window_s=m.get("window_s"),
+                            dance_s=m.get("dance_s"), registered=m.get("registered"), size_mb=size / 1e6, sim2sim=("PASS" if s2s.get("passed") else ("FAIL" if s2s else "-")),
+                            sim2sim_mean=s2s.get("mean"), reasons=m.get("grade_reasons") or []))
     return out
+
+
+def migrate(src: Path, dst: Path | None = None, rename: dict | None = None) -> list[str]:
+    """One-time helper: copy every entry of an old registry directory into the library (the source is never deleted). rename = {old name: new name}."""
+    import shutil
+    dst = dst or registry_root()
+    done = []
+    for d in sorted(p for p in Path(src).iterdir() if p.is_dir() and (p / "meta.json").exists()):
+        nm = (rename or {}).get(d.name, d.name)
+        t = dst / nm
+        if t.exists():
+            continue
+        shutil.copytree(d, t)
+        m = read_json(t / "meta.json")
+        m["name"] = nm
+        m["migrated_from"] = str(d)
+        write_json(t / "meta.json", m)
+        done.append(nm)
+    return done
 
 
 def default_name(run: Run) -> str:

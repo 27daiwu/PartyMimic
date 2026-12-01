@@ -416,7 +416,7 @@ def cmd_package(a):
 
 
 def cmd_register(a):
-    """V2.3: copy the admitted final model of a run into the model registry (results/_registry/<name>/) for template packages."""
+    """V2.3: copy the admitted final model of a run into the dance library (library/<name>/) for template packages."""
     from . import registry as REG
     from .package import grade_package
     d = _dance(a)
@@ -428,13 +428,31 @@ def cmd_register(a):
 
 
 def cmd_bundle(a):
-    """V2.3: one template package (config.yaml with several dances) from registered models; `name:F1+X` sets that dance's load chord."""
-    from .package import bundle
+    """`pack` (and its alias `bundle`): ONE template package from library models. See package.bundle / package.pack_interactive."""
+    from .package import bundle, size_md, pack_summary, pack_interactive
     dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
-    out = bundle(a.names, dcfg, out_dir=Path(a.out) if a.out else None, pname=a.pkg_name, experimental=a.experimental, allow_unadmitted=a.allow_unadmitted, build_check=False if a.no_build_check else None)
-    from .package import size_md
-    print(f"[pm] bundle grade: {out['grade'].upper()}  dances: {', '.join(out['dances'])}\n[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
+    names = list(a.names or [])
+    if getattr(a, "dances", None):
+        names += [x.strip() for x in a.dances.split(",") if x.strip()]
+    if not names:
+        names = pack_interactive()
+    chords = {}
+    for kv in (getattr(a, "chords", None) or "").split(","):
+        if kv.strip():
+            n, _, c = kv.partition(":")
+            if not c:
+                die(f"--chords wants name:KEY+KEY[,name:KEY+KEY]: '{kv}'", 6)
+            chords[n.strip()] = c.strip()
+    off = [x.strip() for x in (getattr(a, "disable", None) or "").split(",") if x.strip()]
+    out = bundle(names, dcfg, out_dir=Path(a.out) if a.out else None, pname=a.pkg_name, chords=chords, experimental=a.experimental, allow_unadmitted=a.allow_unadmitted,
+                 build_check=False if a.no_build_check else None, disable=off)
+    print(pack_summary(out))
     print("[pm] package size (exact):\n" + size_md(out["size_table"]))
+
+
+def cmd_library(a):
+    from .package import list_library
+    print(list_library(as_json=getattr(a, "json", False)))
 
 
 def cmd_dance_entry(a):
@@ -459,7 +477,7 @@ def cmd_pack_info(a):
 def cmd_models(a):
     from . import registry as REG
     ms = REG.list_models()
-    print(f"registry: {REG.registry_root()}")
+    print(f"library: {REG.registry_root()}")
     for m in ms:
         print(f"  {m['name']:<28} {m['grade'] or '?':<13} admitted={m['admitted']}  window {m['window_s']}s  <- {m['dance']}/{m['run']} it{m['iteration']}  {m['registered']}")
     if not ms:
@@ -1054,11 +1072,15 @@ def build_parser():
     s.add_argument("--load", default=None, help="加载键，如 F3+X（默认取第一个不冲突的）"); s.add_argument("--config", default=None, help="现有 config.yaml（检查按键冲突 / max_run_s / 机器人级参数一致）"); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)
     s = sub.add_parser("pack-info", help="V2.5：不解压查看部署包 zip（等级 / 舞蹈 / 按键 / sha256 校验 / 精确体积表）"); s.add_argument("zip"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_pack_info)
     s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v4（V2.3 固定模板 + config.yaml）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
-    s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（results/_registry/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
+    s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（library/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
     s.add_argument("--force", action="store_true"); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--deploy-cfg", default=None)
-    s = sub.add_parser("bundle", help="V2.3：已登记模型 -> 一个多舞蹈模板包（name 或 name:F1+X 指定加载键；第一个=默认 F1+F3）"); s.set_defaults(fn=cmd_bundle)
-    s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true")
-    s.add_argument("--deploy-cfg", default=None); s.add_argument("--no-build-check", action="store_true")
+    for nm in ("pack", "bundle"):
+        s = sub.add_parser(nm, help="V2.6：舞蹈库 -> 一个多舞蹈模板包（--dances a,b,c；自动分配舞蹈键；无参数 = 交互选择；bundle = pack 的别名）"); s.set_defaults(fn=cmd_bundle)
+        s.add_argument("names", nargs="*"); s.add_argument("--dances", default=None, help="逗号分隔的库名（1..16 个）"); s.add_argument("--chords", default=None, help="name:KEY+KEY[,…] 覆盖自动分配的舞蹈键")
+        s.add_argument("--disable", default=None, help="逗号分隔：打进包但 enabled: false 的舞蹈（也可事后改 config.yaml 一行）")
+        s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true")
+        s.add_argument("--deploy-cfg", default=None); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--no-validate", action="store_true", help=argparse.SUPPRESS)
+    s = sub.add_parser("library", help="V2.6：列出舞蹈库（来源 / 轮数 / 时长 / 等级 / 准入 / Sim2Sim / 默认舞蹈键）；./partymimic.sh list 即此命令"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_library)
     sub.add_parser("models", help="V2.3：列出模型注册表").set_defaults(fn=cmd_models)
     s = add("analyze", cmd_analyze, "训练评估分析；--logs 分析真机/Sim2Real 日志（目录或 export_logs 的 tar.gz）"); s.add_argument("--logs", default=None); s.add_argument("--onnx", default=None); s.add_argument("--mode", default="all")
     s = add("snapshot", cmd_snapshot, "保存复现训练所需的一切（git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + 时间线 + REPRODUCE.md）；--verify 在临时目录重建并校验")
