@@ -95,10 +95,10 @@ Config Config::parse(const std::string& text, const std::string& label) {
   if (!ms || ms->type != Yaml::Seq || ms->seq.empty()) bad("'modes' must be a non-empty list");
   else for (auto& m : ms->seq) {
     if (m.type != Yaml::Map) { bad("every mode must be a mapping" + at(m)); continue; }
-    for (auto& kv : m.map) if (kv.first != "name" && kv.first != "ref" && kv.first != "run_s" && kv.first != "voice" && kv.first != "desc" && kv.first != "validated") bad("unknown mode key '" + kv.first + "'" + at(kv.second));
+    for (auto& kv : m.map) if (kv.first != "name" && kv.first != "ref" && kv.first != "run_s" && kv.first != "desc" && kv.first != "validated") bad("unknown mode key '" + kv.first + "'" + (kv.first == "voice" ? " (V2.5: only six fixed phrases are spoken; there is no `voice` key any more)" : "") + at(kv.second));
     ModeSpec s;
     std::string rs, ev;
-    scalar(m, "name", s.name, true); scalar(m, "ref", s.ref_mode, true); scalar(m, "run_s", rs, true); scalar(m, "voice", s.voice, true); scalar(m, "desc", s.desc, false);
+    scalar(m, "name", s.name, true); scalar(m, "ref", s.ref_mode, true); scalar(m, "run_s", rs, true); scalar(m, "desc", s.desc, false);
     if (!c.err.empty()) continue;
     if (!valid_name(s.name)) bad("bad mode name '" + s.name + "'" + at(m));
     if (c.mode(s.name)) bad("duplicate mode '" + s.name + "'" + at(m));

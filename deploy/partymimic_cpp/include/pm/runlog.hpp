@@ -184,6 +184,7 @@ struct LogOptions {
   size_t tick_cap = 1024, state_cap = 8192, frame_cap = 2048, clip_cap = 8192, event_cap = 8192;
   bool install_crash_handlers = true;
   std::string tag = "runner";
+  std::vector<double> effort_lim;       // per joint [Nm]: lets the writer thread compute the per-tick saturation columns (empty = those columns are nan)
   double dev_stall_s = 0;   // DEV/TEST ONLY (--sim): the writer thread sleeps this long once, right after the first tick record (proves the control loop never waits for the disk)
 };
 
@@ -227,7 +228,7 @@ class RunLogger {
 std::string log_stats_fields(const LogStats& s, const LowstateMonitor& mon);
 // ---- formatting helpers (shared with the offline tools)
 std::string trace_csv_header(const std::vector<std::string>& names);
-void trace_csv_row(const TickRec& r, std::string& out);
+void trace_csv_row(const TickRec& r, std::string& out, const std::vector<double>* effort_lim = nullptr);  // formats on the WRITER thread (the control tick only copies the record)
 std::string clips_csv_header();
 std::string frames_csv_header(const std::vector<std::string>& names);
 constexpr const char* OBS_MAGIC = "PMOB1";

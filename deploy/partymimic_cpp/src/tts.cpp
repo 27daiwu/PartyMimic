@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <deque>
 #include <map>
 #include <algorithm>
@@ -16,21 +17,58 @@ namespace pm {
 
 struct Tts::Impl {
   std::unique_ptr<unitree::robot::g1::AudioClient> audio;
-  struct Item { std::string text; uint64_t id; };
+  std::function<int(const std::string&)> speaker;  // test hook (replaces the audio client)
+  struct Item { std::string text; uint64_t id; bool emergency; };
   std::deque<Item> q;
   std::map<uint64_t, SayStatus> recs;  // last 32 announcements
+  std::map<std::string, std::pair<double, uint64_t>> last;  // phrase -> (mono() it was accepted, its id): the de-duplication window
   uint64_t next_id = 1;
-  double busy_until = 0, est_s_per_char = 0.30;  // busy_until: estimated end of everything accepted so far (a new announcement is assumed to play after it)
+  double busy_until = 0, est_s_per_char = 0.30, dedupe_s = 3.0;  // busy_until: estimated end of everything accepted so far (a new announcement is assumed to play after it)
   std::mutex mtx;
   std::condition_variable cv;
   std::thread worker;
   std::atomic<bool> running{false}, enabled{false};
   int volume = 100;
   size_t spoken = 0, queued = 0;
+  static constexpr size_t QMAX = 2;
 };
 
 Tts::Tts() : impl_(new Impl) {}
 Tts::~Tts() { stop(0.5); }  // impl_ (and with it the AudioClient and its DDS entities) is intentionally leaked: a detached worker may still be inside a blocking RPC; never destroyed (DDS lifecycle rule)
+
+static void tts_worker_loop(Tts::Impl& I) {
+  for (;;) {
+    std::string msg;
+    uint64_t id = 0;
+    {
+      std::unique_lock<std::mutex> lk(I.mtx);
+      I.cv.wait(lk, [&] { return !I.q.empty() || !I.running; });
+      if (I.q.empty()) return;  // not running and drained
+      msg = I.q.front().text; id = I.q.front().id;
+      I.q.pop_front();
+      I.recs[id].t_rpc_start = mono();
+    }
+    int rc = 0;
+    bool played = false;
+    if (I.speaker) {
+      rc = I.speaker(msg);
+      played = rc == 0;
+    } else if (I.audio) {
+      try {
+        rc = I.audio->TtsMaker(msg.c_str(), 0);
+        played = rc == 0;
+        if (rc != 0) logf("[tts] TtsMaker rc=%d for \"%s\"", rc, msg.c_str());
+      } catch (const std::exception& e) { rc = -1; logf("[tts] TtsMaker failed: %s", e.what()); }
+    }
+    std::lock_guard<std::mutex> lk(I.mtx);
+    SayStatus& r = I.recs[id];
+    r.t_rpc_end = mono(); r.rc = rc; r.audio = I.audio != nullptr || (bool)I.speaker; r.rpc_done = true;
+    r.est_play_s = played ? tts_char_count(msg) * I.est_s_per_char + 0.3 : 0.0;
+    r.est_done = played ? std::max(r.t_rpc_end, I.busy_until) + r.est_play_s : r.t_rpc_end;  // not played (no audio / rejected): nothing to wait for
+    if (played) I.busy_until = r.est_done;
+    I.spoken++;
+  }
+}
 
 void Tts::start(bool enabled, int volume, double est_s_per_char) {
   Impl& I = *impl_;
@@ -53,47 +91,55 @@ void Tts::start(bool enabled, int volume, double est_s_per_char) {
         (void)I.audio.release();
       }
     }
-    for (;;) {
-      std::string msg;
-      uint64_t id = 0;
-      {
-        std::unique_lock<std::mutex> lk(I.mtx);
-        I.cv.wait(lk, [&] { return !I.q.empty() || !I.running; });
-        if (I.q.empty()) return;  // not running and drained
-        msg = I.q.front().text; id = I.q.front().id;
-        I.q.pop_front();
-        I.recs[id].t_rpc_start = mono();
-      }
-      int rc = 0;
-      bool played = false;
-      if (I.audio) {
-        try {
-          rc = I.audio->TtsMaker(msg.c_str(), 0);
-          played = rc == 0;
-          if (rc != 0) logf("[tts] TtsMaker rc=%d for \"%s\"", rc, msg.c_str());
-        } catch (const std::exception& e) { rc = -1; logf("[tts] TtsMaker failed: %s", e.what()); }
-      }
-      std::lock_guard<std::mutex> lk(I.mtx);
-      SayStatus& r = I.recs[id];
-      r.t_rpc_end = mono(); r.rc = rc; r.audio = I.audio != nullptr; r.rpc_done = true;
-      r.est_play_s = played ? tts_char_count(msg) * I.est_s_per_char + 0.3 : 0.0;
-      r.est_done = played ? std::max(r.t_rpc_end, I.busy_until) + r.est_play_s : r.t_rpc_end;  // not played (no audio / rejected): nothing to wait for
-      if (played) I.busy_until = r.est_done;
-      I.spoken++;
-    }
+    tts_worker_loop(I);
   });
 }
 
-uint64_t Tts::say(const std::string& text) {
+void Tts::start_with(std::function<int(const std::string&)> speaker, double est_s_per_char) {
   Impl& I = *impl_;
-  logf("[TTS] %s%s", text.c_str(), tts_known(text) ? "" : "  (NOT in the phrase list!)");
+  I.est_s_per_char = est_s_per_char;
+  I.speaker = std::move(speaker);
+  I.running = true;
+  I.worker = std::thread([&I]() { tts_worker_loop(I); });
+}
+
+void Tts::set_dedupe_s(double s) { std::lock_guard<std::mutex> lk(impl_->mtx); impl_->dedupe_s = s; }
+
+size_t Tts::queued_now() const { std::lock_guard<std::mutex> lk(impl_->mtx); return impl_->q.size(); }
+
+uint64_t Tts::say(const std::string& text, bool force) {
+  Impl& I = *impl_;
+  if (!tts_known(text)) {  // the whitelist is enforced HERE: nothing outside the six phrases is ever spoken (the caller's log line is the record)
+    logf("[TTS] (not spoken: \"%s\" is not one of the six announcements)", text.c_str());
+    return 0;
+  }
+  const bool emergency = tts_emergency(text);
   std::lock_guard<std::mutex> lk(I.mtx);
+  const double now = mono();
+  auto lt = I.last.find(text);
+  if (!force && lt != I.last.end() && now - lt->second.first < I.dedupe_s) {  // identical phrase queued / spoken within the window: dropped (the earlier ticket stays valid for the caller)
+    logf("[TTS] %s  (duplicate within %.1f s: not repeated)", text.c_str(), I.dedupe_s);
+    auto r = I.recs.find(lt->second.second);
+    if (r != I.recs.end()) r->second.deduped = true;
+    return lt->second.second;
+  }
+  logf("[TTS] %s%s", text.c_str(), emergency ? "  (emergency: queued ahead, normal announcements purged)" : "");
   if (!I.running) return 0;
-  if (I.q.size() >= 4) { I.recs[I.q.front().id].dropped = true; I.q.pop_front(); I.queued--; }  // stale announcements are worthless: keep the newest (a dropped one was never spoken: not counted as pending)
+  if (emergency) {  // an emergency phrase never waits behind a normal one: purge every queued normal phrase, then go first
+    for (auto it = I.q.begin(); it != I.q.end();) {
+      if (!it->emergency) { I.recs[it->id].dropped = true; it = I.q.erase(it); I.queued--; } else ++it;
+    }
+  }
+  while (I.q.size() >= Impl::QMAX) {  // bounded: the oldest NORMAL entry goes first; only when the queue holds nothing but emergencies the oldest of those
+    auto victim = std::find_if(I.q.begin(), I.q.end(), [](const Impl::Item& x) { return !x.emergency; });
+    if (victim == I.q.end()) victim = I.q.begin();
+    I.recs[victim->id].dropped = true; I.q.erase(victim); I.queued--;
+  }
   const uint64_t id = I.next_id++;
-  I.q.push_back({text, id});
+  if (emergency) I.q.push_front({text, id, true}); else I.q.push_back({text, id, false});
+  I.last[text] = {now, id};
   SayStatus& r = I.recs[id];
-  r.known = true; r.t_say = mono();
+  r.known = true; r.t_say = now;
   while (I.recs.size() > 32) I.recs.erase(I.recs.begin());
   I.queued++;
   I.cv.notify_one();

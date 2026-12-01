@@ -187,7 +187,7 @@ std::string report_json(const TakeOverReport& r, const std::string& action) {
   if (r.have) {
     const ExitOutcome& o = r.hb.out;
     s += "," + jstr("result", o.verdict.result) + "," + jstr("requested_mode", o.requested_mode) + "," + jstr("final_mode", o.final_mode) + "," + jnum("final_fsm", o.final_fsm) + "," + jbool("recovery_ok", o.verdict.recovery_ok) + "," +
-         jstr("voice", o.verdict.voice) + "," + jnum("fsm_after", o.final_fsm) + "," + jnum("rpc_code", o.rpc_code) + "," + jbool("confirmed", o.settled) + "," + jstr("exit_mode", o.requested_mode) + "," +
+         jnum("fsm_after", o.final_fsm) + "," + jnum("rpc_code", o.rpc_code) + "," + jbool("confirmed", o.settled) + "," + jstr("exit_mode", o.requested_mode) + "," +
          jstr("exit_mode_why", r.hb.req.decision.why) + ",\"exit_detail\":" + exit_outcome_json(r.hb.req, o);
   }
   return s + "," + jstr("note", r.note) + "}";

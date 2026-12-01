@@ -122,6 +122,7 @@ Site Site::from_config(const Config& cfg) {
   s.announce_wait_s = kv.num("announce_wait_s", s.announce_wait_s);
   s.announce_max_s = kv.num("announce_max_s", s.announce_max_s);
   s.announce_s_per_char = kv.num("announce_s_per_char", s.announce_s_per_char);
+  s.standby_max = (int)kv.num("standby_max", s.standby_max);
   s.max_run_s = kv.num("max_run_s", s.max_run_s);
   s.max_authority = kv.num("max_authority", s.max_authority);
   s.watchdog_s = kv.num("watchdog_s", s.watchdog_s);
@@ -174,7 +175,7 @@ Site Site::from_config(const Config& cfg) {
       "torque_meas_fault_frac", "torque_meas_fault_ticks", "max_tilt_rad", "max_gyro_rad_s", "pos_margin_rad", "target_speed_frac", "torque_cmd_frac", "diverge_rad", "diverge_ticks",
       "loop_overrun_factor", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
       "l2b_hold_s", "exit_confirm_timeout_s", "exit_fsm_poll_s", "exit_dwell_s", "exit_stable_window_s", "exit_min_stable_polls", "exit_mismatch_fail_s", "exit_unconfirmed_hold_s",
-      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "announce_s_per_char", "package_id"};
+      "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "announce_s_per_char", "standby_max", "package_id"};
   for (auto& kvp : kv.m) {
     bool k = false;
     for (const char* n : known) k = k || kvp.first == n;
@@ -202,6 +203,7 @@ Site Site::from_config(const Config& cfg) {
   if (!(s.announce_wait_s >= 0 && s.announce_wait_s <= 5)) bad("config.yaml runtime: announce_wait_s must be in [0, 5] s");
   if (!(s.announce_max_s >= 1 && s.announce_max_s <= 10)) bad("config.yaml runtime: announce_max_s must be in [1, 10] s");
   if (!(s.announce_s_per_char >= 0.1 && s.announce_s_per_char <= 1.0)) bad("config.yaml runtime: announce_s_per_char must be in [0.1, 1.0] s");
+  if (!(s.standby_max >= 1 && s.standby_max <= 8)) bad("config.yaml runtime: standby_max must be an integer in [1, 8]");
   return s;
 }
 
@@ -293,7 +295,7 @@ int run_cfg(int argc, char** argv, const Paths& p) {
     for (auto& m : p.cfg.modes) {
       char rs[32];
       if (m.dance_window) snprintf(rs, sizeof rs, "dance"); else snprintf(rs, sizeof rs, "%g", m.run_s);
-      printf("%s %s %s %d %s %s\n", m.name.c_str(), m.check_only ? "check" : m.ref_mode.c_str(), rs, m.validated ? 1 : 0, m.voice.c_str(), m.desc.c_str());
+      printf("%s %s %s %d %s %s\n", m.name.c_str(), m.check_only ? "check" : m.ref_mode.c_str(), rs, m.validated ? 1 : 0, "-", m.desc.c_str());  // 5th column kept as "-" (V2.5: modes are not spoken; start.sh and the packager rules still read six columns)
     }
     return 0;
   }

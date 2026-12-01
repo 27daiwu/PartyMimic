@@ -161,7 +161,7 @@ struct ExitRequest {
 };
 
 struct ExitVerdict {
-  std::string result = "HANDBACK_UNCONFIRMED", voice, final_mode = "UNKNOWN";
+  std::string result = "HANDBACK_UNCONFIRMED", final_mode = "UNKNOWN";
   int exit_code = 5;
   bool recovery_ok = false, walkrun_recovered = false;
 };
