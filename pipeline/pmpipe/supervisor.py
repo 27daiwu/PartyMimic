@@ -117,8 +117,17 @@ def tail_rows(path, n):
         return [], 0
 
 
-def anomaly(rows, it):
-    """Reason string or None (NaN/inf, loss explosion, survival collapse)."""
+def term_baseline(hist, it, skip_last: int = 400):
+    """The run's OWN typical termination rate: median term_frac over its history from it 250 up to `skip_last` iterations before `it` (None when there is no such history)."""
+    xs = sorted(float(r["term_frac"]) for r in hist or [] if 250 <= float(r["iteration"]) <= it - skip_last)
+    return xs[len(xs) // 2] if len(xs) >= 8 else None
+
+
+def anomaly(rows, it, hist=None):
+    """Reason string or None (NaN/inf, loss explosion, survival collapse).
+    V2.6: 'survival collapse' is RELATIVE to the run's own history: a short / hard dance legitimately trains with term_frac 0.7+ from the first iterations (TYT: 0.63-0.75 for 1600 it
+    and a stable ep_len); the old absolute rule (term_frac > 0.6 for 8 rows) killed it and the rollbacks could not help. A collapse is term_frac that is high AND well above the run's own
+    earlier level (>= +0.15). Runs that are bad from the start are the job of the adaptive short-run gate, not of this watchdog."""
     if not rows:
         return None
     for r in rows[-4:]:
@@ -132,7 +141,10 @@ def anomaly(rows, it):
         if float(r["wm_loss"]) > 1e3 or float(r["v_loss"]) > 1e4:
             return f"loss explosion at it {r['iteration']} wm {r['wm_loss']} v {r['v_loss']}"
     if it > 1500 and len(rows) >= 8 and all(float(r["term_frac"]) > 0.6 for r in rows[-8:]):
-        return f"survival collapse at it {it} (term_frac>0.6 for 8 rows)"
+        base = term_baseline(hist if hist is not None else rows, it)
+        recent = sum(float(r["term_frac"]) for r in rows[-8:]) / 8
+        if base is None or recent >= base + 0.15:
+            return f"survival collapse at it {it} (term_frac>0.6 for 8 rows, recent mean {recent:.2f} vs the run's own baseline {'n/a' if base is None else format(base, '.2f')})"
     return None
 
 
@@ -216,7 +228,8 @@ def supervise(run: Run, tcfg: dict, iterations: int, num_envs: int, gpu: int | N
                 if stop["flag"]:
                     reason = "stop requested"
                     break
-                rows, it = tail_rows(run.train / "train_log.csv", 12)
+                rows, it = tail_rows(run.train / "train_log.csv", 100000)
+                hist, rows = rows, rows[-12:]
                 if it > last_it:
                     last_it, t_last = it, time.time()
                 lp = run.train / "last.pt"
@@ -228,7 +241,7 @@ def supervise(run: Run, tcfg: dict, iterations: int, num_envs: int, gpu: int | N
                     for old in sorted(run.train.glob("last_bak_*.pt"))[:-keep_bak]:
                         old.unlink()
                     log("backup", file=bak.name)
-                an = anomaly(rows, it)
+                an = anomaly(rows, it, hist)
                 if an:
                     reason = "anomaly: " + an
                     break

@@ -59,7 +59,12 @@ class Recipe(unittest.TestCase):
         row = dict(wm_loss=1, pi_loss=1, v_loss=1, imag_rew=1, sim_rew=.5, pi_gradnorm=1, term_frac=.01, iteration=2000)
         self.assertIsNone(supervisor.anomaly([row] * 8, 2000))
         self.assertIn("non-finite", supervisor.anomaly([dict(row, v_loss="nan")], 2000))
-        self.assertIn("collapse", supervisor.anomaly([dict(row, term_frac=.9)] * 8, 2000))
+        self.assertIn("collapse", supervisor.anomaly([dict(row, term_frac=.9)] * 8, 2000))   # no history -> absolute rule as before
+        # V2.6: relative to the run's own history. A short / hard dance trains at term_frac ~0.72 from the start (TYT): not a collapse; a real collapse (0.1 -> 0.9) still is
+        hist = [dict(row, iteration=i, term_frac=.72) for i in range(25, 1700, 25)]
+        self.assertIsNone(supervisor.anomaly(hist[-12:], 1675, hist))
+        good = [dict(row, iteration=i, term_frac=.10) for i in range(25, 1500, 25)] + [dict(row, iteration=1500 + 25 * k, term_frac=.9) for k in range(1, 9)]
+        self.assertIn("collapse", supervisor.anomaly(good[-12:], 1700, good))
 
 
 class Layout(unittest.TestCase):
