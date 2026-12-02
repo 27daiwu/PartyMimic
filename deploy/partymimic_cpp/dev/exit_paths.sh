@@ -72,7 +72,7 @@ scn_clean() {
   check "run_report: COMPLETED, requested/final WALKRUN, final_fsm 802, recovery_ok" '[ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .summary.requested_mode)" = WALKRUN ] && [ "$(rj .summary.final_mode)" = WALKRUN ] && [ "$(rj .summary.final_fsm)" = 802 ] && [ "$(rj .summary.recovery_ok)" = true ] && [ "$(rj .summary.restored_to_entry_fsm)" = true ]'
   check "timing: detect->rpc_sent < 20 ms; stable window observed (>= 0.8 s)" 'lt "$(rj .exit_detail.detect_to_rpc_sent_ms)" 20 && awk -v t="$(rj .exit_detail.timing_ms_from_detect.t_stable_confirmed)" "BEGIN{exit !(t>=800)}"'
   lat
-  check "motion window = 50 control ticks @50 Hz" 'n=$(tail -n +2 "$R/trace.csv" | wc -l); [ "$n" -ge 45 ] && [ "$n" -le 55 ]'
+  check "motion window = 50 control ticks @50 Hz (run_report control_ticks; compact mode keeps no 50 Hz trace.csv)" 'n=$(rj .control_ticks); [ "$n" -ge 45 ] && [ "$n" -le 55 ]'
   check "P5.3 race fix: the guardian ending by itself after the hand-back is NOT a CRITICAL (no SIGTERM to the runner)" '! log_has "CRITICAL" && ! log_has "guardian dead"'
   check "voice: exactly the announcements 程序启动成功 / 检查中 / 舞蹈准备就绪 / 开始舞蹈，请保持安全距离 (the result 执行完成 is NOT spoken)" 'for t in 程序启动成功 检查中 舞蹈准备就绪 "开始舞蹈，请保持安全距离"; do sim_has "TTS.\"text\":\"$t\"" || exit 1; done; ! sim_has "TTS.*执行完成" && ! sim_has "TTS.*服务已启动"'
   stop_env
@@ -145,7 +145,7 @@ scn_blocked() {
   stop_env
 }
 scn_term() {
-  echo "== S7 service SIGTERM while RUN (./stop.sh path): damp -> hand-back"
+  echo "== S7 service SIGTERM while RUN (./start.sh --stop path): damp -> hand-back"
   start_env term -- --run-s 8.0 --ref-mode paused
   trig 0.5
   waitfor "$SD/sim_events.log" "first stiff user_lowcmd frame" 20
@@ -248,7 +248,7 @@ scn_recovery_fail() {
   stop_env
 }
 scn_estop() {
-  echo "== S14 emergency PASSIVE by the ESTOP file (stop.sh --estop): damping frame + SwitchToInternalCtrl(PASSIVE), never WALKRUN"
+  echo "== S14 emergency PASSIVE by the ESTOP file (start.sh --estop): damping frame + SwitchToInternalCtrl(PASSIVE), never WALKRUN"
   go_run estop -- --run-s 8.0 --ref-mode paused
   echo "estop" > /tmp/partymimic_cpp_ESTOP
   check "run ends, rc=12 HOLD" 'waitfor "$LG/service.log" "RUN FINISHED rc=12" 40'
@@ -358,7 +358,7 @@ scn_caps() {
   trig 0.5
   check "READY with run_s 2.0 / authority 1.0 (sim)" 'waitfor "$LG/service.log" "READY: model loaded" 30'
   R=$(latest_report)
-  check "WARNING in the service/runner log and ready.json exceeds_legacy_caps=true (run_s 2 > legacy 1.0 s)" 'log_has "EXCEED the legacy real-robot caps" && grep -q "EXCEEDS THE LEGACY CAPS" "$R/console.log" && [ "$(jq -r .exceeds_legacy_caps "$R/ready.json")" = true ]'
+  check "WARNING in the service/runner log and manifest.json exceeds_legacy_caps=true (run_s 2 > legacy 1.0 s)" 'log_has "EXCEED the legacy real-robot caps" && grep -q "EXCEEDS THE LEGACY CAPS" "$R/console.log" && [ "$(jq -r .exceeds_legacy_caps "$R/manifest.json")" = true ]'
   stop_env
   # real-mode refusals happen before any DDS object exists; a non-existent interface name makes a real connection impossible even if the check were broken
   export PM_LOGS=/tmp/pm_logs_caps_refuse; rm -rf $PM_LOGS; mkdir -p $PM_LOGS
@@ -395,10 +395,10 @@ scn_commloss() {
 start_sim_only() { kill_test_procs -9; sleep 0.5; SD="/tmp/pm_sim_$1"; LG="/tmp/pm_logs_$1"; rm -rf "$SD" "$LG" /tmp/partymimic_cpp_ESTOP /tmp/partymimic_cpp_control.lock /tmp/partymimic_cpp_guardian.alive; mkdir -p "$SD" "$LG"; echo 0 > "$SD/keys"
   "$SIM" --dir "$SD" > "$SD/sim.out" 2>&1 & SIMPID=$!; sleep 1.0; }
 run_start_sh() { PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.sh" --sim "$@" > "$LG/start.out" 2>&1 < /dev/null; }
-stop_sh() { PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/stop.sh" > "$LG/stop.out" 2>&1; kill_test_procs -TERM; kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_guardian.alive; }
+stop_sh() { PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.sh" --sim --stop > "$LG/stop.out" 2>&1; kill_test_procs -TERM; kill -TERM "$SIMPID" 2>/dev/null; sleep 0.5; kill -9 "$SIMPID" 2>/dev/null; wait 2>/dev/null; rm -f /tmp/partymimic_cpp_guardian.alive; }
 alive_age() { echo $(( $(date +%s) - $(stat -c %Y /tmp/partymimic_cpp_guardian.alive 2>/dev/null || echo 0) )); }
 scn_start_sh() {
-  echo "== S24 (V2.6) real start entry: ./start.sh prints ONE result for this start (keyed by its pid), guardian starts ONCE and stays alive, F1+F3 -> selection, START x2 cancels, stop.sh"
+  echo "== S24 (V2.6) real start entry: ./start.sh prints ONE result for this start (keyed by its pid), guardian starts ONCE and stays alive, F1+F3 -> selection, START x2 cancels, start.sh --stop"
   start_sim_only startsh
   run_start_sh --mode hold; rc=$?
   check "start.sh returned 0 with the single result line 'OK: listening' + the chord table" '[ $rc -eq 0 ] && grep -q "^OK: listening" "$LG/start.out" && grep -q "prepare" "$LG/start.out"'
@@ -412,7 +412,7 @@ scn_start_sh() {
   check "START x2 in selection cancels before control; service back to IDLE" 'waitfor "$LG/service.log" "back to IDLE" 15 && ! sim_has "first stiff user_lowcmd frame"'
   check "after the run the guardian is STILL alive and was never restarted" '[ "$(grep -c "guardian started" "$LG/service.log")" -eq 1 ] && [ "$(alive_age)" -le 2 ]'
   stop_sh
-  check "stop.sh stopped the service" 'grep -q "service stopped" "$LG/stop.out"'
+  check "start.sh --stop stopped the service" 'grep -q "服务已停止" "$LG/stop.out"'
   echo "  -- variant (V1.6.1): the FULL dance is armed by plain ./start.sh (no flag, no authorisation, stdin closed)"
   start_sim_only startsh2
   run_start_sh --mode dance; rc=$?
@@ -566,20 +566,18 @@ scn_modes() {
   check "hold run finished COMPLETED (3 s window)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40'
   sleep 3.5
   check "the result is not spoken (no 执行完成), run_report names the mode" 'R=$(latest_report); [ "$(jq -r .mode "${R}run_report.json")" = hold ] && jq -s -e "[.[]|select(.kind==\"voice\" and .text==\"执行完成\")]|length==0" "$LG/service_events.jsonl" >/dev/null'
-  out=$(PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/status.sh" 2>&1)
-  check "status.sh: service RUNNING, last result, mode table" 'echo "$out" | grep -q "service : RUNNING" && echo "$out" | grep -q "hold"'
+  out=$(PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" PM_AUTOSTART_UNIT=pm_none_test bash "$HERE/start.sh" --status 2>&1)
+  check "start.sh --status: service running, mode, last result, autostart line" 'echo "$out" | grep -q "服务    : 运行中" && echo "$out" | grep -q "模式 hold" && echo "$out" | grep -q "自启动"'
   stop_sh
   echo "  -- export (all logs of the run in one archive)"
-  out=$(PM_BIN="$EXE" PM_LOGS="$LG" bash "$HERE/export_logs.sh" "$LG/export" 2>&1); rc=$?
+  out=$(PM_BIN="$EXE" PM_LOGS="$LG" PM_ROOT="$HERE" bash "$HERE/start.sh" --export-logs "$LG/export" 2>&1); rc=$?
   A=$(ls "$LG"/export/*.tar.gz 2>/dev/null | head -1); tar -tzf "$A" > "$LG/export.list" 2>/dev/null
-  check "export_logs.sh: one archive + sha256, INDEX.txt, runs, service log, mode records, config" '[ $rc -eq 0 ] && [ -n "$A" ] && ( cd "$LG/export" && sha256sum -c --quiet *.tar.gz.sha256 ) && grep -q "INDEX.txt" "$LG/export.list" && grep -q "logs/runs/.*/trace.csv" "$LG/export.list" && grep -q "logs/runs/.*/state_stream.bin" "$LG/export.list" && grep -q "service.log" "$LG/export.list" && grep -q "mode_pass.jsonl" "$LG/export.list" && grep -q "config/config.yaml" "$LG/export.list" && grep -q MANIFEST.sha256 "$LG/export.list"'
-  out=$(PM_BIN="$EXE" PM_LOGS="$LG" bash "$HERE/export_logs.sh" "$LG/export_l" --light 2>&1); A2=$(ls "$LG"/export_l/*.tar.gz | head -1); tar -tzf "$A2" > "$LG/export_l.list" 2>/dev/null
-  check "--light leaves out obs.bin / state_stream.bin but keeps trace + reports" '! grep -q "obs.bin" "$LG/export_l.list" && ! grep -q "state_stream.bin" "$LG/export_l.list" && grep -q "run_report.json" "$LG/export_l.list"'
+  check "start.sh --export-logs: one archive + sha256, INDEX.txt, runs (compact set), service log, config.yaml" '[ $rc -eq 0 ] && [ -n "$A" ] && ( cd "$LG/export" && sha256sum -c --quiet *.tar.gz.sha256 ) && grep -q "INDEX.txt" "$LG/export.list" && grep -q "logs/runs/.*/run_report.json" "$LG/export.list" && grep -q "logs/runs/.*/trace_compact.csv" "$LG/export.list" && grep -q "config.yaml" "$LG/export.list" && ! grep -q "service.pid" "$LG/export.list"'
 }
 
 dry() { PM_BIN="$EXE" PM_LOGS=/tmp/pm_logs_dry PM_ROOT="$HERE" bash "$HERE/start.sh" --dry-run --iface eth0 "$@" < /dev/null 2>&1 | grep "^DRY-RUN"; }
 scn_settle() {
-  echo "== S33 (P5.3) service state machine: recoverable exits (clean end, operator START x2, recoverable fault) settle to IDLE WITHOUT ack.sh, a second F1+F3 / L1+A run works; unrecoverable exits stay in HOLD; no automatic take-over"
+  echo "== S33 (P5.3) service state machine: recoverable exits (clean end, operator START x2, recoverable fault) settle to IDLE WITHOUT any acknowledgement, a second F1+F3 / L1+A run works; unrecoverable exits stay in HOLD; no automatic take-over"
   echo "  -- (a) clean end -> SETTLE -> IDLE, then a SECOND run in the same service"
   start_env settle_a -- --run-s 1.0
   trig; waitfor "$LG/service.log" "READY: model loaded" 30
@@ -610,7 +608,7 @@ scn_settle() {
   unset PM_SIM_INJECT
   check "fault exit rc=10, recoverable: settled, no HOLD, nothing of it spoken" 'waitfor "$LG/service.log" "recoverable fault, WalkRun recovery confirmed" 30 && waitfor "$LG/service.log" "SETTLED" 30 && ! log_has "HOLD:" && ! sim_has "TTS.*异常已交还" && ! sim_has "TTS.*可再次开始"'
   trig 0.5
-  check "F1+F3 loads again after the fault exit (no ack.sh)" 'waitn "$LG/service.log" "READY: model loaded" 2 30'
+  check "F1+F3 loads again after the fault exit (no acknowledgement)" 'waitn "$LG/service.log" "READY: model loaded" 2 30'
   stop_env
   echo "  -- (d) the attitude gate: after the run the robot is NOT quiet (tilt 0.3 rad) -> stays in SETTLE (F1+F3 ignored with the reason) until it is quiet"
   go_run settle_d -- --run-s 2.0 --ref-mode paused
@@ -758,15 +756,15 @@ scn_v161() {
   echo "== S45 (V1.6.1 hotfix) deployment chain: plain ./start.sh runs the FULL dance with no authorisation / confirmation / prompt; READY is HELD (no timeout); L1+A runs; every end returns to IDLE; repeatable"
   echo "  -- (a) package contents / start.sh options: nothing of the manual-authorisation design is left"
   check "no authorize.sh, no config/authz.conf, no src/authz.cpp in the framework" '[ ! -e "$HERE/authorize.sh" ] && [ ! -e "$HERE/config/authz.conf" ] && [ ! -e "$HERE/src/authz.cpp" ]'
-  check "no phrase / --confirm-protection / authz / register wording in start.sh or build.sh; start.sh and ack.sh never read stdin" '! grep -qiE "I-ACCEPT|--phrase|--confirm-protection|authz|authorize\.sh|--revoke|--authorize" "$HERE/start.sh" "$HERE/build.sh" "$HERE/ack.sh" "$HERE/stop.sh" && ! grep -nE "(^|[;&| ])read( |$)" "$HERE/start.sh" "$HERE/ack.sh" | grep -v "while read -r name ref rs val voice desc" | grep -q .'
+  check "no phrase / --confirm-protection / authz / register wording in start.sh or build.sh; start.sh never reads stdin" '! grep -qiE "I-ACCEPT|--phrase|--confirm-protection|authz|authorize\.sh|--revoke|--authorize" "$HERE/start.sh" "$HERE/build.sh" && ! grep -nE "(^|[;&| ])read( |$)" "$HERE/start.sh" | grep -v "while read -r name ref rs val voice desc" | grep -q .'
   out=$(PM_BIN="$EXE" PM_LOGS=/tmp/pm_logs_dry PM_ROOT="$HERE" bash "$HERE/start.sh" --dry-run --iface eth0 < /dev/null 2>&1)
   check "dry-run of plain ./start.sh (real interface name): mode dance, armed=1, service args carry NO authorisation/confirmation flag" 'echo "$out" | grep -q "mode=dance armed=1" && ! echo "$out" | grep -q -- "--accept-unvalidated\|--confirm-protection\|--i-confirm"'
   out=$(PM_BIN="$EXE" PM_LOGS=/tmp/pm_logs_dry PM_ROOT="$HERE" bash "$HERE/start.sh" --dry-run --iface eth0 --yes --accept-unvalidated < /dev/null 2>&1)
   check "old flags --yes / --accept-unvalidated are ignored (NOTE), never forwarded" 'echo "$out" | grep -q "obsolete and ignored" && echo "$out" | grep -q "armed=1" && ! echo "$out" | grep "^DRY-RUN" | grep -q -- "--yes\|--accept-unvalidated"'
   for m in hold exit clip2 clip4 dance; do d=$(dry --mode $m); check "[$m] armed=1 without any flag" 'echo "$d" | grep -q "armed=1"'; done
   d=$(dry --mode check); check "[check] read-only mode: armed=0 (the only unarmed mode)" 'echo "$d" | grep -q "armed=0"'
-  out=$(PM_BIN="$EXE" PM_ROOT="$HERE" bash "$HERE/ack.sh" < /dev/null 2>&1); rc=$?
-  check "ack.sh needs no confirmation (stdin closed: rc 0)" '[ $rc -eq 0 ]'
+  out=$(PM_BIN="$EXE" PM_ROOT="$HERE" bash "$HERE/start.sh" --clear-estop < /dev/null 2>&1); rc=$?
+  check "start.sh --clear-estop needs no confirmation (stdin closed: rc 0)" '[ $rc -eq 0 ]'
   echo "  -- (b) plain ./start.sh --sim (no other flag, stdin closed): F1+F3 -> READY -> held for 135 s (the old 120 s timeout is gone) -> L1+A -> FULL dance -> IDLE"
   start_sim_only v161
   run_start_sh; rc=$?
@@ -845,11 +843,11 @@ scn_cancel_wait() {
   stop_env
 }
 scn_estop_wait() {
-  echo "== S41 (V1.6) e-stop (latch file) / remote L2+B while waiting: nothing is sent (not yet taken over), cancel; the latch file is NOT cleared (stays until ./ack.sh)"
+  echo "== S41 (V1.6) e-stop (latch file) / remote L2+B while waiting: nothing is sent (not yet taken over), cancel; the latch file is NOT cleared (stays until ./start.sh --clear-estop)"
   wait_prologue estopwait -- --run-s 1.0 --announce-wait-s 3.0
   wait_after_announce 0.8; echo "estop" > /tmp/partymimic_cpp_ESTOP
   cancelled_checks estop_file
-  check "e-stop latch still set (existing semantics: cleared only by ./ack.sh) and the next F1+F3 is BLOCKED by it" '[ -e /tmp/partymimic_cpp_ESTOP ]'
+  check "e-stop latch still set (existing semantics: cleared only by ./start.sh --clear-estop) and the next F1+F3 is BLOCKED by it" '[ -e /tmp/partymimic_cpp_ESTOP ]'
   sleep 4; trig 0.5
   check "F1+F3 after the e-stop: BLOCKED (estop_file_absent) - never READY" 'waitfor "$LG/service.log" "rc=6" 40 && grep -rq "estop_file_absent" "$LG"/runs/*/console.log'
   rm -f /tmp/partymimic_cpp_ESTOP
@@ -895,7 +893,7 @@ scn_term_wait() {
 # ---- V2.3 config scenario helpers: a private copy of the package tree (symlinks except config.yaml), so that config.yaml / assets can be changed freely
 cfg_case() {   # cfg_case <name> -> directory with config.yaml (copy) and assets/ (symlinked per dance dir)
   local d=/tmp/pm_cfg_$1; rm -rf "$d"; mkdir -p "$d/assets"; for f in "$HERE"/*; do case "$(basename "$f")" in config.yaml|assets|build|logs) ;; *) ln -s "$f" "$d/$(basename "$f")";; esac; done
-  cp "$HERE/config.yaml" "$d/config.yaml"; for a in "$HERE"/assets/*; do ln -s "$a" "$d/assets/$(basename "$a")"; done; echo "$d"
+  cp "$HERE/config.yaml" "$d/config.yaml"; for a in "$HERE"/assets/*; do ln -s "$a" "$d/assets/$(basename "$a")"; done; rm -f "$d/assets/manifest.sha256"; cp "$HERE/assets/manifest.sha256" "$d/assets/manifest.sha256"; mkdir -p "$d/audio"; echo "$d"   # the model list is COPIED: the binary completes it (new dances) and tests edit it
 }
 scn_admission_fail() {
   echo "== S47 (V1.8) admission failure (hash / identity / foreign status) never reaches READY, never takes over, and never plays 准备就绪"
@@ -918,14 +916,14 @@ scn_admission_fail() {
   trig 0.5
   check "BLOCKED: artifact_rehash_at_trigger / frozen hash FAIL reported; service back to IDLE" 'waitfor "$LG/service.log" "run result=BLOCKED" 30 && grep -q "artifact_rehash_at_trigger\|artifact_policy_params\|package_identity" "$LG/service.log"'
   sleep 2; kill $ROGUE 2>/dev/null; wait $ROGUE 2>/dev/null
-  check "NEVER READY: no READY line, no 准备就绪 voice, no take-over / stiff frame; the hash problem is logged, not spoken" '! log_has "READY: model loaded" && ! sim_has "TTS.*准备就绪" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "TTS.*版本不一致"'
+  check "NEVER READY: no READY line, no take-over / stiff frame; the hash problem is logged, not spoken (V2.6 select flow: 舞蹈准备就绪 is the selection prompt, spoken at F1+F3 before any admission)" '! log_has "READY: model loaded" && ! sim_has "SwitchToUserCtrl" && ! sim_has "first stiff" && ! sim_has "TTS.*版本不一致"'
   check "the rogue status of another pid was seen and IGNORED (CRITICAL ... IGNORED), never believed" 'log_has "runner_status.json is written by pid 99999" && log_has "IGNORED"'
-  check "run_report of the blocked run: result BLOCKED, runner_pid of the real runner, exit code 6; admission.json has the failing item" '[ "$(rj .result)" = BLOCKED ] && [ "$(rj .runner_pid)" != null ] && jq -e "[.[]|select(.pass==false)]|length>=1" "$(latest_report)/admission.json" >/dev/null && jq -e ".ready == false and .n_fail >= 1" "$(latest_report)/ready.json" >/dev/null'
+  check "run_report of the blocked run: result BLOCKED, runner_pid of the real runner, exit code 6; run_report.json .admission has the failing item" '[ "$(rj .result)" = BLOCKED ] && [ "$(rj .runner_pid)" != null ] && jq -e "[.admission[]|select(.pass==false)]|length>=1" "$(latest_report)/run_report.json" >/dev/null'
   stop_env
   echo "  -- (d) the normal path still reaches READY only with a passed admission (ready_ok carried by the status of the service's own runner)"
   start_env adm_ok -- --run-s 1.0
   trig 0.5
-  check "clean tree: READY reached; ready.json says ready=true n_fail=0 with the runner pid + package id; status carried ready_ok" 'waitfor "$LG/service.log" "READY: model loaded" 30 && jq -e ".ready == true and .n_fail == 0 and .runner_pid > 0" "$(latest_report)/ready.json" >/dev/null && grep -q "\"ready_ok\":true" "$LG/runner_status.json"'
+  check "clean tree: READY reached, the run completes; run_report.json shows no failing admission item, with the runner pid" 'waitfor "$LG/service.log" "READY: model loaded" 30 && waitfor "$LG/service.log" "RUN FINISHED rc=0" 60 && sleep 3 && jq -e "([.admission[]|select(.pass==false)]|length)==0 and .runner_pid > 0" "$(latest_report)/run_report.json" >/dev/null'
   stop_env
 }
 
@@ -958,7 +956,7 @@ scn_residue() {
   check "procs lists the stray runner (marked: executable replaced on disk) and the stray guardian, and NOT the decoys" 'o=$(PM_LOGS="$LG" "$EXE" procs --sim 2>&1); [ $? -eq 3 ] && echo "$o" | grep -q "pid $P1 .*runner" && echo "$o" | grep -q "EXECUTABLE REPLACED ON DISK" && echo "$o" | grep -q "pid $P2 .*guardian" && ! echo "$o" | grep -q "pid $DEC1 " && ! echo "$o" | grep -q "pid $DEC2 "'
   check "service started directly (no clean-up): REFUSED TO START (rc 2), the stale pids listed, never 'service starting', strays untouched" 'o=$(PM_LOGS="$LG" "$EXE" service --sim 2>&1); rc=$?; [ $rc -eq 2 ] && echo "$o" | grep -q "stale partymimic processes" && echo "$o" | grep -q "pid $P1 " && grep -q "REFUSED TO START" "$LG/service.log" && ! grep -q "service starting" "$LG/service.log" && kill -0 $P1 && kill -0 $P2'
   run_start_sh; rc=$?
-  check "./start.sh --sim: cautious clean-up (SIGTERM, verified gone), then the service starts; guardian alive OK" '[ $rc -eq 0 ] && grep -q "SIGTERM -> runner pid $P1" "$LG/start.out" && grep -q "verified gone: runner pid $P1" "$LG/start.out" && grep -q "verified gone: guardian pid $P2" "$LG/start.out" && grep -q "guardian alive: OK" "$LG/start.out"'
+  check "./start.sh --sim: cautious clean-up (SIGTERM, verified gone), then the service starts; guardian alive OK" '[ $rc -eq 0 ] && grep -q "SIGTERM -> runner pid $P1" "$LG/service.log" && grep -q "verified gone: runner pid $P1" "$LG/service.log" && grep -q "verified gone: guardian pid $P2" "$LG/service.log" && grep -q "^OK: listening" "$LG/start.out"'
   check "the stray processes are really gone; the decoys are alive (only our own framework processes are ever touched)" '! kill -0 $P1 2>/dev/null && ! kill -0 $P2 2>/dev/null && kill -0 $DEC1 && kill -0 $DEC2'
   echo "  -- (e) a stray appears while the service runs: detected within ~4 s, voice 存在残留进程, F1+F3 refused, cancelled READY runner; gone -> allowed again"
   stop_sh
@@ -1018,9 +1016,9 @@ PY
       press "${chordbits[$i]}" 0.5
       waitn "$LG/service.log" "READY: model loaded" $k 60
       local t0 t1 t2
-      t0=$(jq -r 'select(.kind=="trigger_chord") | .t_mono' "$LG/service_events.jsonl" | tail -1)
-      t1=$(jq -r 'select(.kind=="state_note" and (.msg|startswith("READY: model loaded"))) | .t_mono' "$LG/service_events.jsonl" | tail -1)
-      waitfor "$LG/service.log" "RUN FINISHED" 60; sleep 1
+      t0=$(cat "$LG/service_events.jsonl" "$(latest_report)/events.jsonl" 2>/dev/null | jq -r 'select(.kind=="trigger_chord") | .t_mono' | tail -1)   # service events go to the active run's events.jsonl (V2.6.2)
+      t1=$(cat "$LG/service_events.jsonl" "$(latest_report)/events.jsonl" 2>/dev/null | jq -r 'select(.kind=="state_note" and (.msg|startswith("READY: model loaded"))) | .t_mono' | tail -1)
+      waitn "$LG/service.log" "RUN FINISHED" $k 90; sleep 1   # the k-th finished run (a plain waitfor matches the first one forever)
       t2=$(jq -r 'select(.kind=="phase" and .phase=="ARM") | .t_mono' "$(latest_report)/events.jsonl" 2>/dev/null | head -1)
       echo "  [info] rep $rep dance #$i (${names[$i]:-?}) chord ${chordbits[$i]}: trigger -> admission passed (READY) = $(awk -v a=$t0 -v b=$t1 'BEGIN{printf "%.0f", (b-a)*1000}') ms; trigger -> take-over (ARM) = $(awk -v a=$t0 -v b=$t2 'BEGIN{printf "%.2f", (b-a)}') s"
       sleep "${SWITCH_SETTLE:-7}"   # the standbys are re-warmed one after the other after the run (~1.2 s each); SWITCH_SETTLE=3 shows the first seconds
@@ -1042,7 +1040,7 @@ PY
   echo "  -- (a) every kind of broken config is REFUSED before anything starts (check rc 2 with the reason; a direct service start refuses too and never logs 'service starting')"
   refuse_case() {   # refuse_case <name> <expected text> <edit python-args...>
     local n="$1" want="$2"; shift 2
-    C=$(cfg_case "$n"); edit "$C/config.yaml" "$@"
+    C=$(cfg_case "$n"); edit "$C/${EDIT_REL:-config.yaml}" "$@"
     o=$(PM_ROOT="$C" "$EXE" check 2>&1); rc=$?
     local o2; o2=$(PM_ROOT="$C" PM_LOGS="/tmp/pm_cfgrefuse_logs" timeout 8 "$EXE" service --sim 2>&1); local rc2=$?
     if [ $rc -eq 2 ] && echo "$o" | grep -q -- "$want" && [ $rc2 -eq 2 ] && ! grep -q "service starting" /tmp/pm_cfgrefuse_logs/service.log 2>/dev/null; then ok "refused: $n  ($want)"; else bad "refused: $n  (rc=$rc/$rc2: $o)"; fi
@@ -1050,10 +1048,12 @@ PY
   }
   C=$(cfg_case good); check "the shipped example config validates (check rc 0, dance listed, protections named)" 'o=$(PM_ROOT="$C" "$EXE" check 2>&1); [ $? -eq 0 ] && echo "$o" | grep -q "dance ssb" && echo "$o" | grep -q "START x2 = hand back to WalkRun, L2+B = emergency PASSIVE"'
   rm -rf /tmp/pm_cfgrefuse_logs
-  refuse_case badsha "sha256 .* != config.yaml" "onnx: $(sed -n 's/^ *onnx: \([0-9a-f]\{64\}\)$/\1/p' "$HERE/config.yaml" | head -1)" "onnx: 0000000000000000000000000000000000000000000000000000000000000000"
-  refuse_case shaform "64 lowercase hex" "onnx: $(sed -n 's/^ *onnx: \([0-9a-f]\{64\}\)$/\1/p' "$HERE/config.yaml" | head -1)" "onnx: abc123"
-  refuse_case nomodel "is missing" "onnx: assets/ssb/policy.onnx" "onnx: assets/ssb/nothere.onnx"
-  refuse_case escape "relative path under assets" "onnx: assets/ssb/policy.onnx" "onnx: ../../etc/passwd"
+  EDIT_REL=assets/manifest.sha256   # the model list is the integrity source now: a changed hash in it must refuse the start
+  refuse_case badsha "sha256 .* != assets/manifest.sha256" "$(head -1 "$HERE/assets/manifest.sha256" | cut -c1-64)" "0000000000000000000000000000000000000000000000000000000000000000"
+  EDIT_REL=config.yaml
+  refuse_case shaform "64 lowercase hex" "    run_s: 7.1" $'    run_s: 7.1\n    sha256:\n      onnx: abc123\n      params: abc123\n      motion: abc123'
+  refuse_case nomodel "is missing" "    run_s: 7.1" $'    run_s: 7.1\n    onnx: assets/ssb/nothere.onnx'
+  refuse_case escape "relative path under assets" "    run_s: 7.1" $'    run_s: 7.1\n    onnx: ../../etc/passwd'
   refuse_case badyaml "YAML error" "package: dev_ssb_example" "package: [unterminated"
   refuse_case tabs "tab indentation" "  prepare: F1+F3" "	prepare: F1+F3"
   refuse_case unknownkey "unknown top-level key" "
@@ -1062,7 +1062,7 @@ keys:
 bogus: 1
 keys:
 "
-  refuse_case badver "framework" "framework: V2.6.1" "framework: V1.8.0"
+  refuse_case badver "framework" "framework: V2.6.2" "framework: V1.8.0"
   refuse_case startkey "START is reserved" "trigger: L1+A" "trigger: L1+START"
   refuse_case dampkey "L2+B" "trigger: L1+A" "trigger: L2+B+F1"
   refuse_case singlekey "at least two keys" "trigger: L1+A" "trigger: R1"
@@ -1075,8 +1075,8 @@ keys:
   refuse_case noneenabled "no dance is enabled" "    run_s: 7.1" $'    enabled: false\n    run_s: 7.1'
   refuse_case badkeyname "unknown key" "trigger: L1+A" "trigger: L1+ZZ"
   refuse_case toolong "max_run_s" "run_s: 7.1" "run_s: 30"
-  refuse_case rangebad "watchdog_s must be" "  iface: auto" "  iface: auto
-  watchdog_s: 9"
+  refuse_case rangebad "watchdog_s must be" "  authority: 1.0" "  watchdog_s: 9
+  authority: 1.0"
   echo "  -- (b) a SECOND dance: copy its model files + add a YAML entry (no rebuild); F1+F3 then ITS trigger chord (L1+B) runs it, F1+F3 then L1+A runs the default; a THIRD, disabled dance has no trigger and is never warmed"
   C=$(cfg_case two); rm -f "$C/assets/ssb"; mkdir -p "$C/assets/ssb" "$C/assets/ssb2"; for f in "$HERE"/assets/ssb/*; do ln -s "$f" "$C/assets/ssb/$(basename "$f")"; cp "$f" "$C/assets/ssb2/"; done
   python3 - "$C/config.yaml" <<'PY'
@@ -1154,5 +1154,11 @@ PY
 [ -f "$HERE/dev/audio_scn.sh" ] && . "$HERE/dev/audio_scn.sh"   # V2.6.1 dance music + LED strip scenarios (audio_sync audio_offset audio_exits audio_crash_recover audio_faults audio_repeat audio_realtime audio_light_hold)
 [ -f "$HERE/dev/log_scn.sh" ] && . "$HERE/dev/log_scn.sh"   # V2.6 log-system scenarios (logc_complete logc_fault logc_full logc_compat)
 SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch)
-for s in "${SCN[@]}"; do "scn_$s"; done
+# V2.6.2: scenarios that analyse the 50 Hz trace / obs.bin / state_stream (bit-exact replay, per-tick columns) need the FULL log set: they run on a private package copy with log_mode: full (compact is the default
+# and writes none of these files). Everything else runs on the shipped config (compact).
+FULL_SCN=" log_complete log_clips log_events log_async log_crash leadin settle timeline "
+for s in "${SCN[@]}"; do
+  if [[ "$FULL_SCN" == *" $s "* ]] && declare -F full_case >/dev/null; then OLD_ROOT="$PM_ROOT"; PM_ROOT="$(full_case "x$s")"; export PM_ROOT; "scn_$s"; PM_ROOT="$OLD_ROOT"; export PM_ROOT
+  else "scn_$s"; fi
+done
 echo; echo "exit-path checks: $PASS passed, $FAILN failed"; [ $FAILN -eq 0 ]

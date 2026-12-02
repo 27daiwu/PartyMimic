@@ -405,9 +405,9 @@ Sim2Sim（主 .venv，仓库自带 `assets/g1/g1_mode_13_15.xml` 与 `pipeline/s
 
 ### 舞蹈库与打包（V2.6）
 - **舞蹈库** `library/`（git 忽略，`PM_LIBRARY` 可改位置）：训练通过离线准入后，`./partymimic.sh <输入>` 在 Sim2Sim 之后自动登记最终模型（`policy.onnx / policy_params.txt / motion.bin / meta.json`，自包含，带 sha256），训练与打包解耦；清理 `results/` 不影响已登记的资产。`./partymimic.sh list [--json]` 列出名称、来源 run、迭代、时长、等级（FORMAL / EXPERIMENTAL）、准入与 Sim2Sim 结果、体积。
-- **打包**：`./partymimic.sh pack`（终端里选编号）或 `./partymimic.sh pack --dances a,b,c [--chords a:L1+B,b:R1+X] [--disable x,y] [--music a=song.pcm --music-offset a=0.2 --music-volume a=80] [--out DIR] [--pkg-name N]`，1..16 支。组合键按给定顺序自动分配：`L1+A, L1+B, L1+X, L1+Y, R1+A, R1+B, R1+X, R1+Y, L2+A, L2+X, L2+Y, R2+A/B/X/Y`，之后是 `L1/R1/L2/R2 + 上/下/左/右`；**永不分配 `L2+B`**（紧急阻尼）。生成 `config.yaml`、校验资产 sha256 与机器人级参数一致性、跑开发机检查，输出 zip + sha256 + 体积表。所有舞蹈默认 `enabled: true`（实验模型也一样，仅作标记）；`--disable` 或改 `config.yaml` 的 `enabled:` 一行即可关掉某支舞。包等级：只要有一个**已启用**成员是实验模型，整包就是 EXPERIMENTAL（`EXPERIMENTAL_NOT_A_RELEASE.txt`）。`bundle` 是 `pack --dances` 的别名。
-- **固定 C++ 模板** `deploy/partymimic_cpp`：所有包的源码/脚本相同；**一个配置** `config.yaml` 管 `keys.prepare`、各舞蹈（`name / trigger / enabled / run_s / onnx / params / motion / sha256`）、测试模式和运行参数（含日志轮转 `log_keep_runs` 默认 20 / `log_max_mb` 默认 2048）。新增舞蹈 = 拷贝 `assets/<名>/` + 加一段 YAML，**不重新编译**；C++ 里没有任何舞蹈与按键的对应关系。长舞蹈自动写 `runtime.max_run_s`，超过 60 s 编译期上限则拒绝。
-- **包里只有运行必需文件**：源码 + `CMakeLists.txt` + `build.sh`（机载编译）、`start.sh / stop.sh / status.sh / ack.sh / export_logs.sh`、`config.yaml`、`assets/`、ONNX Runtime（含许可证）、`ADMISSION.json`（准入记录）、`PACKAGE_INFO.md`（等级与简要信息）。没有教程、测试代码和研究报告；操作说明只在本 README。
+- **打包**：`./partymimic.sh pack`（终端里选编号）或 `./partymimic.sh pack --dances a,b,c [--chords a:L1+B,b:R1+X] [--disable x,y] [--music a=song.pcm --music-offset a=0.2 --music-volume a=80] [--out DIR] [--pkg-name N]`，1..16 支。组合键按给定顺序自动分配：`L1+A, L1+B, L1+X, L1+Y, R1+A, R1+B, R1+X, R1+Y, L2+A, L2+X, L2+Y, R2+A/B/X/Y`，之后是 `L1/R1/L2/R2 + 上/下/左/右`；**永不分配 `L2+B`**（紧急阻尼）。生成 `config.yaml`（以 `deploy/partymimic_cpp/config.yaml` 为唯一模板，只替换 framework / package / dances）、写内部模型清单 `assets/manifest.sha256`、校验机器人级参数一致性、跑开发机检查，输出 zip + sha256 + 体积表；准入记录和等级说明另存为 zip 旁边的 `<包>.admission.json` / `<包>.info.md`（包内不放）。所有舞蹈默认 `enabled: true`（实验模型也一样，仅作标记）；`--disable` 或改 `config.yaml` 的 `enabled:` 一行即可关掉某支舞。包等级：只要有一个**已启用**成员是实验模型，整包就是 EXPERIMENTAL（`EXPERIMENTAL_NOT_A_RELEASE.txt`）。`bundle` 是 `pack --dances` 的别名。
+- **固定 C++ 模板** `deploy/partymimic_cpp`：所有包的源码/脚本相同；**一个配置** `config.yaml`（框架里也只有这一个，打包时只替换 `framework / package / dances`）管 `keys.prepare`、顶层 `audio`（灯光）、各舞蹈（`name / trigger / run_s / audio`，需要时 `enabled: false` / `experimental: true`）、测试模式和运行参数（含日志轮转 `log_keep_runs` 默认 20 / `log_max_mb` 默认 2048）。模型三件套默认在 `assets/<名>/`，完整性由程序内部清单 `assets/manifest.sha256` 校验（打包时生成，用户不用维护；清单里没有的新舞蹈第一次启动时自动登记，已登记文件被改动则拒绝启动）。新增舞蹈 = 拷贝 `assets/<名>/`（+ `audio/<名>.pcm`）+ 加一段 YAML，**不重新编译**；C++ 里没有任何舞蹈与按键的对应关系。长舞蹈自动写 `runtime.max_run_s`，超过 60 s 编译期上限则拒绝。
+- **包里只有运行必需文件**：源码 + `CMakeLists.txt` + `build.sh`（机载编译）、**唯一运维入口 `start.sh`**、`config.yaml`、`assets/`（含 `manifest.sha256`）、`audio/`、ONNX Runtime（含许可证）。没有教程、测试代码、研究报告、准入记录和其它脚本；操作说明只在本 README。
 
 ### 真机验证（ARM64）
 PC 为 x86，**没有 aarch64 交叉编译器**：部署包由机载电脑原生编译（`./build.sh`，离线）；PC 上只做过 x86 回环（loopback）验证。
@@ -420,10 +420,15 @@ ssh unitree@192.168.123.164
 sha256sum -c <包>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q <包>.zip -d ~/pm_new && cd ~/pm_new/partymimic_cpp
 ./build.sh --jobs 4          # 含 check + selfcheck，必须全 PASS，失败就不要上机
 ./start.sh                   # 启动服务（只监听，机器人不动；旧残留进程自动谨慎清理）；结果行：listening / monitor_only / failed + 原因
-./start.sh --list            # 组合键 ↔ 舞蹈对照表；./status.sh 看当前状态
-./stop.sh                    # 停止
+./start.sh --list            # 组合键 ↔ 舞蹈对照表
+./start.sh --status          # 服务 / 状态 / 急停锁存 / 自启动 / 最近一次运行摘要
+./start.sh --stop            # 停止（运行中立即交还 WalkRun）并清理残留旧进程；--restart 重启（改 config.yaml 后用）
+./start.sh --estop           # 置位急停锁存并停服务；--clear-estop 清除
+./start.sh --export-logs     # 打包日志 → export/partymimic_logs_*.tar.gz（+ .sha256）
+./start.sh --autostart       # 开机自启动（用户级 systemd 服务 partymimic，无需 sudo）；--autostart off 移除，--autostart status 查看
+./start.sh --help
 ```
-**首次上机**：机器人先用原厂遥控器站稳在 WalkRun，吊带 / 急停在手，先 `./start.sh --mode hold`（接管后保持第 0 帧 3 s 再交还，真机有证据）→ `--mode exit`（运动中双击 START 验证退出）→ 再默认模式跑舞蹈；每种模式前 `./stop.sh`。
+**首次上机**：机器人先用原厂遥控器站稳在 WalkRun，吊带 / 急停在手，先 `./start.sh --mode hold`（接管后保持第 0 帧 3 s 再交还，真机有证据）→ `--mode exit`（运动中双击 START 验证退出）→ 再默认模式跑舞蹈；每种模式前 `./start.sh --stop`。
 
 **现场操作**：`./start.sh` → **F1+F3 进入舞蹈待选** → **按该舞蹈自己的组合键直接开始**。没有独立执行键，没有二次确认。
 
@@ -441,8 +446,9 @@ sha256sum -c <包>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q <
 - **组合键与原厂遥控器的冲突未在真机上验证**：仅 `L1+A` 已知原厂也能看到；其余组合在原厂 WalkRun 下是否会触发原厂动作，只能上机确认。不确定时可先用 `./start.sh --keytest`（可选调试：只监听并记录识别到的组合，永不武装）逐个试。
 - 语音时长：开始舞蹈的播报按每字 0.30 s 估算（约 3.9 s），播完再等 `announce_wait_s`（默认 0.5 s）才接管；真机上的实际时长未验证，嫌慢可缩短提示语。
 - 音乐与灯光（V2.6.1）：每个舞蹈 `config.yaml` 的 `audio:`（`music / pcm / offset_s / volume，默认 60`）+ 包内 `audio/` 目录；跳舞期间灯带粉红 RGB(255,105,180)，任何结束方式都停音乐并恢复待机色；音频或灯光故障只写日志，不影响舞蹈。`pack --music 舞蹈=文件.pcm`（或把 `music.pcm` 放进 `library/<舞蹈>/`；都没有时自动取 `~/motion_datasets/audio/<舞蹈名>.pcm|wav`，环境变量 `PM_AUDIO_DIR` 可改目录）自动带入并写 `music: true`。细节见 `deploy/partymimic_cpp/README.md`。
-- 日志：`logs/runs/<时间>/`（`field_summary.txt` 一页摘要）；`./export_logs.sh` 打包（`--light` 去大二进制流）；回传 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）；PC 上 `./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。
-- **机载加舞蹈（不重新编译）**：`./partymimic.sh dance-entry <库名> [--load L1+Y] [--config <机载 config.yaml 的拷贝>]` 打印 YAML 块（含 sha256），并检查组合键冲突和 `max_run_s`；`--apply <解压的包目录>` 直接写入；机载 `./build/partymimic check && ./stop.sh && ./start.sh`（运行中改 `config.yaml` 会被拒绝加载，需重启服务）。
+- **开机自启动**：`./start.sh --autostart`（可同时带 `--iface eth0`、`--no-audio` 等启动选项，原样写进服务）安装并启用用户级 systemd 服务 `partymimic`（`~/.config/systemd/user/partymimic.service`，并自动 `enable-linger`，开机无需登录即启动；服务只监听，遥控器按键后才动，网络/lowstate 没就绪时每 5 s 自动重试）。`--stop` / `--restart` / `--estop` 对自启动服务同样有效（`--stop` 只停当前这次，下次开机仍启动）；`./start.sh --autostart off` 停止并移除；`--autostart status` 或 `--status` 查看。服务指向安装时所在的目录，换目录后重新执行一次即可。日志：`journalctl --user -u partymimic` 或 `logs/service.log`。
+- 日志：精简（默认 `log_mode: compact`）：`logs/service.log` + 轮转，`logs/runs/<时间>/` 里只有 `run_report.json`（含准入明细）、`field_summary.txt` 一页摘要、`manifest.json`、`events.jsonl`（状态切换与异常，运行期服务事件合并其中，音乐/灯光事件 `audio_*` 也在这里）、`trace_compact.csv`（10 Hz 轨迹，故障/限位裁剪等关键 tick 总是记录）、`safety_clips.csv`、`console.log`、`dance_t0.json`（音乐同步时刻）、故障时的 `fault_snapshot.json`；`log_mode: full` 才保留 50 Hz `trace.csv` / `obs.bin` / `state_stream.bin`（回放/Sim2Sim 初态用）。`./start.sh --export-logs` 打包；回传 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）；PC 上 `./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。
+- **机载加舞蹈（不重新编译）**：`./partymimic.sh dance-entry <库名> [--load L1+Y] [--config <机载 config.yaml 的拷贝>]` 打印 YAML 块（模型默认路径、不含 sha256；库里有 `music.pcm|wav` 或 `~/motion_datasets/audio/<库名>` 时一并带入），并检查组合键冲突和 `max_run_s`；`--apply <解压的包目录>` 直接写入（同时更新 `assets/manifest.sha256`、拷贝音乐）；机载 `./build/partymimic check && ./start.sh --restart`（运行中改 `config.yaml` 会被拒绝加载，需重启服务）。
 - 体积：每个舞蹈约 37.5 MB（fp32 权重，不改数值无法再小），固定部分约 19 MB；3 舞蹈包 zip 约 110 MB。
 
 ### 测试

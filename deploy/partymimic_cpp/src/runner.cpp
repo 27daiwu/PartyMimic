@@ -325,7 +325,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     double age = wall() - g.t;
     if (age > GUARDIAN_MAX_AGE_S) return {"guardian_alive", L_FAIL, "heartbeat " + std::to_string(age) + " s old (> 1 s)"};
     if (g.iface != iface) return {"guardian_alive", L_FAIL, "guardian watches " + g.iface + ", not " + iface};
-    if (!g.pkg.empty() && g.pkg != "-" && g.pkg != PM_PACKAGE_ID) return {"guardian_alive", L_FAIL, "guardian is package " + g.pkg + " but this runner is " + PM_PACKAGE_ID + " (older/newer guardian still running: ./stop.sh --stale)"};
+    if (!g.pkg.empty() && g.pkg != "-" && g.pkg != PM_PACKAGE_ID) return {"guardian_alive", L_FAIL, "guardian is package " + g.pkg + " but this runner is " + PM_PACKAGE_ID + " (older/newer guardian still running: ./start.sh --restart)"};
     if (g.ppid > 1 && getppid() > 1 && g.ppid != getppid()) return {"guardian_alive", L_FAIL, "guardian belongs to another service (its parent pid " + std::to_string(g.ppid) + ", mine " + std::to_string((int)getppid()) + "): two framework instances"};
     if (g.pid <= 0 || (kill(g.pid, 0) != 0 && errno != EPERM)) return {"guardian_alive", L_FAIL, "guardian pid not running"};
     return {"guardian_alive", L_PASS, "heartbeat " + std::to_string((int)(age * 1e3)) + " ms old, pid " + std::to_string(g.pid)};
@@ -433,13 +433,13 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     if (g_quit) { result = "ABORTED_BEFORE_ARM"; exit_reason = "signal before checks"; throw 0; }
     {  // frozen artifacts (+ everything else that identifies this run: executable, config; recorded in manifest.json)
       hashes = standby ? hashes_pre : hash_artifacts(P);  // standby: the verdict below is taken from a FRESH full hash (hash_fut), joined after the other checks
-      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? std::string("sha256 == config.yaml value (dance ") + PM_POLICY_NAME + ")" : "MISMATCH policy.onnx " + hashes.policy + " != config.yaml " + P.dance.sha_onnx});
-      items.push_back({"artifact_policy_params.txt_frozen", hashes.params_ok ? L_PASS : L_FAIL, hashes.params_ok ? "sha256 == config.yaml value" : "MISMATCH policy_params.txt"});
-      items.push_back({"artifact_motion.bin_frozen", hashes.motion_ok ? L_PASS : L_FAIL, hashes.motion_ok ? "sha256 == config.yaml value" : "MISMATCH motion.bin"});
+      items.push_back({"artifact_policy.onnx_frozen", hashes.policy_ok ? L_PASS : L_FAIL, hashes.policy_ok ? std::string("sha256 == assets/manifest.sha256 (dance ") + PM_POLICY_NAME + ")" : "MISMATCH policy.onnx " + hashes.policy + " != config.yaml " + P.dance.sha_onnx});
+      items.push_back({"artifact_policy_params.txt_frozen", hashes.params_ok ? L_PASS : L_FAIL, hashes.params_ok ? "sha256 == assets/manifest.sha256" : "MISMATCH policy_params.txt"});
+      items.push_back({"artifact_motion.bin_frozen", hashes.motion_ok ? L_PASS : L_FAIL, hashes.motion_ok ? "sha256 == assets/manifest.sha256" : "MISMATCH motion.bin"});
       {  // V1.8: package identity re-checked at every F1+F3 (a file replaced while a standby runner waited = FAIL, never READY)
         std::string why;
         const bool idok = identity_gate(P, expect_id, true, why);
-        items.push_back({"package_identity", idok ? L_PASS : L_FAIL, idok ? identity_line() + " (config.yaml valid, one installation, assets == config.yaml sha256)" : why});
+        items.push_back({"package_identity", idok ? L_PASS : L_FAIL, idok ? identity_line() + " (config.yaml valid, one installation, assets == manifest.sha256)" : why});
       }
       struct statvfs vf;  // the run must be recordable: free space in the log directory
       if (statvfs(run_dir.c_str(), &vf) == 0) {
@@ -519,8 +519,6 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     for (auto& i : items) if (!i.pass()) n_fail_items++;
     ready_state_json = "{" + jbool("ready", n_fail_items == 0) + "," + jnum("n_fail", n_fail_items) + "," + jstr("package_id", PM_PACKAGE_ID) + "," + jnum("runner_pid", (double)getpid()) + "," + jbool("exceeds_legacy_caps", exceeds_legacy) + "," + jnum("run_s", run_s) + "," + jnum("authority", amax) + "," + jnum("max_run_s", site.max_run_s) + "," + jnum("max_authority", site.max_authority) + "," + jnum("legacy_max_run_s", LEGACY_MAX_RUN_S) + "," + jnum("legacy_max_authority", LEGACY_MAX_AUTHORITY) + "," + jnum("fsm", cf.second) + "," + jnum("rpc_code", cf.first) + "," + jnum("traffic_window_s", scan.window) + ",\"writers\":{" + (writers_dump.empty() ? "" : writers_dump.substr(0, writers_dump.size() - 1)) + "},\"admission\":" + items_json(items) +
                        ",\"state\":" + (st_ready ? "{\"q\":" + vec_json(st_ready->q) + ",\"dq\":" + vec_json(st_ready->dq) + ",\"tau_est\":" + vec_json(st_ready->tau) + "," + jnum("mode_machine", st_ready->mode_machine) + "}" : "null") + "}";
-    write_atomic(run_dir + "/ready.json", ready_state_json);
-    write_atomic(run_dir + "/admission.json", items_json(items));
     bool all = true;
     for (auto& i : items) { logf("[%s] %s: %s", level_name(i.level), i.name.c_str(), i.detail.c_str()); all = all && i.pass(); }
     if (!all) {
@@ -577,7 +575,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
         if (g_quit) return fail("signal", "SIGTERM/SIGINT (service stop) while waiting to take over");
         if (sess.remote_fired()) return fail("start_double_click", "remote START double-click while waiting to take over (operator cancel)");
         if (wf->hit.load()) return fail("remote_l2b", "remote L2+B (emergency chord) while waiting to take over: cancelled, nothing was sent (the factory controller reacts to L2+B itself)");
-        if (file_exists(estop_file)) return fail("estop_file", "e-stop latch file " + estop_file + " appeared while waiting to take over: cancelled, nothing was sent; the latch stays set until ./ack.sh");
+        if (file_exists(estop_file)) return fail("estop_file", "e-stop latch file " + estop_file + " appeared while waiting to take over: cancelled, nothing was sent; the latch stays set until ./start.sh --clear-estop");
         auto st = sess.state();
         const double age = st ? mono() - st->arrival : 1e9;
         if (!st || age > 0.25) return fail("lowstate_timeout", "no fresh rt/lowstate (age " + std::to_string(age) + " s > 0.25 s) while waiting to take over");

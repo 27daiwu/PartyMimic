@@ -14,7 +14,7 @@ enum class Fault {
   NONE, COMM_TIMEOUT, STATE_FROZEN, STATE_INVALID, JOINT_LIMIT, JOINT_SPEED, TORQUE_SUSTAINED, TILT, GYRO, CMD_INVALID, ESTOP, REMOTE_STOP,
   WATCHDOG, LOOP_OVERRUN, INFERENCE, NO_RESPONSE, SWITCH_FAILED, LOCK_LOST, FSM_CHANGED,
   UNSTABLE,     // tilt/gyro instability while still recoverable -> immediate WALKRUN (TILT = already fallen -> PASSIVE)
-  SIGNAL,       // SIGINT/SIGTERM (stop.sh, service stop): operator quit -> WALKRUN
+  SIGNAL,       // SIGINT/SIGTERM (start.sh --stop, service stop): operator quit -> WALKRUN
   REMOTE_DAMP   // remote L2+B held during the run: emergency PASSIVE channel
 };
 const char* fault_name(Fault f);

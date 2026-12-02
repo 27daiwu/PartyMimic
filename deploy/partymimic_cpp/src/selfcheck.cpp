@@ -71,7 +71,7 @@ int run_selfcheck(int argc, char** argv, const Paths& P0) {
   for (auto& w : site.warnings) rec("2.config", "WARN", w);
   std::string chords = "prepare " + P.cfg.prepare_text + "; ";
   for (auto& d : P.cfg.dances) chords += "trigger " + (d.enabled ? d.trigger_text : std::string("-")) + " -> " + d.name + (d.enabled ? "" : " (disabled)") + "; ";
-  rec("2.config", "PASS", fmt("config.yaml valid: %zu dance(s), %zu mode(s); every dance's onnx/params/motion == config.yaml sha256; one robot parameter set; keys: %sSTART x2 / L2+B fixed", P.cfg.dances.size(), P.cfg.modes.size(), chords.c_str()));
+  rec("2.config", "PASS", fmt("config.yaml valid: %zu dance(s), %zu mode(s); every dance's onnx/params/motion == assets/manifest.sha256; one robot parameter set; keys: %sSTART x2 / L2+B fixed", P.cfg.dances.size(), P.cfg.modes.size(), chords.c_str()));
   {  // 2.voice: exactly six whitelisted phrases, each short enough to be spoken in time; the Tts queue rules (non-blocking, de-duplication, emergency priority, bounded) are exercised with a fake speaker
     bool ok = tts_phrases().size() == 6;
     for (auto& ph : tts_phrases()) ok = ok && tts_char_count(ph) <= 12;

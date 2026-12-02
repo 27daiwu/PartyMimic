@@ -146,11 +146,7 @@ struct Audio::Impl {
     snprintf(b, sizeof b, "{\"t_mono\":%.6f,\"wall\":%.4f,\"kind\":\"%s\",\"src\":\"audio\"", mono(), wall(), kind.c_str());
     const std::string line = b + (fields.empty() ? std::string() : "," + fields) + "}\n";
     logf("[audio] %s %s", kind.c_str(), fields.c_str());
-    std::lock_guard<std::mutex> lk(evm);
-    std::vector<std::string> files;
-    if (!o.logs_dir.empty()) files.push_back(o.logs_dir + "/audio_events.jsonl");
-    if (!run_token.empty()) files.push_back(run_token + "/audio.jsonl");
-    for (auto& f : files) { FILE* fp = fopen(f.c_str(), "a"); if (fp) { fputs(line.c_str(), fp); fclose(fp); } }
+    std::lock_guard<std::mutex> lk(evm);   // ONE record: the structured event goes to the service timeline + the run's events.jsonl through the sink (no extra audio log files)
     if (o.event) o.event(kind, fields);
   }
   std::string marker() const { return o.logs_dir + "/audio_light.active"; }

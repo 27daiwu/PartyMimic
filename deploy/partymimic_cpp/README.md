@@ -5,34 +5,41 @@
 ## 1. 结构：一个固定模板，一个 config.yaml
 
 ```
-config.yaml            舞蹈 / 按键 / 模型路径 / 运行参数 / 测试模式（唯一的配置文件）
-assets/<舞蹈>/         policy.onnx  policy_params.txt  motion.bin（运行期加载，sha256 记录在 config.yaml）
+config.yaml            舞蹈 / 按键 / 音乐灯光 / 运行参数 / 测试模式（唯一的配置文件，也是打包模板）
+assets/<舞蹈>/         policy.onnx  policy_params.txt  motion.bin（运行期加载；sha256 在内部清单 assets/manifest.sha256，自动维护）
+audio/<舞蹈>.pcm       舞蹈音乐（16 kHz 单声道 16-bit；可选）
 src/ include/ CMakeLists.txt third_party/onnxruntime/      固定 C++ 框架（所有包完全相同，只编译一次：./build.sh）
-build.sh start.sh stop.sh ack.sh status.sh export_logs.sh   README.md EXIT_POLICY.md LOGGING.md SAFETY_AUDIT.md
+build.sh start.sh   （仅这两个脚本；运维全部是 start.sh 的参数）
 ```
 单一可执行文件 `build/partymimic`：`service` / `runner` / `guardian` / `release` / `selfcheck` / `check` / `cfg` / `logtool`。
 
-### config.yaml（严格解析：未知键、sha256 不符、缺文件、按键冲突、YAML 错误都会让服务**拒绝启动**并写明原因）
+### config.yaml（严格解析：未知键、模型文件被改动、缺文件、按键冲突、YAML 错误都会让服务**拒绝启动**并写明原因；`audio:` 写错只给警告，舞蹈照跑）
 ```yaml
-framework: V2.3.0              # 必须等于可执行文件版本
+framework: V2.6.2              # 必须等于可执行文件版本
 package: my_package
 keys:
-  go: L1+A                     # 执行当前已加载的舞蹈（所有舞蹈相同）
-dances:                        # 第一项 = 默认舞蹈（服务启动即预热其 runner）
+  prepare: F1+F3               # 进入舞蹈选择；再按某个舞蹈自己的组合键
+audio:                         # 灯光：跳舞期间粉红 RGB(255,105,180)，整个舞蹈期间持续刷新；结束/异常退出后恢复 idle_color
+  light: true
+  idle_color: [0, 0, 255]
+  light_refresh_s: 1.0
+dances:                        # 第一项 = 默认舞蹈（服务启动即预热其 runner）；模型默认在 assets/<name>/，哈希在 assets/manifest.sha256
   - name: shuo_ai_ni
-    load: F1+F3                # 加载 + 实时检查该舞蹈的按键；之后持续 READY（无超时）直到 go
-    run_s: 7.1                 # 舞蹈窗口（动作时长向上取 0.1 s；<= runtime.max_run_s <= 60）
-    onnx: assets/shuo_ai_ni/policy.onnx
-    params: assets/shuo_ai_ni/policy_params.txt
-    motion: assets/shuo_ai_ni/motion.bin
-    sha256: {…}                # 块映射：onnx / params / motion，各 64 位小写十六进制
+    trigger: L1+A              # 该舞蹈的启动键（先 F1+F3）
+    run_s: 18.2                # 舞蹈窗口（动作时长向上取 0.1 s；<= runtime.max_run_s <= 60）
+    audio:                     # 每个舞蹈独立；没有这块 = 不放音乐
+      music: true              # 音乐开关
+      pcm: shuo_ai_ni.pcm      # audio/ 内的文件名（16 kHz 单声道 16-bit 小端 .pcm，或同格式 .wav）
+      offset_s: 0.0            # 同步偏移：音乐在舞蹈开始 + offset_s 时开始（负数提前，只能在前导 1 s 内）
+      volume: 60               # 0~100，对音乐采样做软件增益，不改机器人系统音量（默认 60）
   - name: kun
-    load: F1+X                 # 第二个舞蹈：自己的加载键；执行键仍是 L1+A
-    …
+    trigger: L1+X
+    experimental: true         # 仅作标注
+    run_s: 36.9
 modes: [...]                   # check | hold | exit | clip2 | clip4 | dance（run_s: dance = 该舞蹈自己的窗口）
-runtime: {...}                 # 原 site.conf 的全部键（同名、同范围检查、同默认值）
+runtime: {...}                 # 运行参数（只保留生效的键，范围检查照旧）
 ```
-- **加舞蹈 = 放模型三件套 + 改 YAML，不用重新编译**：`./stop.sh && ./start.sh`。包由 `./pm package` / `./partymimic.sh bundle` 生成时已自动写好。
+- **加舞蹈 = 放模型三件套（+ 音乐）+ 改 YAML，不用重新编译**：`./start.sh --restart`。包由 `./pm package` / `./partymimic.sh pack` 生成时已自动写好；`assets/manifest.sha256` 不用手改（清单里没有的新舞蹈首次启动自动登记）。
 - 可用键：`R1 L1 START SELECT R2 L2 F1 F3 A B X Y UP RIGHT DOWN LEFT`；加载键 ≥ 2 个键，彼此及与 `go` 不得相同或互相包含，不得含 START，不得同时含 L2 与 B。
 - **固定、不可配置的保护**：双击 START = 交还 WalkRun；L2+B = 紧急 PASSIVE；e-stop 文件；guard / guardian / 失稳退出 / 88 N·m 限幅 / 前导冻结与末帧保持计时。
 - 同一 config.yaml 的所有舞蹈必须共用机器人级参数（kp / kd / 关节限位 / 力矩与速度上限）：guardian 用同一份参数托住机器人，不一致则拒绝启动。
@@ -40,7 +47,7 @@ runtime: {...}                 # 原 site.conf 的全部键（同名、同范围
 
 ## 2. 安装与现场操作（机器人先用原厂遥控器站稳在 WalkRun，FSM 802）
 ```bash
-unzip partymimic_cpp_*.zip && cd partymimic_cpp      # 解压到全新目录（旧版本先 ./stop.sh --stale）
+unzip partymimic_cpp_*.zip && cd partymimic_cpp      # 解压到全新目录（旧版本先 ./start.sh --stop）
 ./build.sh        # 一次性编译 + check + 离线自检（必须全 PASS，否则不要上机）；不需要网络，不连接机器人
 ./start.sh        # 默认完整舞蹈（dance 模式），直接武装，无菜单、无授权、无确认；其它：--mode check|hold|exit|clip2|clip4，./start.sh --list 列出舞蹈与模式
 ```
@@ -52,7 +59,7 @@ unzip partymimic_cpp_*.zip && cd partymimic_cpp      # 解压到全新目录（�
 | **双击 START** | 任何阶段中断；接管前什么都不发，接管后立即请求 WalkRun 并确认（行为不变） | “急停” |
 | **L2+B**（≥0.1 s） | 仅运行期：紧急 PASSIVE / 阻尼（独立通道，行为不变） | “阻尼模式” |
 | 故障 / 失稳 / 正常结束 / 恢复失败 / 版本不一致 / 残留进程 | 自动请求 WalkRun，FSM 确认后报告，服务经 SETTLE 自动回 IDLE（可重复执行） | **不说话**：结果、原因、恢复状态见 `service.log`、`run_report.json`、`field_summary.txt` |
-| `./stop.sh [--estop|--stale]` / `./status.sh` / `./ack.sh` | 停服务（运行中立即交还 WalkRun）/ 状态 / 仅清除操作员 `--estop` 闩锁 | |
+| `./start.sh --status / --stop / --restart / --estop / --clear-estop / --export-logs / --autostart [on\|off\|status]` | 状态 / 停服务（运行中立即交还 WalkRun，并清理残留旧进程）/ 重启 / 置位急停闩锁并停服务 / 清除闩锁 / 打包日志 / 开机自启动（用户级 systemd 服务 `partymimic`，`off` 移除） | |
 
 模式互相独立（任何顺序）：`check` 只读检查永不武装；`hold`/`exit` 冻结舞蹈第 0 帧；`clip2/clip4` 播前 2/4 s；`dance` 整段（前面补 1 s 冻结首帧，后面补 0.5 s 末帧保持，均不计入 `run_s`）。多个服务/残留进程：`./start.sh` 自动谨慎清理本框架的旧进程（控制锁被占用时绝不动，清不掉则拒绝启动）。
 
@@ -64,15 +71,15 @@ unzip partymimic_cpp_*.zip && cd partymimic_cpp      # 解压到全新目录（�
 - 独立线程：音频只在服务进程的两个工作线程里工作（一条只发 `PlayStream` 分块，一条发 `PlayStop / LedControl` 和读 PCM），公共接口只是加锁置标志（微秒级）；runner / guardian 控制环完全不碰音频。PCM 在服务启动时读入、校验、缩放并缓存在内存，按 0.5 s 分块、最多领先实时 2 s 推送（服务被杀时最多再响 2 s）。
 - 灯光：接管时灯带粉红 RGB(255,105,180)，并且在整个舞蹈期间每 `light_refresh_s`（默认 1 s）重发一次，不会中途熄灭（刷新只计数，不逐条写日志）；任何结束路径（正常结束、START×2、L2+B、故障、runner 崩溃、服务停止、runner 失效保护 + 3 s 的硬超时）都先 `PlayStop` 再恢复 `idle_color`（默认蓝）；服务被 `kill -9` 时留下 `logs/audio_light.active`，下次服务启动恢复灯色。`hold / exit` 等冻结参考的模式不是舞蹈：不放音乐、不亮粉灯。
 - 与语音：紧急语句（急停 / 阻尼模式）进入音频服务之前先停音乐（有界等待 0.5 s）；开始舞蹈的播报在接管前读完，音乐在接管后才开始（日志 `audio_music_start.tts_overlap` 记录是否仍有重叠）。同一次运行（以运行目录为键）只启动一次音乐，重复的 begin 被忽略；新运行开始时仍在放的上一次会先停掉。
-- 故障：文件缺失 / 格式错 / `PlayStream` 连续 3 次失败 / `LedControl` 失败 / 音频服务不可达，只写日志（`service.log`、`logs/audio_events.jsonl`、该次运行的 `events.jsonl` 中的 `audio_*` 事件），舞蹈、遥控逻辑、语音、WalkRun 恢复完全不受影响；`config.yaml` 的 audio 写错只产生 WARN，不会让服务拒绝启动；`./build/partymimic check` 与 `selfcheck` 列出每个舞蹈的音乐文件状态。`./start.sh --no-audio` 关闭整个模块。
+- 故障：文件缺失 / 格式错 / `PlayStream` 连续 3 次失败 / `LedControl` 失败 / 音频服务不可达，只写日志（`service.log`、该次运行的 `events.jsonl` 中的 `audio_*` 事件（运行外的音频事件在 `logs/service_events.jsonl`）），舞蹈、遥控逻辑、语音、WalkRun 恢复完全不受影响；`config.yaml` 的 audio 写错只产生 WARN，不会让服务拒绝启动；`./build/partymimic check` 与 `selfcheck` 列出每个舞蹈的音乐文件状态。`./start.sh --no-audio` 关闭整个模块。
 
 ## 3. 准入、停止条件、日志
 - 准入（加载时，FAIL 阻断 / WARN 只记日志）：lowstate 中断 · 状态越限 · 入场倾角 · 入场 FSM 不在 WalkRun 族 · 竞争控制器 · guardian 不在线 · 模型文件 sha256 ≠ config.yaml · 身份不一致 · 磁盘空间不足 …（详见 `EXIT_POLICY.md`、`SAFETY_AUDIT.md`）。**本程序不会替你切 FSM。**
-- 立刻停止整个测试并 `./export_logs.sh`：任一次结果不是预期（`WALKRUN_RECOVERY_FAILED`、`FALLEN_PASSIVE`、`EMERGENCY_PASSIVE`、`HANDBACK_UNCONFIRMED` …）、`anomaly_summary.txt` 为 FAIL、现场异响抖动过热 → **L2+B**，再 `./stop.sh --estop`；机器人未回到 WalkRun 时不要靠近，用遥控器阻尼/断电。
-- 每次运行 `logs/runs/<时间>/`（`logs/latest`）：`run_report.json`、`anomaly_summary.txt`、`trace.csv`、`obs.bin`、`state_stream.bin`、`manifest.json`（含该舞蹈的 sha256 与 config 期望值）…，详见 `LOGGING.md`。
+- 立刻停止整个测试并 `./start.sh --export-logs`：任一次结果不是预期（`WALKRUN_RECOVERY_FAILED`、`FALLEN_PASSIVE`、`EMERGENCY_PASSIVE`、`HANDBACK_UNCONFIRMED` …）、`anomaly_summary.txt` 为 FAIL、现场异响抖动过热 → **L2+B**，再 `./stop.sh --estop`；机器人未回到 WalkRun 时不要靠近，用遥控器阻尼/断电。
+- 每次运行 `logs/runs/<时间>/`（`logs/latest`）精简记录：`run_report.json`（结果、退出原因、准入明细、关键运控指标）、`field_summary.txt`（一页摘要）、`manifest.json`（版本 / 模型哈希 / config 哈希 / 运行参数）、`events.jsonl`（状态切换、异常原因、语音、音乐灯光；运行期服务事件并入）、`trace_compact.csv`（10 Hz 轨迹，故障 / 限位裁剪 / 新极值 tick 总是记录）、`safety_clips.csv`、`console.log`、`dance_t0.json`，故障时加 `fault_snapshot.json`（故障前 2 s 的 50 Hz）。`log_mode: full` 才保留 50 Hz `trace.csv` / `obs.bin` / `state_stream.bin`（逐 tick 回放 / Sim2Sim 初态）。服务级日志 `logs/service.log`、`service_events.jsonl`、`keys.log` 超过 4 MB 轮转；运行目录按 `log_keep_runs` / `log_max_mb` 轮转。
 ```bash
-./export_logs.sh [目录] [--light]        # 一键打包全部日志 + config.yaml
+./start.sh --export-logs [目录]        # 一键打包全部日志 + config.yaml
 build/partymimic logtool check logs/latest      # 完整性检查
 build/partymimic logtool replay logs/latest     # 逐 tick 回放 Policy（按 manifest 里的舞蹈选模型）
-build/partymimic check                          # config.yaml + 每个舞蹈的 sha256 + 无旧包残留文件
+build/partymimic check                          # config.yaml + 模型清单 assets/manifest.sha256 + 音乐文件 + 无旧包残留文件
 ```

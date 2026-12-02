@@ -247,7 +247,7 @@ bool spawn_child(Child& c, const std::vector<std::string>& args, const std::stri
   argv.push_back(nullptr);
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_addopen(&fa, 1, log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0664);
+  posix_spawn_file_actions_addopen(&fa, 1, log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0664);   // V2.6.2: a child's stdout file is overwritten on every spawn (standby.out used to grow with every run)
   posix_spawn_file_actions_adddup2(&fa, 1, 2);
   posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 29)
@@ -335,8 +335,8 @@ class Service {
     snprintf(b, sizeof b, "{\"t_mono\":%.6f,\"wall\":%.4f,\"kind\":\"%s\"", mono(), wall(), kind.c_str());
     std::string line = b + std::string(",\"src\":\"service\"") + (fields.empty() ? std::string() : "," + fields) + "}\n";
     // V2.6: ONE event stream per run - the service's events of a run go into that run's events.jsonl (next to the runner's); everything is also kept in logs/service_events.jsonl (service timeline)
-    for (const std::string& f : {P_.logs + "/service_events.jsonl", run_dir_.empty() || !run_active_ ? std::string() : run_dir_ + "/events.jsonl"}) {
-      if (f.empty()) continue;
+    // V2.6.2: written ONCE: into the active run's events.jsonl, or into logs/service_events.jsonl when no run is active (no duplicate copy of every event)
+    for (const std::string& f : {run_dir_.empty() || !run_active_ ? P_.logs + "/service_events.jsonl" : run_dir_ + "/events.jsonl"}) {
       FILE* fp = fopen(f.c_str(), "a");
       if (fp) { fputs(line.c_str(), fp); fclose(fp); }
     }
@@ -476,7 +476,7 @@ void Service::latch_identity(const std::string& why, bool say_it) {
   if (identity_fatal_.empty()) {
     identity_fatal_ = why;
     logf("CRITICAL: %s", why.c_str());
-    logf("The service refuses F1+F3 / L1+A from now on (nothing is taken over). Fix the installation (one package only), then ./stop.sh && ./start.sh.");
+    logf("The service refuses F1+F3 / L1+A from now on (nothing is taken over). Fix the installation (one package only), then ./start.sh --restart.");
     svc_event("identity_mismatch", jstr("why", why));
     (void)say_it;  // logged only (CRITICAL line above + service_events.jsonl identity_mismatch): version / identity problems are never spoken
   }
@@ -485,7 +485,7 @@ void Service::latch_identity(const std::string& why, bool say_it) {
 void Service::refresh_block() {
   std::string why;
   if (!identity_fatal_.empty()) why = identity_fatal_;
-  else if (binary_replaced_) { why = "VERSION MISMATCH: the executable / config.yaml on disk changed after this service started (an OLDER service over newer files, or config.yaml was edited): the identity differs from this service. Stop it (./stop.sh) and start the installed one"; }
+  else if (binary_replaced_) { why = "VERSION MISMATCH: the executable / config.yaml on disk changed after this service started (an OLDER service over newer files, or config.yaml was edited): the identity differs from this service. Stop it (./start.sh --stop) and start the installed one"; }
   else if (!conflict_why_.empty()) why = conflict_why_;
   m_->block_why = why;
 }
@@ -496,7 +496,7 @@ void Service::scan_environment(double now) {
   if (m_->state == St::RUNNING) return;
   std::string cw;
   std::vector<ProcInfo> v = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
-  if (!v.empty()) cw = "STALE / FOREIGN framework process(es) are running next to this service (two frameworks share the remote controller, the control lock and the guardian heartbeat):\n" + procs_text(v) + "  -> ./stop.sh --stale (cautious clean-up), or stop them by hand";
+  if (!v.empty()) cw = "STALE / FOREIGN framework process(es) are running next to this service (two frameworks share the remote controller, the control lock and the guardian heartbeat):\n" + procs_text(v) + "  -> ./start.sh --restart (cautious clean-up), or stop them by hand";
   if (cw != conflict_why_) {
     const bool appeared = conflict_why_.empty() && !cw.empty();
     conflict_why_ = cw;
@@ -520,7 +520,7 @@ std::string Service::precheck() {
   if (guardian_fatal_) return "guardian cannot start: " + guardian_why_;
   if (!guardian_ok()) return "guardian not alive: " + (guardian_why_.empty() ? std::string("it is restarted automatically; try again in a few seconds") : guardian_why_);
   if (lock_probe(DEFAULT_LOCK).held) return "the control lock is held by another process (another controller / an unfinished run)";
-  if (file_exists(DEFAULT_ESTOP)) return "the e-stop latch /tmp/partymimic_cpp_ESTOP exists (./ack.sh removes it)";
+  if (file_exists(DEFAULT_ESTOP)) return "the e-stop latch /tmp/partymimic_cpp_ESTOP exists (./start.sh --clear-estop removes it)";
   const double tilt = last_tilt_.load();
   if (!(tilt < site_.max_entry_tilt_rad)) return "attitude not normal: tilt " + std::to_string(tilt) + " rad >= " + std::to_string(site_.max_entry_tilt_rad) + " rad";
   return "";
@@ -912,7 +912,7 @@ void Service::reset_run_state() {
   runner_phase_.clear();
   pending_go_ = false; pending_go_t0_ = 0; m_->pre_go = false;
   pending_guardian_report_ = false; summary_logged_ = false;
-  if (escalation_latched_ && !runner_.alive()) {  // the latch the SERVICE wrote at an escalation is removed once the run has settled; an operator latch (./stop.sh --estop) is never touched
+  if (escalation_latched_ && !runner_.alive()) {  // the latch the SERVICE wrote at an escalation is removed once the run has settled; an operator latch (./start.sh --estop) is never touched
     std::string d;
     if (read_file(DEFAULT_ESTOP, d) && d.rfind("service escalation", 0) == 0) { ::unlink(DEFAULT_ESTOP); logf("e-stop latch written by the service escalation removed (run settled)"); }
     escalation_latched_ = false;
@@ -1060,7 +1060,7 @@ void Service::tick_children() {
       const std::string spkg = json_find_string(st, "pkg");
       if (!ph.empty() && ((spid != 0 && spid != (int)runner_.pid) || (!spkg.empty() && spkg != PM_PACKAGE_ID))) {
         if (foreign_status_pids_.insert(spid).second) {
-          logf("CRITICAL: runner_status.json is written by pid %d (package %s) but my runner is pid %d (package %s): IGNORED. Another framework instance is writing the same files (./stop.sh --stale)", spid, spkg.empty() ? "?" : spkg.c_str(), (int)runner_.pid, PM_PACKAGE_ID);
+          logf("CRITICAL: runner_status.json is written by pid %d (package %s) but my runner is pid %d (package %s): IGNORED. Another framework instance is writing the same files (./start.sh --restart)", spid, spkg.empty() ? "?" : spkg.c_str(), (int)runner_.pid, PM_PACKAGE_ID);
           svc_event("foreign_status", jnum("pid", spid) + "," + jstr("pkg", spkg) + "," + jstr("phase", ph));
         }
         ph.clear();
@@ -1175,18 +1175,23 @@ int Service::run() {
   for (const char* d : {"/runs", "/guardian"}) ::mkdir((P_.logs + d).c_str(), 0775);
   state_file_ = P_.logs + "/state.json"; status_file_ = P_.logs + "/runner_status.json"; go_file_ = P_.logs + "/GO"; trigger_file_ = P_.logs + "/TRIGGER"; announced_file_ = P_.logs + "/ANNOUNCED";
   int lockfd = ::open((P_.logs + "/service.lock").c_str(), O_RDWR | O_CREAT, 0664);
-  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { std::string who; read_file(P_.logs + "/service.pid", who); fprintf(stderr, "another partymimic service (pid %s) already holds %s/service.lock: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), P_.logs.c_str()); write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./stop.sh (or ./stop.sh --stale)"); return 2; }
+  if (lockfd < 0 || ::flock(lockfd, LOCK_EX | LOCK_NB) != 0) { std::string who; read_file(P_.logs + "/service.pid", who); fprintf(stderr, "another partymimic service (pid %s) already holds %s/service.lock: refusing to start a second one (./start.sh --stop)\n", who.empty() ? "?" : who.c_str(), P_.logs.c_str()); write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./start.sh --stop"); return 2; }
   // V1.8: ONE service per machine (real) / sim universe, locked in /tmp (a replaced logs/ directory used to make logs/service.lock useless: an old V1.6 service and the new one ran side by side)
   static int lock2 = -1;
   lock2 = ::open(service_lock_path(sim_).c_str(), O_RDWR | O_CREAT, 0666);
   if (lock2 < 0 || ::flock(lock2, LOCK_EX | LOCK_NB) != 0) {
     std::string who; read_file(service_lock_path(sim_), who);
-    fprintf(stderr, "another partymimic service (pid %s) already holds %s: refusing to start a second one (./stop.sh, or ./stop.sh --stale)\n", who.empty() ? "?" : who.c_str(), service_lock_path(sim_).c_str());
-    write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./stop.sh (or ./stop.sh --stale)");
+    fprintf(stderr, "another partymimic service (pid %s) already holds %s: refusing to start a second one (./start.sh --stop)\n", who.empty() ? "?" : who.c_str(), service_lock_path(sim_).c_str());
+    write_start("failed", "another partymimic service (pid " + (who.empty() ? std::string("?") : who) + ") already runs: ./start.sh --stop");
     return 2;
   }
   { char b[32]; int n = snprintf(b, sizeof b, "%d\n", (int)getpid()); if (::ftruncate(lock2, 0) == 0 && ::write(lock2, b, (size_t)n) < 0) {} }
   { char b[32]; snprintf(b, sizeof b, "%d", (int)getpid()); write_atomic(P_.logs + "/service.pid", b); }
+  for (const char* f : {"/service.log", "/service_events.jsonl", "/keys.log"}) {   // V2.6.2: bounded service-level logs (the run directories have their own rotation)
+    struct stat sb;
+    const std::string fp = P_.logs + f;
+    if (::stat(fp.c_str(), &sb) == 0 && sb.st_size > (4 << 20)) ::rename(fp.c_str(), (fp + ".1").c_str());
+  }
   log_set_file(P_.logs + "/service.log");
   log_set_tag("");
   {  // Identity gate: config.yaml valid, one installation, every dance's model files == config.yaml sha256. Mismatch = refuse to start (nothing is spawned, nothing is sent).
@@ -1208,8 +1213,8 @@ int Service::run() {
         st = conflicting_procs(scan_procs(), (int)getpid(), sim_, P_.logs);
       }
       if (!st.empty()) {
-        logf("REFUSED TO START: stale framework processes remain (listed above). Two frameworks on one robot share the remote controller, TRIGGER/GO files, the control lock and the guardian heartbeat. Stop them: ./stop.sh --stale");
-        fprintf(stderr, "service: stale partymimic processes are running:\n%s  -> ./stop.sh --stale (or ./start.sh, which does the cautious clean-up itself)\n", procs_text(st).c_str());
+        logf("REFUSED TO START: stale framework processes remain (listed above). Two frameworks on one robot share the remote controller, TRIGGER/GO files, the control lock and the guardian heartbeat. Stop them: ./start.sh --restart");
+        fprintf(stderr, "service: stale partymimic processes are running:\n%s  -> ./start.sh --restart (it does the cautious clean-up itself)\n", procs_text(st).c_str());
         write_start("failed", "stale partymimic processes are running (cleanup refused or incomplete): " + procs_text(st));
         return 2;
       }

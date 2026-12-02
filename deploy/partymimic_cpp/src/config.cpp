@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 
 #include "pm/remote.hpp"
@@ -160,7 +161,10 @@ Config Config::parse(const std::string& text, const std::string& label) {
     for (auto& kv : d.map) if (!dk.count(kv.first)) bad("unknown dance key '" + kv.first + "'" + (kv.first == "load" ? " (V2.6: `load` was renamed `trigger`; F1+F3 is `keys.prepare`)" : "") + at(kv.second));
     DanceCfg x;
     std::string rs;
-    scalar(d, "name", x.name, true); scalar(d, "run_s", rs, true); scalar(d, "onnx", x.onnx, true); scalar(d, "params", x.params, true); scalar(d, "motion", x.motion, true);
+    scalar(d, "name", x.name, true); scalar(d, "run_s", rs, true);
+    if (!c.err.empty()) continue;
+    x.onnx = "assets/" + x.name + "/policy.onnx"; x.params = "assets/" + x.name + "/policy_params.txt"; x.motion = "assets/" + x.name + "/motion.bin";   // default model paths (V2.6-AV): override with onnx / params / motion
+    scalar(d, "onnx", x.onnx, false); scalar(d, "params", x.params, false); scalar(d, "motion", x.motion, false);
     if (!c.err.empty()) continue;
     if (!valid_name(x.name)) { bad("bad dance name '" + x.name + "' (letters, digits, _ and -)" + at(d)); continue; }
     if (c.find(x.name)) { bad("duplicate dance '" + x.name + "'" + at(d)); continue; }
@@ -171,12 +175,13 @@ Config Config::parse(const std::string& text, const std::string& label) {
     { char* en = nullptr; x.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(x.run_s > 0 && x.run_s <= CFG_ABS_MAX_RUN_S)) { bad("dance " + x.name + ": run_s must be a number in (0, 60]" + at(d)); continue; } }
     for (const std::string* p : {&x.onnx, &x.params, &x.motion}) if (!valid_asset_path(*p)) { bad("dance " + x.name + ": path '" + *p + "' must be a relative path under assets/ (no '..')" + at(d)); break; }
     if (!c.err.empty()) continue;
-    const Yaml* sh = d.get("sha256");
-    if (!sh || sh->type != Yaml::Map) { bad("dance " + x.name + ": 'sha256' mapping (onnx, params, motion) is required" + at(d)); continue; }
-    for (auto& kv : sh->map) if (kv.first != "onnx" && kv.first != "params" && kv.first != "motion") bad("dance " + x.name + ": unknown sha256 key '" + kv.first + "'" + at(kv.second));
-    scalar(*sh, "onnx", x.sha_onnx, true); scalar(*sh, "params", x.sha_params, true); scalar(*sh, "motion", x.sha_motion, true);
-    if (!c.err.empty()) continue;
-    for (const std::string* h : {&x.sha_onnx, &x.sha_params, &x.sha_motion}) if (!is_sha(*h)) { bad("dance " + x.name + ": sha256 must be 64 lowercase hex characters" + at(*sh)); break; }
+    if (const Yaml* sh = d.get("sha256")) {   // optional explicit override; normally the hashes come from assets/manifest.sha256 (Config::load)
+      if (sh->type != Yaml::Map) { bad("dance " + x.name + ": 'sha256' must be a mapping (onnx, params, motion)" + at(*sh)); continue; }
+      for (auto& kv : sh->map) if (kv.first != "onnx" && kv.first != "params" && kv.first != "motion") bad("dance " + x.name + ": unknown sha256 key '" + kv.first + "'" + at(kv.second));
+      scalar(*sh, "onnx", x.sha_onnx, true); scalar(*sh, "params", x.sha_params, true); scalar(*sh, "motion", x.sha_motion, true);
+      if (!c.err.empty()) continue;
+      for (const std::string* h : {&x.sha_onnx, &x.sha_params, &x.sha_motion}) if (!is_sha(*h)) { bad("dance " + x.name + ": sha256 must be 64 lowercase hex characters" + at(*sh)); break; }
+    }
     if (const Yaml* au = d.get("audio")) parse_dance_audio(*au, x.name, x.audio, c.warnings);
     if (c.err.empty()) c.dances.push_back(x);
   }
@@ -203,10 +208,46 @@ Config Config::parse(const std::string& text, const std::string& label) {
   return c;
 }
 
-Config Config::load(const std::string& path) {
+// assets/manifest.sha256 (sha256sum format, "<hash>  <path relative to the package root>"): the INTERNAL model-integrity list. The package ships it filled; the user never edits it.
+// A dance whose files are not listed yet (a dance copied in later) is appended automatically the first time the package starts with it (trust on first use); a listed file whose hash changed is refused.
+Config Config::load(const std::string& path, const std::string& root_in) {
   std::string text;
   if (!read_file(path, text)) { Config c; c.path = path; c.err = "cannot read " + path; return c; }
-  return parse(text, path);
+  Config c = parse(text, path);
+  if (!c.ok()) return c;
+  std::string root = root_in;
+  if (root.empty()) { const size_t k = path.find_last_of('/'); root = k == std::string::npos ? "." : path.substr(0, k); }
+  const std::string mpath = root + "/assets/manifest.sha256";
+  std::map<std::string, std::string> man;
+  std::string mt;
+  if (read_file(mpath, mt)) {
+    size_t p = 0;
+    while (p < mt.size()) {
+      size_t e = mt.find('\n', p); if (e == std::string::npos) e = mt.size();
+      const std::string ln = mt.substr(p, e - p); p = e + 1;
+      if (ln.size() > 66 && is_sha(ln.substr(0, 64))) { size_t q = 64; while (q < ln.size() && (ln[q] == ' ' || ln[q] == '*')) q++; man[ln.substr(q)] = ln.substr(0, 64); }
+    }
+  }
+  bool added = false;
+  for (auto& d : c.dances) {
+    if (!d.enabled) continue;
+    struct { const std::string* rel; std::string* sha; } fs[] = {{&d.onnx, &d.sha_onnx}, {&d.params, &d.sha_params}, {&d.motion, &d.sha_motion}};
+    for (auto& f : fs) {
+      if (!f.sha->empty()) continue;
+      auto it = man.find(*f.rel);
+      if (it != man.end()) { *f.sha = it->second; continue; }
+      std::string h;
+      if (!sha256_file(root + "/" + *f.rel, h)) continue;   // missing file: the integrity check reports it
+      *f.sha = h; man[*f.rel] = h; added = true;
+      c.warnings.push_back("assets/manifest.sha256: " + *f.rel + " was not listed: added automatically");
+    }
+  }
+  if (added) {
+    std::string out;
+    for (auto& kv : man) out += kv.second + "  " + kv.first + "\n";
+    write_atomic(mpath, out);   // best effort (a read-only installation simply keeps the in-memory values)
+  }
+  return c;
 }
 
 }  // namespace pm

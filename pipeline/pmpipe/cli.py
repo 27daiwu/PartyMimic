@@ -474,7 +474,7 @@ def cmd_dance_entry(a):
         print("# NOTE:", n)
     print("# ---- append to the `dances:` list of config.yaml (before `modes:`) ----\n" + r["block"] + "# ---- commands ----\n" + "\n".join(r["commands"]))
     if r.get("applied"):
-        print(f"# APPLIED to {r['applied']} (assets/{r['name']}/ copied, YAML block appended): copy the package directory to the robot, then ./build/partymimic check && ./stop.sh && ./start.sh")
+        print(f"# APPLIED to {r['applied']} (assets/{r['name']}/ copied, YAML block appended): copy the package directory to the robot, then ./build/partymimic check && ./start.sh --restart")
 
 
 def cmd_pack_info(a):

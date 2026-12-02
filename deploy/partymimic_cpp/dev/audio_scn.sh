@@ -20,11 +20,9 @@ import sys, re
 p, music, off, vol, pcm = sys.argv[1:6]
 t = open(p).read()
 import re
-t = re.sub(r"    audio:\n(?:      [^\n]*\n)+", "", t, count=1)          # the shipped dance audio block (music: false) is replaced
-t = re.sub(r"(?m)^audio:\n(?:  [^\n]*\n)+", "", t, count=1)            # ... and the shipped top-level block
 blk = f"    audio:\n      music: {music}\n      pcm: {pcm}\n      offset_s: {off}\n      volume: {vol}\n"
-t = t.replace("    motion: assets/ssb/motion.bin\n", "    motion: assets/ssb/motion.bin\n" + blk, 1)
-t = t.replace("\nmodes:\n", "\naudio:\n  light: true\n  idle_color: [0, 0, 255]\n\nmodes:\n", 1)
+t, n = re.subn(r"    audio:\n(?:      [^\n]*\n)+", lambda m: blk, t, count=1)   # the dance's audio block of the shipped config.yaml (the top-level audio: block stays)
+assert n == 1, "config.yaml has no dance audio block"
 open(p, "w").write(t)
 PY
   echo "$C"
@@ -74,7 +72,7 @@ scn_audio_sync() {
   check "prediction error of dance_t0.json vs the executed dance start is small (< 25 ms: one control tick)" 'absle "$(ms '$PRED' '$ACT')" 25'
   check "the music stops AFTER it started and BEFORE the LED idle colour; PlayStop sent exactly for the run end (>=1)" 'S=$(av_last "AUDIO PlayStop"); [ -n "$S" ] && awk -v s="$S" -v f="'$F'" "BEGIN{exit !(s>f)}" && [ "$(av_n "AUDIO PlayStop")" -ge 1 ]'
   check "no PlayStream after the final PlayStop (nothing restarts the music)" 'S=$(av_last "AUDIO PlayStop"); L=$(av_last "AUDIO PlayStream"); awk -v s="$S" -v l="$L" "BEGIN{exit !(l<=s)}"'
-  check "no overlap with the go announcement: music started after the phrase's estimated end (audio_music_start tts_overlap=false)" 'jq -s -e "[.[]|select(.kind==\"audio_music_start\")][0].tts_overlap==false" "$LG/service_events.jsonl" >/dev/null'
+  check "no overlap with the go announcement: music started after the phrase's estimated end (audio_music_start tts_overlap=false)" 'jq -s -e "[.[]|select(.kind==\"audio_music_start\")][0].tts_overlap==false" "$(latest_report)/events.jsonl" >/dev/null'
   check "events: audio_run_begin -> audio_music_scheduled -> audio_music_start -> audio_stop -> audio_run_end in the run events.jsonl, with lag_ms/rpc_ms" 'R=$(latest_report); R=${R%/}; for k in audio_run_begin audio_music_scheduled audio_music_start audio_stop audio_run_end; do jq -s -e "[.[]|select(.kind==\"$k\")]|length==1" "$R/events.jsonl" >/dev/null || { echo missing $k; exit 1; }; done'
   check "marker file removed after the idle colour was restored" '[ ! -e "$LG/audio_light.active" ]'
   stop_env
@@ -120,7 +118,7 @@ scn_audio_exits() {
   RP=$(pgrep -f "partymimic runner --iface lo" | head -1); kill -9 "$RP"
   check "runner crash: PlayStop + idle colour within 1 s" 'sleep 1.0; [ "$(av_n "AUDIO PlayStop")" -ge 1 ] && av_ev "AUDIO LED" | tail -1 | grep -q "\"B\":255" && led_seq_ok'
   stop_env
-  echo "  -- (d) service SIGTERM during the dance (./stop.sh): music + colour first, then the runner hand-back"
+  echo "  -- (d) service SIGTERM during the dance (./start.sh --stop): music + colour first, then the runner hand-back"
   PM_ROOT="$C" start_env auexit_d -- --run-s 8.0 --ref-mode running
   trig 0.5; waitfor "$SD/sim_events.log" "AUDIO PlayStream" 30; sleep 1.0
   kill -TERM "$SVCPID"
@@ -184,7 +182,7 @@ scn_audio_repeat() {
   trig 0.5; waitfor "$LG/service.log" "RUN FINISHED rc=0" 60; waitfor "$LG/service.log" "SETTLED" 30; sleep 1.0
   S1=$(av_n "AUDIO PlayStream"); P1=$(av_n "AUDIO PlayStop")
   trig 0.5; waitn "$LG/service.log" "RUN FINISHED rc=0" 2 60; waitn "$LG/service.log" "SETTLED" 2 30; sleep 1.5
-  check "two runs: two music_start events, two audio_stop events (one start per run), run 2 used its own stream id" 'jq -s -e "([.[]|select(.kind==\"audio_music_start\")]|length)==2 and ([.[]|select(.kind==\"audio_stop\")]|length)==2 and ([.[]|select(.kind==\"audio_music_start\")|.stream]|unique|length)==2" "$LG/service_events.jsonl" >/dev/null'
+  check "two runs: two music_start events, two audio_stop events (one start per run), run 2 used its own stream id" 'cat "$LG"/runs/*/events.jsonl | jq -s -e "([.[]|select(.kind==\"audio_music_start\")]|length)==2 and ([.[]|select(.kind==\"audio_stop\")]|length)==2 and ([.[]|select(.kind==\"audio_music_start\")|.stream]|unique|length)==2" >/dev/null'
   check "LED: pink during each run, exactly one idle restore per run (2), idle last" '[ "$(led_idle_n)" = 2 ] && av_ev "AUDIO LED" | tail -1 | grep -q "B.:255"'
   check "the first run produced chunks only before its stop, the second run chunks only after the first stop" 'S=$(av_ev "AUDIO PlayStop" | head -1 | sed -n "s/.*mono=\([0-9.]*\).*/\1/p"); awk -v s="$S" "BEGIN{exit 0}"; [ "'$S1'" -ge 3 ] && [ "$(av_n "AUDIO PlayStream")" -gt "'$S1'" ]'
   stop_env

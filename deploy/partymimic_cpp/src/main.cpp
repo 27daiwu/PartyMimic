@@ -32,7 +32,7 @@ Paths Paths::resolve() {
   }
   p.config_yaml = getenv("PM_CONFIG") ? getenv("PM_CONFIG") : p.root + "/config.yaml";
   p.logs = getenv("PM_LOGS") ? getenv("PM_LOGS") : p.root + "/logs";
-  p.cfg = Config::load(p.config_yaml);
+  p.cfg = Config::load(p.config_yaml, p.root);
   return p;
 }
 
@@ -297,7 +297,7 @@ int run_check(int argc, char** argv, const Paths& p) {
   if (r.ok) {
     printf("  prepare: %s   (enters dance selection; nothing is loaded or armed)\n", p.cfg.prepare_text.c_str());
     for (auto& d : p.cfg.dances) {
-      if (d.enabled) printf("  dance %-16s trigger %-8s window %5.1f s  %s onnx/params/motion sha256 OK\n", d.name.c_str(), d.trigger_text.c_str(), d.run_s, d.experimental ? "[EXPERIMENTAL, enabled]" : "");
+      if (d.enabled) printf("  dance %-16s trigger %-8s window %5.1f s  %s model files OK (assets/manifest.sha256)\n", d.name.c_str(), d.trigger_text.c_str(), d.run_s, d.experimental ? "[EXPERIMENTAL, enabled]" : "");
       else printf("  dance %-16s trigger %-8s window %5.1f s  DISABLED (enabled: false: no trigger, not warmed, not verified)%s\n", d.name.c_str(), d.trigger_text.empty() ? "-" : d.trigger_text.c_str(), d.run_s, d.experimental ? " [EXPERIMENTAL]" : "");
     }
     {  // V2.6.1: dance music / LED strip status (information only: audio problems never fail `check`, never stop a dance)
@@ -316,7 +316,7 @@ int run_check(int argc, char** argv, const Paths& p) {
   return r.ok ? 0 : 2;
 }
 
-// read-only config.yaml queries for the shell scripts (start.sh / status.sh): the scripts never parse YAML themselves
+// read-only config.yaml queries for the shell scripts (start.sh): the scripts never parse YAML themselves
 int run_cfg(int argc, char** argv, const Paths& p) {
   if (!p.cfg.ok()) { fprintf(stderr, "%s\n", p.cfg.err.c_str()); return 2; }
   const std::string what = argc > 0 ? argv[0] : "";

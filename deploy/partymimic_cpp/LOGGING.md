@@ -17,7 +17,7 @@
 | `service_events.jsonl` | 服务侧：按键、状态机提示、每句语音（仅 6 句）、runner / 各舞蹈 standby 阶段 | 同步小文件 |
 | `run_report.json` | 结果、退出原因、故障、退出时序、哈希、接管前/接管瞬间状态、**timing / safety_clips / logging / timeline / anomaly** | 结束时 |
 | `anomaly_summary.{txt,json}` | 异常摘要（中文），`level` = OK/WARN/FAIL | 结束时 |
-| `ready.json` `admission.json` `console.log` `runner.out` | 准入明细、控制台 | |
+| `console.log` `dance_t0.json`（V2.6.2：准入明细并入 `run_report.json` 的 `admission`；不再写 `ready.json` / `admission.json` / `runner.out`；服务事件与音乐灯光事件只写一处，运行期并入 `events.jsonl`） | 控制台、音乐同步时刻 | |
 | `guardian_report.json` `guardian_takeover/` | runner 崩溃时 guardian 接管的结果与它自己的日志目录 | 服务补充 |
 
 guardian 接管时另写 `logs/guardian/takeover_<时间>/`（events、每个 HOLD/DAMP 帧、接管后 lowstate 流、report、anomaly_summary）。

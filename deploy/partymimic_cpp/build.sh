@@ -23,10 +23,10 @@ if [ "$ARCH" != aarch64 ] && [ -z "$ORT_ROOT" ]; then die "this package bundles 
 
 step 2 "installation: config.yaml + model files"
 [ -f config.yaml ] || die "config.yaml missing (the package ships it next to this script)"
-# every dance's model files must match the sha256 in config.yaml (the compiled binary re-checks this at every start; this early check catches a corrupted unzip)
+# the model files are verified against the internal list assets/manifest.sha256 by './build/partymimic check' below (a corrupted unzip is caught there)
 NMODEL=0; for f in assets/*/policy.onnx; do [ -f "$f" ] && NMODEL=$((NMODEL+1)); done
 [ "$NMODEL" -ge 1 ] || die "no assets/<dance>/policy.onnx found"
-echo "config.yaml present, $NMODEL dance model dir(s) under assets/ (sha256 verified by './build/partymimic check' after the build)"
+echo "config.yaml present, $NMODEL dance model dir(s) under assets/ (model integrity verified by './build/partymimic check' after the build)"
 
 step 3 "dependencies already on the robot"
 [ -d /usr/include/eigen3/Eigen ] || [ -d /usr/local/include/eigen3/Eigen ] || [ -d third_party/eigen3/Eigen ] || die "Eigen3 headers not found (sudo apt install -y libeigen3-dev; wbc_nx/remote_start uses /usr/include/eigen3 too)"
@@ -66,5 +66,5 @@ echo "all shared libraries resolved"
 build/partymimic check || die "the freshly built executable rejects this directory (config.yaml / model files, see above)"
 step 6 "self-check (offline: config, model hashes, timelines, ONNX inference + timing, LowCmd CRC; DDS/robot are NOT used)"
 if [ $CHECK -eq 1 ]; then build/partymimic selfcheck || die "SELFCHECK FAILED: do not run on the robot; send build.make.log and this output"; else echo "skipped (--skip-check)"; fi
-mkdir -p logs; chmod +x start.sh stop.sh ack.sh status.sh export_logs.sh build.sh 2>/dev/null || true
-echo; echo "BUILD OK (nothing was sent to any robot).  Next: ./start.sh   (nothing else: no authorisation, no confirmation; then the load chord of a dance (default F1+F3) -> READY -> L1+A.  Dances / modes: ./start.sh --list; logs: ./export_logs.sh)"
+mkdir -p logs; chmod +x start.sh build.sh 2>/dev/null || true
+echo; echo "BUILD OK (nothing was sent to any robot).  Next: ./start.sh   (nothing else: no authorisation, no confirmation; then the remote: F1+F3 -> the dance chord.  Keys / modes: ./start.sh --list; status / stop / logs: ./start.sh --help)"

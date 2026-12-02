@@ -13,7 +13,7 @@
 //       onnx: assets/shuo_ai_ni/policy.onnx
 //       params: assets/shuo_ai_ni/policy_params.txt
 //       motion: assets/shuo_ai_ni/motion.bin
-//       sha256: {onnx: ..., params: ..., motion: ...}  (block mapping; verified at service start and at every load)
+//       (model hashes: assets/manifest.sha256, internal, verified at service start and at every load; `sha256: {onnx, params, motion}` is still accepted as an explicit override)
 //       audio:                     (optional) per-dance music: music: true|false, pcm: <file in audio/>, offset_s: <sync offset>, volume: 0..100
 //   audio:                         (optional, top level) light: true|false, idle_color: [R, G, B] (LED strip pink while dancing, idle colour afterwards)
 //   modes: [...]                   test modes (check / hold / exit / clip2 / clip4 / dance); `run_s: dance` = the dance's own window
@@ -80,7 +80,7 @@ struct Config {
   const DanceCfg* first_enabled() const;
   int n_enabled() const;
   const ModeSpec* mode(const std::string& name) const;
-  static Config load(const std::string& path);
+  static Config load(const std::string& path, const std::string& root = "");   // fills the model hashes from assets/manifest.sha256 (internal list, completed automatically)
   static Config parse(const std::string& text, const std::string& path_label);   // tests
 };
 

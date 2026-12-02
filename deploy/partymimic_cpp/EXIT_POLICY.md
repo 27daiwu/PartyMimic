@@ -19,7 +19,7 @@ runner（`ControlSession`）、guardian（`take_over`）、`partymimic release` 
 | 触发 | 条件 | 请求模式 | 类别 | 备注 |
 |---|---|---|---|---|
 | 正常结束（动作窗口走完） | tilt ≤ 1.0 | **WALKRUN** | NORMAL | → `COMPLETED` |
-| 遥控双击 START / SIGINT·SIGTERM（stop.sh、service 停止） | tilt ≤ 1.0 | **WALKRUN** | OPERATOR | → `EXITED_WALKRUN`，语音“已退出” |
+| 遥控双击 START / SIGINT·SIGTERM（`start.sh --stop`、service 停止） | tilt ≤ 1.0 | **WALKRUN** | OPERATOR | → `EXITED_WALKRUN`，语音“已退出” |
 | Policy 异常：INFERENCE（含 NaN/非法输出 → CMD_INVALID）、LOOP_OVERRUN、WATCHDOG、NO_RESPONSE、CMD_INVALID、JOINT_SPEED、TORQUE_SUSTAINED、JOINT_LIMIT、GYRO、LOCK_LOST、FSM_CHANGED、SWITCH_FAILED… | tilt ≤ 1.0 且姿态可信 | **WALKRUN** | POLICY | 语音“异常已交还”（确认后） |
 | **失稳** `UNSTABLE`（见 §3） | tilt ≤ 1.0 | **WALKRUN（立即）** | UNSTABLE | 3 ms 线程检测 |
 | 倒地 `TILT`（tilt > 1.0 rad）/ 任何触发时 tilt > 1.0 | — | **PASSIVE** | FALLEN | → `FALLEN_PASSIVE`（不播报，记日志） |
@@ -131,7 +131,7 @@ service.log 在 RPC **之后**、按 `run_report.json` 的真实结果记录（V
 
 ## 7. 紧急通道
 
-* **ESTOP 文件**（`/tmp/partymimic_cpp_ESTOP`，`stop.sh --estop`）：runner 的 3 ms 线程与 `write()` 都检查 → PASSIVE。guardian 对它有 0.10 s 宽限（`--estop-grace-s`），runner 在宽限内已开始退出则 guardian 不介入。
+* **ESTOP 文件**（`/tmp/partymimic_cpp_ESTOP`，`start.sh --estop`）：runner 的 3 ms 线程与 `write()` 都检查 → PASSIVE。guardian 对它有 0.10 s 宽限（`--estop-grace-s`），runner 在宽限内已开始退出则 guardian 不介入。
 * **L2+B**（`DampCombo`，`remote.hpp`；字节 2=0x20、字节 3=0x02，即 `0x220`）：要求 L2、B 同时按下连续 ≥ `l2b_hold_s`（0.10 s）且 ≥2 个不同样本；**仅在接管后（ACQUIRE/NORMAL）生效**；接管开始时已经按住的键必须先松开再按才算（防止 L1+A 交接时误触）；额外按键不取消（急停不应被误触的另一根手指破坏）；F1+F3 / L1+A / 双击 START 的判定器互不影响。guardian 也监听它，作为 runner 不响应时的后备（有 `exit_phase` 闸门）。
 
 ## 8. runner 与 guardian 的协同
@@ -205,7 +205,7 @@ service.log 在 RPC **之后**、按 `run_report.json` 的真实结果记录（V
 ## P5.1：退出过程的完整记录（不改变任何退出规则）
 同一套 `ExitExecutor` 在 `events.jsonl` 里逐步留痕（runner 与 guardian 接管日志相同）：`EXIT_TRIGGER` → `exit_submit`（决策模式/类别/姿态）→ `exit_rpc_attempt` / `exit_rpc_result`（每次 RPC 的 mode、rc、耗时）→ `exit_frames_stopped`（FSM 离开用户 FSM，停止 HOLD 帧）→ `exit_fsm_matched` → `exit_stable_confirmed` / `exit_fsm_dropped_after_match` → `exit_escalate_passive` → `exit_result`；`run_report.json` 的 `exit_detail` 增加决策/RPC 发出/FSM 确认三个时刻的姿态（tilt、gyro_xy）与 `t_frames_stopped`；退出期每个 HOLD/DAMP 帧在 `exit_frames.csv`，退出前后的全速率 lowstate 在 `state_stream.bin`。离线用 `analysis/pm_analyze.py <run> exit` 得到时间线和交还瞬态。
 
-> **V1.6.1**：服务不再有 HOLD / `ack.sh` 确认：上表所有结果（含 11/13/12/5）都经 `SETTLE`（runner 退出 + 锁释放 + guardian 就绪；可恢复结果另需 WalkRun 确认与姿态安静）后自动回 `IDLE`；下一次 F1+F3 的实时准入负责拒绝不安全状态。退出策略本身（决策表、ExitExecutor、guardian）未改。
+> **V1.6.1**：服务不再有 HOLD / 确认（`start.sh --clear-estop` 仅清除操作员急停闩锁）：上表所有结果（含 11/13/12/5）都经 `SETTLE`（runner 退出 + 锁释放 + guardian 就绪；可恢复结果另需 WalkRun 确认与姿态安静）后自动回 `IDLE`；下一次 F1+F3 的实时准入负责拒绝不安全状态。退出策略本身（决策表、ExitExecutor、guardian）未改。
 
 ## V1.8（B 线）：与退出策略相关的部署加固（退出策略本身未改）
 * 退出相关进程只允许**一个** guardian（`/tmp/partymimic_cpp_guardian[_sim].lock`，第二个 guardian rc 3 退出）；`guardian_ok()` 只认 service 自己启动的 guardian（pid + 包 ID）；guardian 退出只删除**自己**的心跳文件。旧版本曾出现 V1.6 与 V1.6.1 两个 guardian 同时守同一把控制锁、runner 死亡时双写 `rt/user_lowcmd` 的风险。

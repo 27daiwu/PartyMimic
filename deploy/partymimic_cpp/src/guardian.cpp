@@ -380,7 +380,7 @@ int run_release(int argc, char** argv, const Paths& P0) {
   if (mode != "AUTO" && mode != "WALKRUN" && mode != "PASSIVE") { fprintf(stderr, "release: --exit-mode must be AUTO|WALKRUN|PASSIVE\n"); return 2; }
   { std::string why; if (!identity_gate(P, "", false, why)) { printf("REFUSED: %s\n", why.c_str()); return 2; } }  // V1.8: scripts/configs/executable of one package only
   LockInfo li = lock_probe(a.get("--lock-path", DEFAULT_LOCK));
-  if (li.held) { printf("REFUSED: a runner (pid %d) holds the control lock. Stop it first (./stop.sh).\n", li.pid); return 2; }
+  if (li.held) { printf("REFUSED: a runner (pid %d) holds the control lock. Stop it first (./start.sh --stop).\n", li.pid); return 2; }
   Ctx cx;
   cx.site = Site::from_config(P.cfg);
   if (!cx.site.err.empty()) { fprintf(stderr, "release: %s\n", cx.site.err.c_str()); return 2; }

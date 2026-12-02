@@ -78,7 +78,7 @@ SealReport check_seal(const Paths& p, bool include_assets, bool all_dances) {
       for (auto& f : fs) {
         std::string got;
         if (!sha256_file(p.root + "/" + *f.path, got)) bad("dance " + d.name + ": " + *f.path + " is missing");
-        else if (got != *f.want) bad("dance " + d.name + ": " + *f.path + " sha256 " + got.substr(0, 12) + " != config.yaml " + f.want->substr(0, 12) + " (edited or replaced model file)");
+        else if (got != *f.want) bad("dance " + d.name + ": " + *f.path + " sha256 " + got.substr(0, 12) + " != assets/manifest.sha256 " + f.want->substr(0, 12) + " (edited or replaced model file; if the replacement is intended, delete its line in assets/manifest.sha256)");
       }
     }
   }

@@ -39,7 +39,7 @@ CHORD_ORDER = ["L1+A", "L1+B", "L1+X", "L1+Y", "R1+A", "R1+B", "R1+X", "R1+Y", "
                "L1+UP", "L1+DOWN", "L1+LEFT", "L1+RIGHT", "R1+UP", "R1+DOWN", "R1+LEFT", "R1+RIGHT", "L2+UP", "L2+DOWN", "L2+LEFT", "L2+RIGHT", "R2+UP", "R2+DOWN", "R2+LEFT", "R2+RIGHT"]
 MAX_DANCES = 16
 SHIPPED_DOCS = ()   # V2.6: no tutorial documents in the package; operator documentation lives in the root README.md
-SCRIPTS = ("build.sh", "start.sh", "stop.sh", "ack.sh", "status.sh", "export_logs.sh")
+SCRIPTS = ("build.sh", "start.sh")   # V2.6.2: ONE operations entry (start.sh: --status --stop --restart --estop --clear-estop --export-logs) + the build script
 ceil1 = REG.ceil1
 
 
@@ -48,7 +48,7 @@ def framework_version(cpp: Path = CPP) -> str:
 
 
 def framework_files(cpp: Path = CPP) -> list[str]:
-    """Everything the fixed template ships (relative to deploy/partymimic_cpp). dev/, analysis/, build/, logs/, assets/, config.base.yaml are NOT part of it."""
+    """Everything the fixed template ships (relative to deploy/partymimic_cpp). dev/, analysis/, build/, logs/, assets/ and audio/ are NOT part of it (config.yaml is generated from deploy/partymimic_cpp/config.yaml: ONE config file, no separate template)."""
     out = [f"src/{p.name}" for p in sorted((cpp / "src").glob("*.cpp"))] + [str(p.relative_to(cpp)) for p in sorted((cpp / "include").rglob("*.hpp"))]
     out += ["CMakeLists.txt", *SCRIPTS, *SHIPPED_DOCS]
     ort = cpp / "third_party/onnxruntime"
@@ -64,11 +64,11 @@ def _cpp_const(name: str) -> float:
 
 
 def base_runtime_default(key: str) -> float:
-    return float(re.search(rf"^  {key}:\s+([0-9.]+)", (CPP / "config.base.yaml").read_text(), re.M).group(1))
+    return float(re.search(rf"^  {key}:\s+([0-9.]+)", (CPP / "config.yaml").read_text(), re.M).group(1))
 
 
 def run_caps(dur_s: float, site_overrides: dict | None = None) -> dict:
-    """Run-window caps for a dance of `dur_s` seconds (see config.base.yaml runtime.max_run_s): the `dance` mode window is the WHOLE dance rounded up to 0.1 s (the runner's own 1 s lead-in
+    """Run-window caps for a dance of `dur_s` seconds (see config.yaml runtime.max_run_s): the `dance` mode window is the WHOLE dance rounded up to 0.1 s (the runner's own 1 s lead-in
     is on top and not counted). A dance longer than the default cap (12 s) makes the package write an explicit, recorded runtime.max_run_s; longer than the compile-time ceiling (60 s) cannot be packaged."""
     need = ceil1(dur_s)
     ceiling, default = _cpp_const("ABS_MAX_RUN_S"), base_runtime_default("max_run_s")
@@ -85,7 +85,7 @@ def _set_runtime(text: str, key: str, value: str) -> str:
     if n:
         return new
     if not re.search(r"^runtime:\s*$", text, re.M):
-        die("config.base.yaml has no runtime section", 6)
+        die("config.yaml has no runtime section", 6)
     return re.sub(r"^runtime:\s*$", f"runtime:\n  {key}: {value}", text, count=1, flags=re.M)
 
 
@@ -151,7 +151,12 @@ def render_config(entries: list[dict], package: str, site_overrides: dict | None
     blocks = []
     for e in entries:
         blocks.append(dance_block(e, used[e["name"]], bool(e.get("enabled", True))))
-    t = (CPP / "config.base.yaml").read_text().replace("%FRAMEWORK%", framework_version()).replace("%PACKAGE%", package).replace("%DANCES%", "dances:\n" + "".join(blocks))
+    t = (CPP / "config.yaml").read_text()   # THE single config of the framework: the dev example doubles as the template; only framework / package / the dances list are replaced
+    t, n1 = re.subn(r"(?m)^framework:.*$", f"framework: {framework_version()}", t, count=1)
+    t, n2 = re.subn(r"(?m)^package:.*$", f"package: {package}", t, count=1)
+    t, n3 = re.subn(r"(?ms)^dances:\n.*?(?=^# 测试模式|^modes:)", lambda m: "dances:\n" + "".join(blocks) + "\n", t, count=1)
+    if not (n1 and n2 and n3):
+        die("deploy/partymimic_cpp/config.yaml: cannot find the `framework:` / `package:` lines or the `dances:` block followed by `# 测试模式` / `modes:` (the packager replaces exactly these)", 6)
     caps = run_caps(max(e["dance_s"] for e in entries), site_overrides)
     if caps["truncated"]:
         die(f"the longest dance is {caps['dance_seconds']:.1f} s: its window {caps['dance_window_s']:g} s exceeds the framework's compile-time ceiling ABS_MAX_RUN_S={caps['compile_time_ceiling_s']:g} s, so it would be cut. "
@@ -182,19 +187,19 @@ def template_rules(stage: Path, dcfg: dict) -> dict:
     if not dcfg.get("template"):
         die(f"deploy config {dcfg.get('name')} is a pre-V2.3 config (per-package compiled assets): use --deploy-cfg cpp_g1_v4 (the default)", 6)
     out = {}
-    gone = [f for f in ("authorize.sh", "config/authz.conf", "src/authz.cpp", "PACKAGE.SHA256", "PACKAGE_ID.json", "config/site.conf", "config/modes.conf", "include/pm/frozen.hpp",
+    gone = [f for f in ("ack.sh", "stop.sh", "status.sh", "export_logs.sh", "ADMISSION.json", "PACKAGE_INFO.md", "authorize.sh", "config/authz.conf", "src/authz.cpp", "PACKAGE.SHA256", "PACKAGE_ID.json", "config/site.conf", "config/modes.conf", "include/pm/frozen.hpp",
                         "include/pm/selfcheck_golden.hpp", "assets/policy.onnx", "assets/fk_chain.txt") if (stage / f).exists()]
     if gone:
         die("template package rule: files of the pre-V2.3 design are present: " + ", ".join(gone), 6)
     words = re.compile(r"I-ACCEPT|--phrase|--confirm-protection|--i-confirm-protection|authz|authorize\.sh|--revoke|--authorize")
-    hits = [f"{f}:{i}" for f in ("start.sh", "build.sh", "ack.sh", "stop.sh") for i, l in enumerate((stage / f).read_text().splitlines(), 1) if words.search(l)]
+    hits = [f"{f}:{i}" for f in ("start.sh", "build.sh") for i, l in enumerate((stage / f).read_text().splitlines(), 1) if words.search(l)]
     if hits:
         die("template package rule: authorisation / confirmation wording in the scripts: " + ", ".join(hits[:6]), 6)
-    for f in ("start.sh", "ack.sh"):
+    for f in ("start.sh",):
         prompts = start_sh_prompts((stage / f).read_text())
         if v.get("start_sh_no_prompt", True) and prompts:
             die(f"template package rule: {f} must not read any interactive input: " + "; ".join(prompts[:3]), 6)
-    out["scripts"] = "start.sh / ack.sh: no interactive read (the only `read` is the mode-table parser fed by `partymimic cfg modes`); no authorisation or confirmation wording"
+    out["scripts"] = "start.sh: no interactive read (stdin is never read); no authorisation or confirmation wording; the only other script is build.sh"
     if v.get("ready_no_timeout"):
         src = (stage / "src/runner.cpp").read_text() + (stage / "src/service.cpp").read_text()
         if re.search(r"READY_TIMEOUT|READY timed out|ready_timeout", src):
@@ -204,7 +209,7 @@ def template_rules(stage: Path, dcfg: dict) -> dict:
                    ("src/guardian.cpp", "guardian_lock_path"), ("src/service.cpp", "DEFAULT_ESTOP"), ("src/guard.cpp", "filter_command")):
         if pat not in (stage / f).read_text():
             die(f"template package rule: {f} does not contain `{pat}` (identity gate / residue clean-up / ready verdict / single guardian / e-stop / guard)", 6)
-    for f, pats in (("start.sh", ("cleanup-stale", "start_")), ("stop.sh", ("--stale", "procs")), ("build.sh", ("check",))):
+    for f, pats in (("start.sh", ("cleanup-stale", "start_", "--cleanup", "--clear-estop", "--export-logs")), ("build.sh", ("check",))):
         txt = (stage / f).read_text()
         for pat in pats:
             if pat not in txt:
@@ -440,7 +445,7 @@ def size_table(items) -> dict:
             continue
         k = g[_size_group(rel)]
         k[0] += 1; k[1] += raw; k[2] += zc
-        if rel.startswith("assets/"):
+        if rel.startswith("assets/") and rel.count("/") >= 2:   # assets/<dance>/<file>; assets/manifest.sha256 belongs to the fixed part
             d = per.setdefault(rel.split("/")[1], [0, 0, 0])
             d[0] += 1; d[1] += raw; d[2] += zc
     tot = [sum(v[i] for v in g.values()) for i in range(3)]
@@ -529,11 +534,23 @@ def check_pcm(path: Path) -> dict:
     return dict(seconds=n / 32000.0, bytes=n)
 
 
+MANIFEST = "assets/manifest.sha256"
+
+
+def manifest_lines(names_and_dirs) -> str:
+    """Internal model-integrity list of a package (sha256sum format, paths relative to the package root). Written by the packager, verified by the binary at every start / load; the user never edits it."""
+    out = []
+    for n, d in names_and_dirs:
+        for f in REG.FILES:
+            out.append(f"{sha256(Path(d) / f)}  assets/{n}/{f}\n")
+    return "".join(out)
+
+
 def dance_block(m: dict, chord: str, enabled: bool = True) -> str:
     n = m["name"]
     exp = "    experimental: true\n" if m.get("grade") not in (None, "formal") else ""
-    return (f"  - name: {n}\n    trigger: {chord}\n    enabled: {'true' if enabled else 'false'}\n{exp}    run_s: {m['window_s']:g}\n    onnx: assets/{n}/policy.onnx\n    params: assets/{n}/policy_params.txt\n    motion: assets/{n}/motion.bin\n"
-            f"    sha256:\n      onnx: {m['onnx_sha256']}\n      params: {m['params_sha256']}\n      motion: {m['motion_sha256']}\n" + audio_block(n, m.get("_music")))
+    return (f"  - name: {n}\n    trigger: {chord}\n{'' if enabled else '    enabled: false\n'}{exp}    run_s: {m['window_s']:g}\n" + audio_block(n, m.get("_music")))
+
 
 
 def dance_entry(name: str, load: str | None = None, config: Path | None = None, apply_dir: Path | None = None) -> dict:
@@ -564,7 +581,7 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
             die(f"dance window {need:g} s exceeds the compile-time ceiling {_cpp_const('ABS_MAX_RUN_S'):g} s: it would be truncated (refused)", 6)
         notes.append(f"runtime.max_run_s {mx:g} < window {need:g}: set `max_run_s: {need:g}` in the runtime section of config.yaml (<= 60)")
     if cfg and cfg.get("dances"):  # robot-level parameters must be shared by every dance of one config.yaml (one guardian parameter set)
-        d0 = cfg["dances"][0]["params"]
+        d0 = cfg["dances"][0].get("params") or f"assets/{cfg['dances'][0]['name']}/policy_params.txt"   # V2.6.2: the model paths default to assets/<name>/
         base = (cfgp.parent / d0)
         if base.is_file():
             def robot_lines(t):
@@ -577,7 +594,7 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
             f"scp -r {m['dir']}/policy.onnx {m['dir']}/policy_params.txt {m['dir']}/motion.bin   unitree@<robot-ip>:~/<package dir>/assets/{name}/      # create the directory first: ssh ... mkdir -p",
             "# 2) on the robot: append the block below to the `dances:` list of config.yaml (before the line `modes:`)" + (f", and set runtime.max_run_s to {need:g}" if notes else ""),
             *([f"#    (music) scp {m['_music']['src']}  unitree@<robot-ip>:~/<package dir>/audio/{m['_music']['file']}"] if m.get("_music") else []),
-            "# 3) on the robot: verify (no compile), then restart the service", "./build/partymimic check", "./stop.sh && ./start.sh"]
+            "# 3) on the robot: verify (no compile), then restart the service", "./build/partymimic check", "./start.sh --restart"]
     out = dict(name=name, load=load, block=blk, commands=cmds, notes=notes, window_s=float(m["window_s"]), grade=m.get("grade"), admitted=m.get("admitted"))
     if apply_dir:
         d = Path(apply_dir)
@@ -588,6 +605,9 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
         if m.get("_music"):
             (d / "audio").mkdir(exist_ok=True)
             shutil.copy2(m["_music"]["src"], d / "audio" / m["_music"]["file"])
+        mp = d / MANIFEST   # keep the internal integrity list complete (the binary would otherwise add the new files on their first start)
+        have = [l for l in (mp.read_text().splitlines(True) if mp.exists() else []) if f"assets/{name}/" not in l]
+        mp.write_text("".join(have) + manifest_lines([(name, dst)]))
         t = cfgp.read_text()
         i = re.search(r"^modes:\s*$", t, re.M)
         if not i:
@@ -601,34 +621,55 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
 
 
 def pack_info(zpath: Path) -> dict:
-    """What is inside a package zip (no extraction): grade, dances / chords / windows / model sha256, exact size table, per-file hash check of config.yaml vs the model files."""
+    """What is inside a package zip (no extraction): grade, dances / chords / windows / model sha256, exact size table, per-file hash check against assets/manifest.sha256 (V2.6.2; packages of
+    older versions carry the hashes in config.yaml instead), music files. Admission details live NEXT to the zip (<pkg>.admission.json), older packages carry ADMISSION.json inside."""
     zpath = Path(zpath)
+    side = zpath.with_name(zpath.name[:-4] + ".admission.json")
     with zipfile.ZipFile(zpath) as zf:
         names = set(zf.namelist())
         cfg = _yaml_cfg(zf.read("partymimic_cpp/config.yaml").decode())
-        adm = json.loads(zf.read("partymimic_cpp/ADMISSION.json")) if "partymimic_cpp/ADMISSION.json" in names else {}
-        exp = zf.read("partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt").decode() if "partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt" in names else None
-        bad = []
+        adm = json.loads(side.read_text()) if side.exists() else (json.loads(zf.read("partymimic_cpp/ADMISSION.json")) if "partymimic_cpp/ADMISSION.json" in names else {})
+        exp_old = zf.read("partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt").decode() if "partymimic_cpp/EXPERIMENTAL_NOT_A_RELEASE.txt" in names else None
+        man = {}
+        if "partymimic_cpp/" + MANIFEST in names:
+            for l in zf.read("partymimic_cpp/" + MANIFEST).decode().splitlines():
+                if len(l) > 66:
+                    man[l[66:].strip() if l[64:66] == "  " else l[65:].strip()] = l[:64]
+        bad, rows = [], []
         for d in cfg.get("dances", []):
-            for k, f in (("onnx", "onnx"), ("params", "params"), ("motion", "motion")):
-                p = "partymimic_cpp/" + d[f]
+            n = d["name"]
+            paths = {k: d.get(k) or f"assets/{n}/" + {"onnx": "policy.onnx", "params": "policy_params.txt", "motion": "motion.bin"}[k] for k in ("onnx", "params", "motion")}
+            for k, rel in paths.items():
+                p = "partymimic_cpp/" + rel
+                want = (d.get("sha256") or {}).get(k) or man.get(rel)
                 if p not in names:
-                    bad.append(f"{d['name']}: {d[f]} missing")
-                elif hashlib.sha256(zf.read(p)).hexdigest() != d["sha256"][k]:
-                    bad.append(f"{d['name']}: {d[f]} sha256 differs from config.yaml")
+                    bad.append(f"{n}: {rel} missing")
+                elif want is None:
+                    bad.append(f"{n}: {rel} is not listed in {MANIFEST}")
+                elif hashlib.sha256(zf.read(p)).hexdigest() != want:
+                    bad.append(f"{n}: {rel} sha256 differs from {MANIFEST if rel in man else 'config.yaml'}")
+            au = d.get("audio") or {}
+            if au.get("music"):
+                ap = "partymimic_cpp/audio/" + str(au.get("pcm", f"{n}.pcm"))
+                if ap not in names:
+                    bad.append(f"{n}: music file audio/{au.get('pcm', n + '.pcm')} missing (the dance would run without music)")
+            rows.append(dict(name=n, trigger=d.get("trigger"), enabled=d.get("enabled", True), experimental=bool(d.get("experimental")), window_s=d["run_s"], onnx_sha256=man.get(paths["onnx"]) or (d.get("sha256") or {}).get("onnx", "?"),
+                             music=bool(au.get("music")), music_file=au.get("pcm") if au.get("music") else None, music_offset_s=au.get("offset_s", 0.0) if au.get("music") else None, music_volume=au.get("volume", 60) if au.get("music") else None))
         unadm = "partymimic_cpp/UNADMITTED_DO_NOT_DEPLOY.txt" in names
-    return dict(zip=str(zpath), sha256=sha256(zpath), bytes=zpath.stat().st_size, package=cfg.get("package"), framework=cfg.get("framework"), grade=("UNADMITTED" if unadm else ("EXPERIMENTAL" if exp else "FORMAL")),
-                experimental_reasons=exp, dances=[dict(name=d["name"], trigger=d.get("trigger"), enabled=d.get("enabled", True), experimental=bool(d.get("experimental")), window_s=d["run_s"], onnx_sha256=d["sha256"]["onnx"]) for d in cfg.get("dances", [])], prepare=(cfg.get("keys") or {}).get("prepare"),
-                max_run_s=(cfg.get("runtime") or {}).get("max_run_s"), problems=bad, size=zip_size_table(zpath), built=adm.get("built"))
+    experimental = bool(exp_old) or any(r["experimental"] and r["enabled"] for r in rows) or adm.get("package_grade") == "experimental"
+    reasons = exp_old or ("; ".join(adm.get("grade_reasons") or []) or None)
+    return dict(zip=str(zpath), sha256=sha256(zpath), bytes=zpath.stat().st_size, package=cfg.get("package"), framework=cfg.get("framework"), grade=("UNADMITTED" if unadm else ("EXPERIMENTAL" if experimental else "FORMAL")),
+                experimental_reasons=reasons, dances=rows, prepare=(cfg.get("keys") or {}).get("prepare"), max_run_s=(cfg.get("runtime") or {}).get("max_run_s"), problems=bad, size=zip_size_table(zpath), built=adm.get("built"),
+                audio=cfg.get("audio") or {})
 
 
 def pack_info_text(i: dict) -> str:
     L = [f"package   : {i['package']}  (framework {i['framework']})  grade {i['grade']}", f"zip       : {i['zip']}", f"            {i['bytes'] / 1e6:.2f} MB  sha256 {i['sha256']}",
          f"prepare   : {i['prepare']}   runtime.max_run_s {i['max_run_s']}", "dances    :"]
-    L += [f"  {d['name']:<22s} trigger {str(d['trigger']):<8s} window {d['window_s']} s  {'enabled ' if d['enabled'] else 'DISABLED'}{' EXPERIMENTAL' if d['experimental'] else ''}  onnx sha256 {d['onnx_sha256'][:12]}…" for d in i["dances"]]
+    L += [f"  {d['name']:<22s} trigger {str(d['trigger']):<8s} window {d['window_s']} s  {'enabled ' if d['enabled'] else 'DISABLED'}{' EXPERIMENTAL' if d['experimental'] else ''}  onnx sha256 {d['onnx_sha256'][:12]}…" + (f"  music {d['music_file']} offset {d['music_offset_s']:+g}s vol {d['music_volume']}" if d.get("music") else "  music off") for d in i["dances"]]
     if i["experimental_reasons"]:
         L.append("EXPERIMENTAL: " + i["experimental_reasons"].splitlines()[0])
-    L.append("integrity : " + ("config.yaml sha256 == every model file: OK" if not i["problems"] else "PROBLEMS: " + "; ".join(i["problems"])))
+    L.append("integrity : " + ("assets/manifest.sha256 == every model file, music files present: OK" if not i["problems"] else "PROBLEMS: " + "; ".join(i["problems"])))
     L += ["", size_md(i["size"])]
     return "\n".join(L)
 
@@ -646,7 +687,7 @@ def voice_md() -> list[str]:
 
 
 def _notes(entries: list[dict], cfginfo: dict, dcfg: dict, rep: dict, grade: str, why: list[str], admitted: bool, rules: dict, pname: str = "<package>", size: dict | None = None) -> str:
-    """The ONLY generated document of a package: a short status page (grade, dances, chords, sizes). Operator documentation = the root README.md of the repository."""
+    """The generated status page of a package (grade, dances, chords, music, sizes), written NEXT to the zip as <pkg>.info.md (V2.6.2: nothing of it is shipped inside). Operator documentation = the root README.md."""
     chords = cfginfo["chords"]
     rows = "\n".join(f"| `{e['name']}` | `{chords[e['name']]}` | {'启用' if e.get('enabled', True) else '禁用'} | {e['dance_s']:.2f} s（窗口 {e['window_s']:g} s） | {e['grade']} | {'PASS' if e.get('admitted') else '**未准入**'} | `{e['onnx_sha256'][:12]}…` |" for e in entries)
     par = rep.get("python_replica_vs_cpp_max_abs") or {}
@@ -680,16 +721,22 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
         d.mkdir(parents=True)
         for f in REG.FILES:
             shutil.copy2(Path(e["dir"]) / f, d / f)
-    (stage / "audio").mkdir(exist_ok=True)
-    (stage / "audio" / ".keep").write_text("")   # V2.6.1: dance music (PCM) of the package; per-dance settings: config.yaml dances[].audio
+    (stage / "audio").mkdir(exist_ok=True)   # dance music (PCM) of the package; per-dance settings: config.yaml dances[].audio (a dance without music simply has `music: false`)
     audio_info = {}
     for e in entries:
         mu = e.get("_music")
         if mu:
             shutil.copy2(mu["src"], stage / "audio" / mu["file"])
             audio_info[e["name"]] = dict(file=mu["file"], offset_s=mu["offset_s"], volume=mu["volume"], sha256=sha256(stage / "audio" / mu["file"]), **check_pcm(stage / "audio" / mu["file"]))
+    if not audio_info:
+        (stage / "audio" / ".keep").write_text("")   # keeps the (empty) directory in the zip: drop <dance>.pcm here and set `music: true` in config.yaml
     cfg_text, cfginfo = render_config(entries, pname, dcfg.get("site_overrides"), chords=(extra or {}).get("chords"))
     (stage / "config.yaml").write_text(cfg_text)
+    (stage / MANIFEST).write_text(manifest_lines((e["name"], stage / "assets" / e["name"]) for e in entries))   # internal model-integrity list (verified by the binary at every start / load)
+    for e in entries:   # the library copy is the reference: what was copied must equal the registered hashes
+        for f, h in (("policy.onnx", "onnx_sha256"), ("policy_params.txt", "params_sha256"), ("motion.bin", "motion_sha256")):
+            if sha256(stage / "assets" / e["name"] / f) != e[h]:
+                die(f"package staging: assets/{e['name']}/{f} differs from the library hash {h}", 6)
     rules = template_rules(stage, dcfg)
     log("package staged", package=pname, dances=[e["name"] for e in entries], grade=grade, admitted=admitted)
     bc = dcfg.get("dev_build_check", True) if build_check is None else build_check
@@ -715,12 +762,11 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
     info.update(extra and {k: v for k, v in extra.items() if k != "chords"} or {})
     sz = stage_size_table(stage)
     info["size_table"] = sz
-    write_json(stage / "ADMISSION.json", info)
-    (stage / "PACKAGE_INFO.md").write_text(_notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules, pname, sz))
-    if not admitted:
+    # V2.6.2: the package itself stays minimal (no admission record / status page inside the zip). They are written NEXT to the zip: <pkg>.admission.json and <pkg>.info.md.
+    write_json(out_dir / f"{pname}.admission.json", info)
+    (out_dir / f"{pname}.info.md").write_text(_notes(entries, cfginfo, dcfg, rep, grade, list(grade_reasons), admitted, rules, pname, sz))
+    if not admitted:   # the only marker kept inside: an unadmitted package must never be mistaken for a deployable one
         (stage / "UNADMITTED_DO_NOT_DEPLOY.txt").write_text("Offline admission (Sim2Sim / ONNX parity / eval gate) did NOT pass. Do not put this package on a robot.\n")
-    if grade != "formal":
-        (stage / "EXPERIMENTAL_NOT_A_RELEASE.txt").write_text("EXPERIMENTAL package (not the validated default recipe): " + "; ".join(grade_reasons) + "\nNot a release package: do not use it on a robot without reviewing these deviations.\n")
     # zip (explicit file list; every entry with explicit unix mode)
     zpath = out_dir / f"{pname}.zip"
     files = sorted(p for p in stage.rglob("*") if p.is_file())

@@ -1,5 +1,6 @@
 """V2.3 tests: model registry, config.yaml rendering (chords, max_run_s override, sha256), template rules, bundle grading. CPU only; no robot, no GPU."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,9 +28,11 @@ class TestRender(unittest.TestCase):
         self.assertEqual(i["chords"], {"a": "L1+A", "b": "L1+B", "c": "L1+X"})
         t, i = P.render_config([_entry("a"), _entry("b", chord="L1+A")], "pk")
         self.assertEqual(i["chords"], {"a": "L1+B", "b": "L1+A"})   # an explicit chord is never handed out twice
-        self.assertIn("trigger: L1+B", t); self.assertIn("enabled: true", t); self.assertNotIn("load:", t)
+        self.assertIn("trigger: L1+B", t); self.assertNotRegex(t, r"(?m)^    enabled:"); self.assertNotIn("    load:", t)          # enabled: false is written only for disabled dances
+        self.assertNotRegex(t, r"(?m)^ +(sha256|onnx|params|motion):")                                              # model hashes live in assets/manifest.sha256, paths default to assets/<name>/
+        self.assertEqual(len(re.findall(r"(?m)^framework:", t)), 1); self.assertEqual(len(re.findall(r"(?m)^package:", t)), 1)
         self.assertIn("framework: " + P.framework_version(), t)
-        self.assertIn("onnx: " + "a" * 64, t)
+        self.assertNotIn("a" * 64, t)
         with self.assertRaises(SystemExit):
             P.render_config([_entry("a"), _entry("a")], "pk")        # duplicate names
         with self.assertRaises(SystemExit):
@@ -40,9 +43,9 @@ class TestRender(unittest.TestCase):
     def test_long_dance_writes_max_run_override_and_refuses_beyond_ceiling(self):
         from pmpipe import package as P
         t, i = P.render_config([_entry("a", 7.1)], "pk")
-        self.assertIsNone(i["caps"]["override"]); self.assertRegex(t, r"(?m)^  max_run_s: 12$")
+        self.assertIsNone(i["caps"]["override"]); self.assertRegex(t, r"(?m)^  max_run_s: 12\b")
         t, i = P.render_config([_entry("a", 7.1), _entry("b", 36.9)], "pk")
-        self.assertRegex(t, r"(?m)^  max_run_s: 36.9$"); self.assertEqual(i["caps"]["max_run_s"], 36.9)
+        self.assertRegex(t, r"(?m)^  max_run_s: 36.9\b"); self.assertEqual(i["caps"]["max_run_s"], 36.9)
         with self.assertRaises(SystemExit):
             P.render_config([_entry("a", 61.0)], "pk")                # would be cut: refused, never truncated
 
@@ -58,6 +61,7 @@ class TestRender(unittest.TestCase):
                 shutil.copytree(SSB, st / "assets" / n)
                 ents.append(dict(_entry(n, 7.1, d=st / "assets" / n), onnx_sha256=P.sha256(SSB / "policy.onnx"), params_sha256=P.sha256(SSB / "policy_params.txt"), motion_sha256=P.sha256(SSB / "motion.bin")))
             (st / "config.yaml").write_text(P.render_config(ents, "pk")[0])
+            (st / P.MANIFEST).write_text(P.manifest_lines((e["name"], st / "assets" / e["name"]) for e in ents))
             env = {**os.environ, **b["env"], "PM_ROOT": str(st), "PM_LOGS": str(Path(td) / "l")}
             r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -111,24 +115,26 @@ class TestRules(unittest.TestCase):
                 (st / f).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(P.CPP / f, st / f)
             (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0])
             self.assertIn("announce_wait_s", P.template_rules(st, dcfg))
-            for rel, text, why in (("start.sh", "\nread -r x\n", "interactive"), ("ack.sh", "\n# ok\nread -p 'sure?' a\n", "interactive"), ("build.sh", "\n./authorize.sh\n", "authorisation")):
+            for rel, text, why in (("start.sh", "\nread -r x\n", "interactive"), ("build.sh", "\n./authorize.sh\n", "authorisation")):
                 bak = (st / rel).read_text(); (st / rel).write_text(bak + text)
                 with self.assertRaises(SystemExit, msg=why):
                     P.template_rules(st, dcfg)
                 (st / rel).write_text(bak)
-            (st / "PACKAGE.SHA256").write_text("x")      # a pre-V2.3 file must not ship
-            with self.assertRaises(SystemExit):
-                P.template_rules(st, dcfg)
-            (st / "PACKAGE.SHA256").unlink()
+            for old in ("PACKAGE.SHA256", "stop.sh", "ack.sh", "status.sh", "export_logs.sh", "ADMISSION.json"):   # a pre-V2.3 file / an old script / a per-package record must not ship
+                (st / old).write_text("x")
+                with self.assertRaises(SystemExit, msg=old):
+                    P.template_rules(st, dcfg)
+                (st / old).unlink()
             (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 0.5", "announce_wait_s: 9"))
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
-        self.assertEqual(P.framework_version(), "V2.6.1")
+        self.assertEqual(P.framework_version(), "V2.6.2")
+        self.assertEqual(P.SCRIPTS, ("build.sh", "start.sh"))                              # ONE operations entry + the build script
         files = P.framework_files()
         for need in ("start.sh", "src/runner.cpp", "include/pm/guard.hpp", "include/pm/config.hpp", "src/yamlmini.cpp"):
             self.assertIn(need, files)
         self.assertFalse([f for f in files if f.startswith(("dev/", "analysis/", "assets/", "build/"))])
-        self.assertFalse([f for f in files if f.endswith(".md")])                    # V2.6: no tutorial documents in the package
+        self.assertFalse([f for f in files if f.endswith((".md", "config.base.yaml"))]); self.assertNotIn("config.yaml", files)                    # V2.6: no tutorial documents in the package
 
     def test_old_deploy_configs_are_refused(self):
         from pmpipe import package as P
@@ -298,7 +304,7 @@ class TestAudio(unittest.TestCase):
         from pmpipe import package as P
         t, _ = P.render_config([_entry("a")], "pk")
         self.assertIn("    audio:\n      music: false\n      pcm: a.pcm\n      offset_s: 0\n      volume: 60\n", t)
-        self.assertRegex(t, r"(?m)^audio:\n  light: true\n  idle_color: \[0, 0, 255\]")
+        self.assertRegex(t, r"(?m)^audio:\n  light: true +#.*\n  idle_color: \[0, 0, 255\]")
         e = dict(_entry("a"), _music=dict(src="x", file="a.wav", offset_s=-0.25, volume=80))
         t, _ = P.render_config([e], "pk")
         self.assertIn("music: true\n      pcm: a.wav\n      offset_s: -0.25\n      volume: 80\n", t)
@@ -340,6 +346,7 @@ class TestAudio(unittest.TestCase):
             st = Path(td) / "pk"; (st / "assets").mkdir(parents=True); (st / "audio").mkdir()
             shutil.copytree(SSB, st / "assets/a")
             self._pcm(st / "audio/a.pcm", 3.0)
+            (st / P.MANIFEST).write_text(P.manifest_lines([("a", st / "assets/a")]))
             e = dict(_entry("a", 7.1, d=st / "assets/a"), onnx_sha256=P.sha256(SSB / "policy.onnx"), params_sha256=P.sha256(SSB / "policy_params.txt"), motion_sha256=P.sha256(SSB / "motion.bin"),
                      _music=dict(src="x", file="a.pcm", offset_s=0.2, volume=90))
             (st / "config.yaml").write_text(P.render_config([e], "pk")[0])
