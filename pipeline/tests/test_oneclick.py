@@ -130,6 +130,12 @@ class TestOneclickRules(unittest.TestCase):
         self.assertTrue(cli.build_parser().parse_args(["run", "ssb", "--allow-qa-fail"]).allow_qa_fail)
         cli.build_parser().parse_args(["prepare", "d", "--source", "x.npz", "--use", "crop"])
         self.assertTrue((REPO / "partymimic.sh").stat().st_mode & 0o111)
+        # Regression: these files have no executable bit in Git; both must be
+        # launched through the venv interpreter rather than as OS executables.
+        import inspect
+        from pmpipe import post
+        self.assertIn("sh([PY, DEPLOY_ASSETS", inspect.getsource(post.export_model))
+        self.assertIn("sh([PY, SIM2SIM_BENCH", inspect.getsource(post.sim2sim))
 
 
 if __name__ == "__main__":
