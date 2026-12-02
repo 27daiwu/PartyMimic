@@ -80,6 +80,17 @@ class TestOneclickRules(unittest.TestCase):
         self.assertEqual(O.resolve_run_id(self._a(init_from="x.pt"), t), ("exp_init", True))
         self.assertEqual(O.resolve_run_id(self._a(no_gate=True), t), ("exp_nogate", True))
         self.assertEqual(O.resolve_run_id(self._a(run_id="mine", iters=5), t), ("mine", True))
+        self.assertEqual(O.resolve_run_id(self._a(allow_qa_fail=True), t), ("exp_qa", True))
+
+    def test_long_training_override_is_duration_only(self):
+        from pmpipe.prepare import DURATION_CHECK, long_training_override
+        report = dict(verdict="FAIL", clip=dict(duration_s=220.02),
+                      checks={DURATION_CHECK: False, "finite": True, "fps_50": True, "ground_clearance_ok": True})
+        self.assertTrue(long_training_override(report, True))
+        self.assertFalse(long_training_override(report, False))
+        self.assertFalse(long_training_override(dict(report, clip=dict(duration_s=59.0)), True))
+        bad = dict(report, checks=dict(report["checks"], finite=False))
+        self.assertFalse(long_training_override(bad, True))
 
     def test_stage_selection(self):
         from pmpipe import oneclick as O
@@ -101,7 +112,7 @@ class TestOneclickRules(unittest.TestCase):
             return SimpleNamespace(id="robust_d_v1", manifest=lambda: man, iteration=lambda: m.pop("it", cfg["iterations"]), meta=m, done=lambda n: gate and n == "gate_pass")
         self.assertEqual(P.grade_package(run(), dcfg), ("formal", []))
         for r, why in ((run(it=6000), "iterations"), (run(man=dict(smoke=True)), "smoke"), (run(man=dict(train_cfg="other")), "train config"), (run(man=dict(gpu=dict(num_envs=512))), "num_envs"),
-                       (run(gate=False), "gate"), (run(init_from="x.pt"), "reused"), (run(clip={"label": "c"}), "reused")):
+                       (run(gate=False), "gate"), (run(init_from="x.pt"), "reused"), (run(clip={"label": "c"}), "reused"), (run(man=dict(allow_qa_fail=True)), "QA")):
             g, reasons = P.grade_package(r, dcfg)
             self.assertEqual(g, "experimental", why); self.assertTrue(any(why in x for x in reasons), (why, reasons))
         self.assertEqual(P.grade_package(run(), dcfg, force_experimental=True)[0], "experimental")
@@ -113,6 +124,10 @@ class TestOneclickRules(unittest.TestCase):
         a = p.parse_args(["run", "kun", "--iters", "100", "--from", "select", "--experimental"])
         self.assertEqual((a.iters, a.from_stage, a.experimental), (100, "select", True))
         cli.build_parser().parse_args(["run", "d", "--stop-after", "eval", "--experimental"])
+        a = O.build_parser().parse_args(["run", "ssb", "--allow-qa-fail", "--eval-cfg", "staged_40k_v1"])
+        self.assertTrue(a.allow_qa_fail)
+        self.assertEqual(a.eval_cfg, "staged_40k_v1")
+        self.assertTrue(cli.build_parser().parse_args(["run", "ssb", "--allow-qa-fail"]).allow_qa_fail)
         cli.build_parser().parse_args(["prepare", "d", "--source", "x.npz", "--use", "crop"])
         self.assertTrue((REPO / "partymimic.sh").stat().st_mode & 0o111)
 

@@ -953,6 +953,8 @@ def grade_package(run: Run, dcfg: dict, force_experimental: bool = False) -> tup
         why.append("requested with --experimental")
     if m.get("smoke") or run.id == "smoke":
         why.append("smoke run (100 iterations)")
+    if m.get("allow_qa_fail"):
+        why.append("kinematic QA failure was explicitly allowed for experimental training")
     if m.get("train_cfg") != FORMAL_TRAIN_CFG:
         why.append(f"train config is '{m.get('train_cfg')}', not the validated {FORMAL_TRAIN_CFG}")
     else:

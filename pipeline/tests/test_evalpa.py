@@ -297,6 +297,27 @@ class TestGate(unittest.TestCase):
         self.assertEqual(c.gate_cap_iterations(45.4, dyn=True), 16000)
         self.assertGreaterEqual(c.gate_cap_iterations(4.5, dyn=True), c.gate_cap_iterations(4.5))
 
+    def test_opt_in_exact_ladder_and_default_plan(self):
+        c = self.cli
+        cfg = dict(periodic=dict(every=2000), short_gate=dict(iters=2000, points=[2000, 6000, 20000, 40000], pass_only_at_end=True))
+        self.assertEqual(c.gate_observation_plan(cfg, 7.08, 40000), ([2000, 6000, 20000, 40000], 40000, 2000))
+        default = dict(periodic=dict(every=2000), short_gate=dict(iters=2000))
+        self.assertEqual(c.gate_observation_plan(default, 36.9, 40000), ([2000, 4000, 6000], 6000, 2000))
+        with self.assertRaises(SystemExit):
+            c.gate_observation_plan(cfg, 7.08, 20000)
+
+    def test_opt_in_ladder_holds_intermediate_pass_only(self):
+        c = self.cli
+        cfg = dict(short_gate=dict(iters=2000, points=[2000, 6000, 20000, 40000], pass_only_at_end=True))
+        points = cfg["short_gate"]["points"]
+        for it in points[:-1]:
+            verdict, why = c.gate_ladder_verdict("PASS", ["all"], it, points, cfg)
+            self.assertEqual(verdict, "CONTINUE")
+            self.assertIn(str(points[points.index(it) + 1]), why[0])
+        self.assertEqual(c.gate_ladder_verdict("PASS", ["all"], 40000, points, cfg)[0], "PASS")
+        self.assertEqual(c.gate_ladder_verdict("FAIL", ["bad"], 6000, points, cfg)[0], "FAIL")
+        self.assertEqual(c.gate_ladder_verdict("PASS", ["all"], 2000, [2000, 4000], dict(short_gate=dict()))[0], "PASS")
+
     def test_phase_progress_sees_flight_improvement_when_survival_is_stuck(self):
         """E: TYT's alive fraction 0.503 / 0.528 / 0.5286 while the apex rose; the V2.2 progress rule only saw the error."""
         c = self.cli

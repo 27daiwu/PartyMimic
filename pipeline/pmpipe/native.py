@@ -128,9 +128,10 @@ def unpad(z: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- import
-def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = False, log=None) -> dict:
-    """Adopt the native NPZ(s) of `spec` as the dance's motion files + kinematic QA. Idempotent: unchanged inputs (sha256) are not touched again."""
-    from .prepare import make_padded, qa
+def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = False, log=None, allow_long: bool = False) -> dict:
+    """Adopt the native NPZ(s) of `spec` as the dance's motion files + kinematic QA. Idempotent: unchanged inputs (sha256) are not touched again.
+    allow_long only permits a >60 s, otherwise-valid reference to continue to training; the FAIL QA verdict and deployment refusal remain."""
+    from .prepare import make_padded, qa, long_training_override
     log = log or Logger(dance.dir / "logs" / "prepare.log")
     sel = discover(spec, dance.name, use)
     npz, padded = sel["npz"], sel["padded"]
@@ -161,6 +162,13 @@ def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = Fals
     prev = read_json(dance.metrics / "prepare.json")
     if (prev and not force and prev.get("origin") == "native" and prev.get("input_npz_sha256") == sha_in and prev.get("input_padded_sha256") == sha_pad_in
             and prev.get("variant") == sel["variant"] and dance.npz.exists() and dance.padded_npz.exists() and sha256(dance.npz) == prev.get("npz_sha256")):
+        if allow_long:
+            current_qa = read_json(dance.metrics / "qa_kinematic.json", {})
+            if long_training_override(current_qa, True):
+                current_qa["training_override"] = "duration_only: training only; frozen AV packaging still refused above 60 s"
+                write_json(dance.metrics / "qa_kinematic.json", current_qa)
+                prev = dict(prev, long_reference=True, training_override=current_qa["training_override"])
+                write_json(dance.metrics / "prepare.json", prev)
         log("import: up to date (native inputs unchanged)")
         return prev
     dance.npz.parent.mkdir(parents=True, exist_ok=True)
@@ -181,13 +189,17 @@ def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = Fals
     rep["input"] = dict(origin="native", variant=sel["variant"], found=sel["found"], steps=steps, cropped=sel["variant"] == "crop" or "crop_range" in unp,
                         crop_range=np.asarray(unp["crop_range"]).tolist() if "crop_range" in unp else None, resampled=False, retrimmed=False,
                         padded_twin_adopted=not problems, padded_problems=problems)
+    long_override = long_training_override(rep, allow_long)
+    if long_override:
+        rep["training_override"] = "duration_only: training only; frozen AV packaging still refused above 60 s"
     write_json(dance.metrics / "qa_kinematic.json", rep)
     meta = dict(time=now(), origin="native", source=str(npz or padded), variant=sel["variant"], source_sha256=sha_src, input_npz_sha256=sha_in, input_padded_sha256=sha_pad_in,
                 trim="native", trimmed=trimmed, npz=str(dance.npz), padded=str(dance.padded_npz), npz_sha256=sha_src, padded_sha256=sha256(dance.padded_npz),
-                qa_verdict=rep["verdict"], steps=steps, cropped=rep["input"]["cropped"], found=sel["found"])
+                qa_verdict=rep["verdict"], steps=steps, cropped=rep["input"]["cropped"], found=sel["found"],
+                long_reference=long_override, training_override=rep.get("training_override"))
     write_json(dance.metrics / "prepare.json", meta)
     (dance.metrics / "source_sha256.txt").write_text(f"{sha_src}  {npz or padded}\n")
-    log("import native", variant=sel["variant"], steps=steps, QA=rep["verdict"], frames=rep["clip"]["frames"], seconds=round(rep["clip"]["duration_s"], 2))
-    if rep["verdict"] == "FAIL":
+    log("import native", variant=sel["variant"], steps=steps, QA=rep["verdict"], frames=rep["clip"]["frames"], seconds=round(rep["clip"]["duration_s"], 2), long_training_override=long_override)
+    if rep["verdict"] == "FAIL" and not long_override:
         die(f"kinematic QA FAILED: {[k for k, v in rep['checks'].items() if not v]} (see {dance.metrics / 'qa_kinematic.json'})", 4)
     return meta

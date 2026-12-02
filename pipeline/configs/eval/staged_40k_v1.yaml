@@ -1,0 +1,40 @@
+# Opt-in overnight ladder: robust_d_v1 remains unchanged.  The trainer stops at
+# each listed point and applies the mature V2.2 adaptive gate.  Intermediate PASS
+# means "train the next planned stage", not early completion; only it40000 can
+# release the run to selection/export/Sim2Sim.  Numeric/collapse/no-progress FAIL
+# semantics are unchanged.  All evaluation, hard-selection and Sim2Sim budgets
+# are identical to balance_first_v1.
+name: staged_40k_v1
+periodic:
+  every: 2000
+  also: [500, 1000]
+  reps: 8
+  seed: 1234
+hard:
+  reps: 24
+  seed: 777
+  top_balance: 3
+  top_fidelity: 2
+  top_combined: 3
+selection:
+  eligible:
+    nominal_survival_min: 1.0
+    robust_survival_min: 0.90
+  primary: balance_first
+  balance_tolerance: 2.0
+short_gate:
+  iters: 2000
+  points: [2000, 6000, 20000, 40000]
+  pass_only_at_end: true
+sim2sim:
+  n: 14
+  real_poses: 10
+  sampled: 14
+  total: 24
+  conds: [nominal, delay5, delay10, delay15, delay20, fric0.6, fric1.2, kp0.8, kp0.85, kp1.15, kp1.2, push_f, push_b, push_l, noise]
+  gate:
+    nominal_success_min: 0.95
+    core_conds: [delay5, delay10, fric0.6, fric1.2, kp0.85, kp1.15, push_f, push_b]
+    core_success_min: 0.80
+    mean_success_min: 0.90
+  max_candidates: 3

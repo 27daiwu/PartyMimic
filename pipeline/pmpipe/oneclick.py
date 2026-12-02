@@ -52,7 +52,7 @@ def resolve_run_id(a, tcfg: dict) -> tuple[str, bool]:
     """(run id, deviates). A run that deviates from the validated default recipe never takes the default run's name, so a formal run of the same dance is never polluted."""
     iters = a.iters or tcfg["iterations"]
     pp = PPC.plan_from_args(a)  # V2.4: opt-in post-processed reference => EXPERIMENTAL run with its own name
-    dev = bool(pp is not None or a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"])
+    dev = bool(pp is not None or a.smoke or a.init_from or a.no_gate or getattr(a, "allow_qa_fail", False) or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"])
     if a.run_id:
         return a.run_id, dev
     if a.smoke:
@@ -61,7 +61,7 @@ def resolve_run_id(a, tcfg: dict) -> tuple[str, bool]:
         return tcfg["name"], False
     if pp is not None and not (a.smoke or a.init_from or a.no_gate or tcfg["name"] != FORMAL_TRAIN_CFG or iters != tcfg["iterations"] or a.num_envs and a.num_envs != tcfg["num_envs"]):
         return f"exp_{PPC.run_suffix(pp)}", True
-    parts = ["exp"] + ([PPC.run_suffix(pp)] if pp is not None else []) + ([] if tcfg["name"] == FORMAL_TRAIN_CFG else [tcfg["name"]]) + ([f"i{iters}"] if iters != tcfg["iterations"] else []) + (["init"] if a.init_from else []) + (["nogate"] if a.no_gate else []) + ([f"e{a.num_envs}"] if a.num_envs and a.num_envs != tcfg["num_envs"] else [])
+    parts = ["exp"] + ([PPC.run_suffix(pp)] if pp is not None else []) + ([] if tcfg["name"] == FORMAL_TRAIN_CFG else [tcfg["name"]]) + ([f"i{iters}"] if iters != tcfg["iterations"] else []) + (["init"] if a.init_from else []) + (["nogate"] if a.no_gate else []) + (["qa"] if getattr(a, "allow_qa_fail", False) else []) + ([f"e{a.num_envs}"] if a.num_envs and a.num_envs != tcfg["num_envs"] else [])
     return "_".join(parts), True
 
 
@@ -131,7 +131,7 @@ def run_stages(a):
     common = ["--run-id", rid]
     if "import" in stages:
         from .native import import_native
-        meta = import_native(d, a.input, use=a.use, force=a.force_import)
+        meta = import_native(d, a.input, use=a.use, force=a.force_import, allow_long=getattr(a, "allow_qa_fail", False))
         say(f"[partymimic] import: {meta['source']} ({meta.get('variant')}), QA {meta['qa_verdict']}; " + "; ".join(meta.get("steps") or []))
         st.set("import", variant=meta.get("variant"), qa=meta["qa_verdict"], steps=meta.get("steps"), npz_sha256=meta.get("npz_sha256"))
     elif not (d.npz.exists() and d.padded_npz.exists()):
@@ -145,8 +145,12 @@ def run_stages(a):
     if a.resume and not (d.index()["runs"].get(rid)):
         die(f"--resume: run '{rid}' of '{d.name}' does not exist")
     tr = [*common, "--train-cfg", tcfg["name"], "--deploy-cfg", FORMAL_DEPLOY_CFG]
+    if getattr(a, "eval_cfg", None):
+        tr += ["--eval-cfg", a.eval_cfg]
     if "train" in stages:
         args = ["run", d.name, *tr, "--foreground", "--stop-after", "eval", "--no-package"]
+        if getattr(a, "allow_qa_fail", False):
+            args.append("--allow-qa-fail")
         for flag, v in (("--iters", a.iters), ("--gpu", a.gpu if a.gpu != "auto" else None), ("--num-envs", a.num_envs)):
             if v is not None:
                 args += [flag, v]
@@ -248,7 +252,7 @@ def cmd_run(a):
     # detach: the (cheap, fail-fast) import runs here, everything else in tmux session pm1c-<name>-<run>
     if "import" in stages:
         from .native import import_native
-        meta = import_native(d, a.input, use=a.use, force=a.force_import)
+        meta = import_native(d, a.input, use=a.use, force=a.force_import, allow_long=getattr(a, "allow_qa_fail", False))
         say(f"[partymimic] import OK: {meta['source']}  ({meta.get('variant')}), QA {meta['qa_verdict']}")
         for s in meta.get("steps") or []:
             say("             -", s)
@@ -258,13 +262,15 @@ def cmd_run(a):
     for flag, v in (("--iters", a.iters), ("--gpu", a.gpu if a.gpu != "auto" else None), ("--num-envs", a.num_envs), ("--init-from", a.init_from)):
         if v is not None:
             argv += [flag, str(v)]
+    if getattr(a, "eval_cfg", None):
+        argv += ["--eval-cfg", a.eval_cfg]
     if a.postprocess is not None:
         argv += ["--postprocess", a.postprocess]
     if a.pp_steps:
         argv += ["--pp-steps", a.pp_steps]
     if (a.postprocess is not None or a.pp_steps) and a.pp_root_mode != "xyz":
         argv += ["--pp-root-mode", a.pp_root_mode]
-    for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent),
+    for flag, on in (("--no-gate", a.no_gate), ("--smoke", a.smoke), ("--resume", a.resume), ("--experimental", a.experimental), ("--allow-unadmitted", a.allow_unadmitted), ("--allow-concurrent", a.allow_concurrent), ("--allow-qa-fail", getattr(a, "allow_qa_fail", False)),
                      ("--quality", a.quality), ("--no-video", a.no_video), ("--no-validate", a.no_validate)):
         if on:
             argv.append(flag)
@@ -408,6 +414,7 @@ def build_parser():
         s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="有裁剪版时：auto=用裁剪版；raw=强制原始版")
         s.add_argument("--force-import", action="store_true", help="重新导入原生 NPZ（默认：输入未变则跳过）")
         s.add_argument("--train-cfg", default=FORMAL_TRAIN_CFG, help=f"训练配置（默认已验证的 {FORMAL_TRAIN_CFG}；其它 → 实验包）")
+        s.add_argument("--eval-cfg", default=None, help="评价/阶梯闸门配置（默认 balance_first_v1；随 run 冻结）")
         s.add_argument("--iters", type=int, default=None, help="总训练轮数（默认取配置 40000；其它值 → 实验包）")
         s.add_argument("--run-id", default=None, help="run 名（默认：正式配方=robust_d_v1；偏离默认的自动命名 exp_*，不污染正式 run）")
         s.add_argument("--resume", action="store_true", help="必须续训已有 run（不加时，已有 run 也会自动从 last.pt 续训）")
@@ -422,6 +429,7 @@ def build_parser():
         s.add_argument("--smoke", action="store_true", help="冒烟（100 轮，只验流程；实验包）")
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
         s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
+        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 的输入用于实验训练（记录 manifest；不改变准入/打包上限）")
         PPC.add_flags(s)  # V2.4: --postprocess [PROFILE] / --pp-steps / --pp-root-mode (opt-in, default OFF; EXPERIMENTAL run)
         s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--quality", action="store_true", help="report 阶段另外生成动作质量/四宫格回放报告（./pm quality；与 validate 的闭环有重叠，默认不做）"); s.add_argument("--no-quality", action="store_true", help=argparse.SUPPRESS); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
         s.set_defaults(fn=cmd_run)

@@ -13,6 +13,7 @@ import numpy as np
 from .core import DATASETS, Dance, Logger, die, now, read_json, sha256, write_json
 
 PAD = 50  # hold frames before / after the dance (matches evaluator PAD and the C++ lead-in of 1 s)
+DURATION_CHECK = "duration_ok(2s..60s)"
 
 
 def make_padded(src: str, dst: str, n: int = PAD):
@@ -30,6 +31,17 @@ def make_padded(src: str, dst: str, n: int = PAD):
         out[k] = pad(z[k], zero=True)
     np.savez(dst, **out)
     return out["joint_pos"].shape
+
+
+def long_training_override(report: dict, allow_long: bool = False) -> bool:
+    """True only for an explicitly requested >60 s training reference whose sole QA failure is duration.
+
+    The QA verdict remains FAIL and packaging still enforces the frozen 60 s template ceiling.  This is a
+    training-only admission, never a claim that the long sequence is inside the validated deployment envelope.
+    """
+    checks = report.get("checks") or {}
+    return bool(allow_long and report.get("verdict") == "FAIL" and float((report.get("clip") or {}).get("duration_s", 0)) > 60.0
+                and checks.get(DURATION_CHECK) is False and all(v for k, v in checks.items() if k != DURATION_CHECK))
 
 
 def qa(dance: Dance, src, src_sha: str, trimmed: int, glitch_ev: list) -> dict:
@@ -58,7 +70,7 @@ def qa(dance: Dance, src, src_sha: str, trimmed: int, glitch_ev: list) -> dict:
         "joint_order_exact": list(z["joint_names"]) == list(G1_JOINT_NAMES),
         "pelvis_first": list(z["body_names"])[0] == "pelvis",
         "fps_50": abs(fps - 50.0) < 1e-6,
-        "duration_ok(2s..60s)": 2.0 <= T / fps <= 60.0,
+        DURATION_CHECK: 2.0 <= T / fps <= 60.0,
         "ground_clearance_ok": clr >= -1e-6,
         "joint_limit_violation_ok(<=0.05rad)": viol <= 0.05,
     }
@@ -85,18 +97,19 @@ def qa(dance: Dance, src, src_sha: str, trimmed: int, glitch_ev: list) -> dict:
     return out
 
 
-def prepare(dance: Dance, source: str | None = None, trim: str = "auto", force: bool = False, log=None, use: str = "auto") -> dict:
+def prepare(dance: Dance, source: str | None = None, trim: str = "auto", force: bool = False, log=None, use: str = "auto", allow_long: bool = False) -> dict:
     """Adopt the native NPZ of `dance` (see native.import_native). `source` = .npz file / Video2Robot project dir; default = <dataset root>/<dance>/partymimic, or the
-    already imported files of the dance (re-import only with --force). `trim` is accepted for CLI compatibility and ignored (Video2Robot already trims)."""
+    already imported files of the dance (re-import only with --force). `trim` is accepted for CLI compatibility and ignored (Video2Robot already trims).
+    allow_long is a training-only override for a >60 s reference with no other QA failure; it never relaxes packaging."""
     log = log or Logger(dance.dir / "logs" / "prepare.log")
     from .native import import_native
     if source:
-        return import_native(dance, source, use=use, force=force, log=log)
+        return import_native(dance, source, use=use, force=force, log=log, allow_long=allow_long)
     prev = read_json(dance.metrics / "prepare.json")
     if prev and not force and dance.npz.exists() and dance.padded_npz.exists() and sha256(dance.npz) == prev.get("npz_sha256"):
         return prev
     if (dance.src_dir / "partymimic").is_dir():
-        return import_native(dance, str(dance.src_dir), use=use, force=force, log=log)
+        return import_native(dance, str(dance.src_dir), use=use, force=force, log=log, allow_long=allow_long)
     if prev:
         die(f"native motion files of '{dance.name}' are missing or changed ({dance.npz}); re-import with `./pm prepare {dance.name} --source <project or npz> --force`")
     die(f"no native motion for '{dance.name}': expected {dance.src_dir / 'partymimic'} (Video2Robot output of `./video2robot.sh <video>`) or pass --source <npz | project dir>. "

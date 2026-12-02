@@ -104,7 +104,7 @@ def tb_port_free(p: int) -> bool:
 def cmd_prepare(a):
     from .prepare import prepare
     d = _dance(a)
-    m = prepare(d, a.source, a.trim, a.force, use=getattr(a, 'use', 'auto'))
+    m = prepare(d, a.source, a.trim, a.force, use=getattr(a, 'use', 'auto'), allow_long=getattr(a, "allow_qa_fail", False))
     print(f"[pm] prepare OK: {d.npz}  (QA {m.get('qa_verdict')})\n     padded training clip: {d.padded_npz}")
 
 
@@ -137,10 +137,13 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     run.mk()
     _auto_snapshot(run)
     # ---- data
-    from .prepare import prepare
-    meta = prepare(d)
+    from .prepare import long_training_override, prepare
+    allow_qa = bool(getattr(a, "allow_qa_fail", False) or run.manifest().get("allow_qa_fail"))
+    meta = prepare(d, allow_long=allow_qa)
     if meta.get("qa_verdict") == "FAIL":
-        die("dance data failed QA")
+        report = read_json(d.metrics / "qa_kinematic.json", {})
+        if not long_training_override(report, allow_qa):
+            die("dance data failed QA; --allow-qa-fail only permits an otherwise-valid >60 s reference for experimental training (all other QA failures remain fatal)")
     # ---- iterations
     m = run.manifest()
     target = iters or m.get("iterations") or tcfg["iterations"]
@@ -186,7 +189,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     snap = snapshot_cfgs(run, {"train": tcfg, "eval": ecfg, "deploy": dcfg})
     frozen_train = snap["train"]["frozen_copy"]
     run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], train_cfg_frozen=frozen_train, eval_cfg=ecfg["name"], eval_cfg_frozen=snap["eval"]["frozen_copy"],
-                        deploy_cfg=dcfg["name"], iterations=target, config_snapshot=snap, gpu=g, smoke=smoke, created=m.get("created", now()), repo_head=_git_head(),
+                        deploy_cfg=dcfg["name"], iterations=target, config_snapshot=snap, gpu=g, smoke=smoke, allow_qa_fail=bool(getattr(a, "allow_qa_fail", False) or m.get("allow_qa_fail")), created=m.get("created", now()), repo_head=_git_head(),
                         source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz))
     if smoke:  # smoke runs use their own (tiny) eval budget; write it as the run's eval config
         p = run.pm / "config_snapshot" / "eval__smoke.yaml"
@@ -717,7 +720,7 @@ def cmd_run(a):
     log = Logger(d.dir / "logs" / "pipeline.log")
     log(f"=== pm run {d.name} start  iters={a.iters} smoke={a.smoke} ===")
     from .prepare import prepare
-    meta = prepare(d, a.source)
+    meta = prepare(d, a.source, allow_long=getattr(a, "allow_qa_fail", False))
     log("prepare done", qa=meta.get("qa_verdict"))
     if pp is not None:  # V2.4: opt-in post-processed reference -> run bound to the new motion dir (EXPERIMENTAL); the original motion files are untouched
         from .postprocess import runhook
@@ -749,9 +752,9 @@ def cmd_run(a):
                 with _np.load(d.padded_npz, allow_pickle=True) as z:
                     dyn = is_dynamic(load_side(sc, len(z["joint_pos"])), z["body_quat_w"][:, 0])["dynamic"]
             log("V2.8 phase-aware gate", sidecar=str(sc), dynamic_motion=dyn)
-        cap_it = min(gate_cap_iterations(dance_s, every, dyn=dyn), max(target0, 0))
-        points = [it for it in range(gate_it, cap_it + 1, every)] or [gate_it]
-        log("V2.2 adaptive short-run gate", points=points, cap_it=cap_it, dance_s=round(dance_s, 1), full_target=target0)
+        points, cap_it, every = gate_observation_plan(ecfg0, dance_s, target0, dyn=dyn)
+        log("V2.2 adaptive short-run gate", points=points, cap_it=cap_it, dance_s=round(dance_s, 1), full_target=target0,
+            pass_only_at_end=bool((ecfg0.get("short_gate") or {}).get("pass_only_at_end")))
         a_train.marker = "gate_stage_done"
         run, prev, table, verdict = pre, [], [], "CONTINUE"
         for it in points:
@@ -769,6 +772,7 @@ def cmd_run(a):
             if s1 and "train" in tmux_windows(s1):
                 tmux_kill_window(s1, "train")
             verdict, why, m, ev = _gate_on_checkpoint(run, d, it, cap_it, prev, log, phase_aware=pa_gate)
+            verdict, why = gate_ladder_verdict(verdict, why, it, points, ecfg0)
             table.append((it, verdict, why, m))
             (run.reports / "SHORT_RUN_GATE.md").write_text(format_gate_report(table, cap_it, dance_s))
             log(f"gate it{it}: {verdict}", reasons=why)
@@ -930,6 +934,37 @@ def gate_cap_iterations(dance_s: float, every: int = 2000, p: dict = GATE, dyn: 
         return base
     cap = max(int(p["dyn_cap_mult"] * base), int(p["dyn_cap_floor_it"]))
     return int(math.ceil(cap / every) * every)
+
+
+def gate_observation_plan(ecfg: dict, dance_s: float, target: int, dyn: bool = False) -> tuple[list[int], int, int]:
+    """Adaptive-gate observation points. Default is the frozen V2.2 length-based rule.
+
+    An opt-in eval config may set short_gate.points to an exact ladder and require
+    the same target as its last point. This changes only that run's frozen eval
+    config, never the training recipe or the default gate.
+    """
+    every = int((ecfg.get("periodic") or {}).get("every", 2000))
+    short = ecfg.get("short_gate") or {}
+    first = int(short.get("iters", 2000))
+    custom = short.get("points")
+    if custom is None:
+        cap = min(gate_cap_iterations(dance_s, every, dyn=dyn), max(target, 0))
+        return (list(range(first, cap + 1, every)) or [first]), cap, every
+    points = [int(x) for x in custom]
+    if not points or points[0] != first or points != sorted(set(points)):
+        die(f"short_gate.points must be strictly increasing and start at short_gate.iters={first}: {points}")
+    if target != points[-1]:
+        die(f"short_gate.points ladder ends at {points[-1]}, so --iters must be {points[-1]} (got {target})")
+    return points, points[-1], every
+
+
+def gate_ladder_verdict(verdict: str, why: list[str], it: int, points: list[int], ecfg: dict) -> tuple[str, list[str]]:
+    """Optionally hold an intermediate PASS so the next planned stage is trained/evaluated."""
+    short = ecfg.get("short_gate") or {}
+    if verdict == "PASS" and short.get("pass_only_at_end") and it != points[-1]:
+        nxt = points[points.index(it) + 1]
+        return "CONTINUE", [f"stage criteria met at it{it}; planned ladder continues to it{nxt}"]
+    return verdict, why
 
 
 def _dance_seconds(d: Dance) -> float:
@@ -1131,7 +1166,7 @@ def build_parser():
         s.set_defaults(fn=fn)
         return s
     s = add("prepare", cmd_prepare, "pkl -> 50Hz npz/csv + QA + padded 训练片段")
-    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）；V2.1：也可给原生 .npz 或 Video2Robot 项目目录（不再重采样/裁剪/padding）"); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="原生输入：auto=有裁剪版用裁剪版"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true")
+    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）；V2.1：也可给原生 .npz 或 Video2Robot 项目目录（不再重采样/裁剪/padding）"); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="原生输入：auto=有裁剪版用裁剪版"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true"); s.add_argument("--allow-qa-fail", action="store_true", help="仅允许其它硬 QA 全过、仅时长 >60 s 的实验训练输入；QA FAIL 与部署拒绝仍保留")
     s = add("preview", cmd_preview, "动作 QA 摘要 + 预览图（--video 额外渲染 mp4）"); s.add_argument("--video", action="store_true")
 
     def train_opts(s, train=True):
@@ -1139,6 +1174,7 @@ def build_parser():
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None)
         s.add_argument("--foreground", action="store_true", help="前台运行(不用 tmux)"); s.add_argument("--no-eval", action="store_true"); s.add_argument("--no-tb", action="store_true"); s.add_argument("--tb-port", type=int, default=None)
         s.add_argument("--allow-concurrent", action="store_true", help="允许与已有训练共用同一块忙碌的 GPU")
+        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 的动作用于实验训练；记录到 manifest，打包仍受独立准入与 60 s 模板上限约束")
     s = add("train", cmd_train, "启动训练（tmux + 监督器自动续训 + 评估守护 + TensorBoard）；已在跑的同配方任务会被接管而不是重复启动")
     train_opts(s); s.add_argument("--train-cfg", default="robust_d_v1"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None); s.add_argument("--smoke", action="store_true")
     s = add("resume", cmd_resume, "断点续训 / 增加总轮次（--iters）"); train_opts(s)
