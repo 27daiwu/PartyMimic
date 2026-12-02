@@ -71,7 +71,7 @@ def main():
     assert y["motion"]["root_body_name"] == "pelvis" and y["motion"]["anchor_body_name"] == "pelvis", "only pelvis-anchored policies are supported by the C++ FK stub"
     A = Path(a.out); A.mkdir(parents=True, exist_ok=True)
     ysha = sha(a.yaml)
-    lines = [HEADER  # (legacy text, kept so assets stay byte-identical to shipped packages),
+    lines = [HEADER,  # legacy text, kept so assets stay byte-identical to shipped packages
              f"# yaml_sha256 {ysha}", "format 1", f"joint_names {len(names)} " + " ".join(names),
              f"default_pos {len(names)} {fmt(default)}", f"action_scale {len(names)} {fmt(scale)}", f"kp {len(names)} {fmt(kp)}", f"kd {len(names)} {fmt(kd)}",
              f"pos_lo {len(names)} {fmt(lo)}", f"pos_hi {len(names)} {fmt(hi)}", f"vel_lim {len(names)} {fmt(np.where(np.isnan(vel), 0.0, vel))}",
