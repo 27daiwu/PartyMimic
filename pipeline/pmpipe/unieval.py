@@ -79,11 +79,18 @@ def slip_speeds(clr, pxy, dt, thr=0.005, vmax=3.0):
     return v[con[1:] & con[:-1] & (v < vmax)]
 
 
-def run_metrics(rec: dict, R: dict, meta: dict, ref: dict) -> dict:
-    """metrics of ONE run from the raw per-tick arrays written by the worker. rec carries cond/kind/start/idx/seed."""
+def run_metrics(rec: dict, R: dict, meta: dict, ref: dict, rel: dict | None = None) -> dict:
+    """metrics of ONE run from the raw per-tick arrays written by the worker. rec carries cond/kind/start/idx/seed.
+    rel (V2.8, opt-in, default None -> byte-identical to before): dict(sidecar=..., criteria=...) -> `survived` becomes the phase-aware relative-to-reference success (pmpipe.evalpa),
+    the legacy definition is kept as `survived_legacy`, and per-phase metrics are added under rec['phase']."""
     n, T, fell = meta["n"], meta["T"], meta["fell_t"]
     rec = dict(rec, fell_t=fell, steps=n, steps_total=meta["steps"], max_tilt_rad=float(R["tilt"][:n].max()))
     rec["survived"] = bool(fell is None and rec["max_tilt_rad"] < 0.6)
+    if rel:
+        rec["survived_legacy"] = bool(meta.get("legacy_fell_t") is None and rec["max_tilt_rad"] < 0.6)
+        rec["survived"] = bool(meta["success_rel"]); rec["legacy_fell_t"] = meta.get("legacy_fell_t")
+        rec["fail_tick_rel"] = meta.get("fail_tick_rel"); rec["fail_reason_rel"] = meta.get("fail_reason_rel")
+        rec["phase"] = _phase_of_run(R, meta, rel, ref)
     rec["completed_playback"] = bool(fell is None and n == meta["steps"])
     F = np.arange(1, n + 1)
     idx = np.nonzero((F >= PAD) & (F <= T - PAD))[0]; f = F[idx]
@@ -116,6 +123,18 @@ def run_metrics(rec: dict, R: dict, meta: dict, ref: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- aggregation / verdict / report
+def _phase_of_run(R, meta, rel, ref):
+    from . import evalpa as EPA
+    sd = EPA.load_side(rel["sidecar"], meta["T"])
+    n = meta["n"]
+    clr = np.asarray(R["clr"][:n], float).min(1)                      # (n,14) min over the 4 substeps
+    foot = np.stack([clr[:, :7].min(-1), clr[:, 7:].min(-1)], -1)
+    tr = dict(yaw_off=meta.get("yaw_off", 0.0), root_p=R["root_p"][:n], root_q=R["root_q"][:n], body=R["body"][:n], q=R["q"][:n], com=R["com"][:n] if "com" in R else None, foot_clr=foot,
+              pen=np.asarray(R["pen_b"][:n]).max(1), sat=R["sat"][:n], tau_peak=R["tau_peak"][:n])
+    pm = EPA.phase_metrics(tr, ref, sd, EPA.RelCriteria(**(rel.get("criteria") or {})), limits=meta.get("limits"))
+    return dict(summary=pm["summary"], fail_dance_frame=pm["fail_dance_frame"], fail_phase=pm["fail_phase"], events=pm["events"])
+
+
 def agg(runs: list[dict]) -> dict:
     ok = [r for r in runs if "error" not in r]
     v = [r for r in ok if r.get("valid_metrics")]
@@ -124,6 +143,10 @@ def agg(runs: list[dict]) -> dict:
     for k in KEYS:
         x = np.array([r[k] for r in v if r.get(k) is not None], float)
         out[k] = dict(mean=float(x.mean()), p95=float(np.percentile(x, 95)), worst=float(x.max())) if len(x) else None
+    ph = [r["phase"]["summary"] for r in ok if r.get("phase")]
+    if ph:
+        from . import evalpa as EPA
+        out["phase_aware"] = EPA.aggregate(ph)
     return out
 
 
@@ -174,6 +197,10 @@ def render_md(res: dict) -> str:
     if v:
         L += ["## 判定", "", "| 项 | 值 | 门槛 | 来源 | 结果 |", "|---|---|---|---|---|"] + [f"| {c['check']} | {c['value']} | {c['threshold']} | {c['status']} | {'PASS' if c['ok'] else 'FAIL'} |" for c in v["checks"]]
         L += ["", f"既有存活门槛（独立集）: **{'PASS' if v['existing_gates_pass'] else 'FAIL'}**；5 mm 穿透护栏: **{'PASS' if v['penetration_guard_pass'] else 'FAIL'}**；proposed 阈值: **{'PASS' if v['proposed_pass'] else 'FAIL'}**（proposed 不是门槛）", f"> {v['note']}"]
+    pa = {c: a["phase_aware"] for c, a in C.items() if a.get("phase_aware")}
+    if pa:
+        from .evalpa import render_md as _rmd
+        L += ["", _rmd(f"相对参考的分相位评价（V2.8，`存活`列已按相对参考判据；旧判据见 survived_legacy）", pa)]
     at = sorted([r["attrib"] for r in res["runs"] if r.get("attrib") and r["attrib"].get("in_dance")], key=lambda x: -x["pen_mm"])
     if at:
         from collections import Counter
@@ -197,14 +224,14 @@ def expand_conditions(cfg: dict, which: str = "all") -> dict:
     return {c: conds[c] for c in names}
 
 
-def make_jobs(cfg: dict, conds: dict, onnx, params, padded, n_ref=None, n_real=None, traces_dir=None) -> list[dict]:
+def make_jobs(cfg: dict, conds: dict, onnx, params, padded, n_ref=None, n_real=None, traces_dir=None, rel=None, policy=None) -> list[dict]:
     s = cfg["starts"]; nr = s["n_ref"] if n_ref is None else n_ref; nl = s["n_real"] if n_real is None else n_real
     jobs, n = [], 0
     for c, spec in conds.items():
         for st, cnt in (("ref", nr), ("real", nl)):
             for i in range(cnt):
                 jobs.append(dict(onnx=str(onnx), params=str(params), padded=str(padded), cond=c, kind=spec["kind"], spec=spec, start=st, idx=i, seed=s["seed_base"] + n, init_seed=s["seed_base"] + 500 + i,
-                                 n_real_pool=nl, init_pool_seed=s["init_pool_seed"], init_noise=s["init_noise"], traces_dir=traces_dir)); n += 1
+                                 n_real_pool=nl, init_pool_seed=s["init_pool_seed"], init_noise=s["init_noise"], traces_dir=traces_dir, **({"rel": rel} if rel else {}), **({"policy": policy} if policy else {}))); n += 1
     return jobs
 
 
@@ -224,8 +251,9 @@ def gpu_crosscheck(run, it: int, by_c: dict, env: list[str]) -> dict | None:
     return out
 
 
-def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: str = "all", n_ref: int | None = None, n_real: int | None = None, procs: int = 16, traces: bool = False, log=None) -> dict:
-    """Run the unified independent validation of the FINAL (or --it) model of `run` and write reports/UNIFIED_EVAL.md + reports/unified/{unified_eval.json,runs.csv}.
+def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: str = "all", n_ref: int | None = None, n_real: int | None = None, procs: int = 16, traces: bool = False, log=None, phase_aware: bool = False) -> dict:
+    """(V2.8 opt-in `phase_aware=True`: relative-to-reference success + per-phase metrics, needs the padded clip's phase sidecar; default off = unchanged.)
+    Run the unified independent validation of the FINAL (or --it) model of `run` and write reports/UNIFIED_EVAL.md + reports/unified/{unified_eval.json,runs.csv}.
     Never touches pm/admission.json. Needs `./pm sim2sim` (or at least `./pm export`) to have produced final/assets/it<N>."""
     import subprocess
     import sys
@@ -240,8 +268,15 @@ def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: st
     if not (A / "policy.onnx").exists():
         die(f"{A} missing: run `./pm export {run.dance.name} --run-id {run.id} --it {it}` first", 5)
     padded = run.motion_padded_npz
+    rel = None
+    if phase_aware:
+        from .evalpa import find_sidecar
+        sc = find_sidecar(padded)
+        if sc is None:
+            die(f"--phase-aware: no phase sidecar for {padded} (python -m pmpipe.evalpa convert-labels / motionproc phase)", 5)
+        rel = dict(sidecar=str(sc))
     cs = expand_conditions(cfg, conds)
-    jobs = make_jobs(cfg, cs, A / "policy.onnx", A / "policy_params.txt", padded, n_ref, n_real, traces_dir=str(run.reports / "unified/traces") if traces else None)
+    jobs = make_jobs(cfg, cs, A / "policy.onnx", A / "policy_params.txt", padded, n_ref, n_real, traces_dir=str(run.reports / "unified/traces") if traces else None, rel=rel)
     out = run.reports / "unified"; out.mkdir(parents=True, exist_ok=True)
     if traces:
         (out / "traces").mkdir(exist_ok=True)

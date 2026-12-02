@@ -218,6 +218,9 @@ parser.add_argument("--lr_decay_len", type=int, default=300)
 parser.add_argument("--lr_decay_by", type=int, default=1400,
                     help="with --lr_decay_ret: start the decay at this iteration at the latest, also if the training return "
                          "has not reached --lr_decay_ret (0 = no deadline)")
+from partymimic.phase_cfg import PhaseCfg  # noqa: E402  (no torch: the flags are registered before the heavy imports)
+
+PhaseCfg.add_arguments(parser)  # V2.8 (T1): --pa_term / --pa_reward / --pa_sample / --pa_all + hyper-parameters (all off by default)
 args = parser.parse_args()
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
@@ -261,7 +264,10 @@ if args.wrist_payload > 0:
                                                               payload_p0=args.payload_p0))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, phase_dir=args.phase_dir or None)
+PA_CFG = PhaseCfg.from_args(args)
+if PA_CFG.term or PA_CFG.reward:
+    assert motion.phase is not None, "--pa_term / --pa_reward need the phase sidecars (<clip>.phase.npz, see --phase_dir / pmpipe.motionproc.sidecar_path): none found in the motion directory"
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
@@ -272,6 +278,14 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_wrist=args.wrist_kernel, wrist_std=_rc.body_pos_std * _s * args.wrist_std_mult,
                     w_target_limit=args.w_target_limit))
 mdp.action_alpha = torch.tensor(robot.action_scale_list(), device=dev)
+PA = None
+if PA_CFG.any:  # V2.8: static per-frame tables (hold frames of --pa_sample need no labels); attached to the MDP here, to the simulator after it is built
+    from partymimic.phase_tables import PhaseAware
+
+    PA = PhaseAware(PA_CFG, motion, kin, robot.mjcf_path, mdp.cfg.term_height, mdp.cfg.term_tilt)
+    mdp.pa = PA
+    print("phase-aware (V2.8):", PA_CFG, "| labels:", json.dumps({k: {x: v.get(x) for x in ("label_version", "source_npz_sha256", "code_head")} for k, v in (motion.phase_meta or {}).items()}),
+          f"| windows {PA.n_windows}, hold frames {int(PA.hold.sum())}/{motion.num_frames}", flush=True)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 # every update and the collection step run as CUDA graphs: the sensing chain must be stateless
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
@@ -451,7 +465,11 @@ V19CFG = V19.V19Cfg(soft_pos_w=args.v19_soft_pos_w, soft_pos_margin=args.v19_sof
                     soft_sat_margin=args.v19_soft_sat_margin, soft_sat_joints=args.v19_soft_sat_joints, slip_w=args.v19_slip_w, slip_std=args.v19_slip_std,
                     root_drift_w=args.v19_root_drift_w, root_drift_cap=args.v19_root_drift_cap, pen_w=args.v19_pen_w, pen_tol=args.v19_pen_tol, swing_w=args.v19_swing_w,
                     swing_std=args.v19_swing_std, vel_w=args.v19_vel_w, vel_factor=args.v19_vel_factor)
-if V19CFG.needs_sole and mdp.sole_loc is None:  # foot terms need the sole sample points (label-free; --contact_feat sole already set them)
+if PA_CFG.reward and PA_CFG.contact_sidecar and args.contact_reward > 0 and mdp.sole_loc is None:
+    V19CFG_NEEDS_SOLE = True  # the sidecar contact label is compared with the robot's sole-based contact (tilt invariant), see MDP.reward
+else:
+    V19CFG_NEEDS_SOLE = False
+if (V19CFG.needs_sole or V19CFG_NEEDS_SOLE) and mdp.sole_loc is None:  # foot terms need the sole sample points (label-free; --contact_feat sole already set them)
     from partymimic.contact import sole_points
 
     _loc, _r = sole_points(robot.mjcf_path)
@@ -613,12 +631,18 @@ def sample_valid_starts(B: int):
     # starts within H frames of a clip end are invalid, < 1% of a large library); fewer than B valid ones (a library of
     # a few short clips) are repeated cyclically
     lp = args.start_alloc == "lp"
-    s, h = buffer.sample_starts((4 if lp else 2) * B, Hh)
+    s, h = buffer.sample_starts((4 if (lp or (PA is not None and PA_CFG.sample and PA_CFG.start_reweight)) else 2) * B, Hh)
     f = s["f"]
     ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
     if lp:  # B starts without replacement, probability ~ target share / data share of their group (Gumbel top-k)
         gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
         key = torch.where(ok, ALLOC.start_weight(f).log() + gum, torch.full_like(gum, -1e9))
+        idx = torch.topk(key, B).indices
+        idx = torch.where(ok[idx], idx, idx[0])
+        return {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
+    if PA is not None and PA_CFG.sample and PA_CFG.start_reweight:  # V2.8: B starts without replacement, probability ~ frame weight (hold frames down, pre-takeoff / pre-landing windows up)
+        gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
+        key = torch.where(ok, PA.wf[f.clamp(max=motion.num_frames - 1)].log() + gum, torch.full_like(gum, -1e9))
         idx = torch.topk(key, B).indices
         idx = torch.where(ok[idx], idx, idx[0])
         return {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
@@ -910,6 +934,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=args.div_k, div_tau=args.div_tau)
+env.pa = PA  # V2.8 --pa_sample (the MDP got its tables above)
 env.v19_soft_sat = V19.make_soft_sat(V19CFG, robot.joint_names, kin.q_lo, kin.q_hi)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration

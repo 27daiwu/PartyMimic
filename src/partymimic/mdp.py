@@ -13,6 +13,7 @@ import torch
 from .contact import ContactCfg
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, SPARSE5_ERR, MotionLib
+from .phase_tables import geo_angle
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_log, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
@@ -122,6 +123,7 @@ class MDP:
         self.sole_loc: torch.Tensor | None = None  # (2, 14, 3) sole sample points in the ankle frame (set with the labels)
         self.sole_r = 0.01
         self.v19 = None  # V1.9 (B2) opt-in training-side constraint terms (partymimic.v19.V19Terms); None = the V1.8 reward bit for bit
+        self.pa = None  # V2.8 (T1) opt-in phase-aware tables (partymimic.phase_tables.PhaseAware, flags in phase_cfg); None = the V2.7 reward / termination bit for bit
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -196,7 +198,14 @@ class MDP:
             r_track = r_track + c.w_wrist * torch.exp(-e_wr / c.wrist_std**2)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
-        r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        pa = self.pa if (train and self.pa is not None and self.pa.cfg.reward) else None  # V2.8 --pa_reward: training reward only
+        if pa is None:
+            r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        else:
+            r_track = self._pa_track(S, f, (bp, bR, bv, bw), zs2)
+            r_lim_fl = (torch.relu(q - pa.soft_hi_fl) + torch.relu(pa.soft_lo_fl - q)).sum(-1)  # flight window: wider soft joint limits
+            r_lim = torch.where(pa.flight[f], r_lim_fl, r_lim)
+            r = (r_track + c.w_action_rate * pa.rate_scale[f] * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         if c.w_target_limit != 0.0:
             tgt = self.default_q + self.action_alpha * a
             r_tl = (torch.relu(tgt - (self.kin.q_hi - c.target_margin)) + torch.relu((self.kin.q_lo + c.target_margin) - tgt)).sum(-1)
@@ -208,11 +217,14 @@ class MDP:
                 c_ref = m.ref_contact_refine[f]
             else:
                 c_ref = rc[f] if rc is not None else (rz < CONTACT_Z).float()
+                if pa is not None and pa.cfg.contact_sidecar and m.ph_contact is not None:  # V2.8: the sidecar's contact label replaces the legacy label where the clip has one
+                    c_ref = torch.where(m.ph_valid[f].unsqueeze(-1), m.ph_contact[f], c_ref)
             slip = (bv[..., self.feet, :2] ** 2).sum(-1)
-            need_sole = cc.feat == "sole" or cc.terms
+            pa_c = pa is not None and pa.cfg.contact_sidecar and m.ph_contact is not None and self.sole_loc is not None  # V2.8: sidecar label vs the robot's sole contact
+            need_sole = cc.feat == "sole" or cc.terms or pa_c
             if need_sole:
                 hs, vpt, vzpt = self._sole_state(bp, bR, bv, bw)
-            if cc.feat == "sole":  # tilt-invariant: lowest sole point (the ankle-origin height is ~35 mm + heel/toe geometry)
+            if cc.feat == "sole" or pa_c:  # tilt-invariant: lowest sole point (the ankle-origin height is ~35 mm + heel/toe geometry)
                 c_sim = torch.sigmoid((cc.sole_h - hs) / cc.sole_tau)
             else:
                 c_sim = torch.sigmoid((CONTACT_Z - fz) / 0.005)
@@ -238,7 +250,10 @@ class MDP:
                 e_x = (p[..., :2] - rp[..., :2]).norm(dim=-1)
                 r = r - cc.w_root_l1 * (e_x / cc.root_cap).clamp(max=1.0) * CONTROL_DT
         if train and self.v19 is not None:  # V1.9 (B2): training reward only (evaluation / simulator reward unchanged)
-            r = r + self.v19(self, S, (bp, bR, bv, bw), f, a)
+            if pa is not None and pa.cfg.v19_flight_off:  # V2.8: v19 slip / swing terms off inside the flight window
+                r = r + self.v19(self, S, (bp, bR, bv, bw), f, a, gate=1.0 - pa.flight_f[f])
+            else:
+                r = r + self.v19(self, S, (bp, bR, bv, bw), f, a)
         if terms:
             return r, {
                 "track": r_track * CONTROL_DT,
@@ -249,6 +264,63 @@ class MDP:
                 "joint_limit": r_lim,
             }
         return r
+
+    def _pa_track(self, S, f, B, zs2) -> torch.Tensor:
+        """V2.8 --pa_reward: the tracking reward (6 kernels + wrist kernel, same formulas as ``reward``) with TIME-SHIFT TOLERANCE: it is evaluated against the reference frames f+d,
+        |d| <= k(phase of f) (k = 0 in support: exactly the original kernels), a quadratic shift penalty is subtracted, and the shifts are combined by their softmax weights
+        (softmax over d of the penalised reward / shift_tau: the best-matching shift dominates, the combination is smooth). In the flight window three more kernels are added
+        (each evaluated at the same shift): wide attitude, angular momentum of the tracked bodies, and the smooth pelvis-height kernel relative to the reference with the
+        non-ballistic excess as slack; the wrist kernel is widened there. Returns the per-step tracking reward before x dt."""
+        c, m, pa, pc = self.cfg, self.motion, self.pa, self.pa.cfg
+        p, R, v, w, q, qd = S
+        bp, bR, bv, bw = B
+        k = pa.k[f]
+        fl = pa.flight_f[f]
+        rs = []
+        ds = list(range(-pa.kmax, pa.kmax + 1))
+        L = pa.centroidal_L(bp, bR, bv, bw) if pc.w_am > 0 else None
+        for d in ds:
+            fd = pa.shifted(f, d)
+            rp, rR = m.root_p[fd], m.root_R[fd]
+            dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
+            anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+            ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[fd] - rp.unsqueeze(-2))
+            ref_bR = mm3(dR.unsqueeze(-3), m.body_R[fd])
+            e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
+            e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
+            e_lv = ((m.body_v[fd] - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((m.body_w[fd] - bw) ** 2).sum(-1).mean(-1)
+            e_rp = ((rp - p) ** 2).sum(-1)
+            e_ro = rot_angle_sq(rR, R)
+            r_d = (
+                torch.exp(-e_pos / (c.body_pos_std**2 * zs2))
+                + torch.exp(-e_ori / c.body_ori_std**2)
+                + torch.exp(-e_lv / c.body_linvel_std**2)
+                + torch.exp(-e_av / c.body_angvel_std**2)
+                + 0.5 * torch.exp(-e_rp / (c.root_pos_std**2 * zs2))
+                + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
+            )
+            if c.w_wrist > 0:
+                e_wr = ((ref_bp - bp)[..., self.wrists, :] ** 2).sum(-1).mean(-1)
+                wstd2 = c.wrist_std**2 * torch.where(pa.flight[f], pc.wrist_widen**2, 1.0)
+                r_d = r_d + c.w_wrist * torch.exp(-e_wr / wstd2)
+            if pc.w_att > 0:
+                r_d = r_d + fl * pc.w_att * torch.exp(-((geo_angle(R, rR, True) / pc.att_std) ** 2))
+            if pc.w_zrel > 0:
+                z_ref = rp[..., 2]
+                ez = torch.relu((z_ref - pa.extra[f]) - p[..., 2]) + torch.relu(p[..., 2] - z_ref)
+                r_d = r_d + fl * pc.w_zrel * torch.exp(-((ez / pc.zrel_std) ** 2))
+            if pc.w_am > 0:
+                r_d = r_d + fl * pc.w_am * torch.exp(-(((L - pa.am_ref[fd]) ** 2).sum(-1)) / pc.am_std**2)
+            if d != 0:
+                r_d = r_d - pc.shift_pen * (d / k.clamp(min=1).float()) ** 2
+                r_d = torch.where(k >= abs(d), r_d, torch.full_like(r_d, -1e4))  # outside this frame's tolerance: never selected
+            rs.append(r_d)
+        if len(rs) == 1:
+            return rs[0]
+        X = torch.stack(rs, -1)
+        wgt = torch.softmax(X.detach() / pc.shift_tau, -1)  # the selection weights carry no gradient (the soft assignment is not a learning signal; its 1/tau-scaled derivative made the policy gradient noisy)
+        return (wgt * X).sum(-1)
 
     def _sole_state(self, bp, bR, bv, bw):
         """Per foot: lowest sole point height [m], its horizontal speed and vertical velocity (rigid-body velocity of that point; ankle-link origin velocity + w x r)."""
@@ -265,6 +337,9 @@ class MDP:
 
     def termination(self, S, f) -> torch.Tensor:
         p, R = S[0], S[1]
+        if self.pa is not None and self.pa.cfg.term:  # V2.8 --pa_term: phase-aware (windows from the sidecar; outside them the original tests)
+            zm, tm, fm = self.pa.term_margins(p, R, f, self.cfg.term_height, self.cfg.term_tilt)
+            return (zm > 0) | (tm > 0) | (fm > 0)
         rp, rR = self.motion.root_p[f], self.motion.root_R[f]
         e_z = (rp[..., 2] - p[..., 2]).abs()
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
@@ -273,6 +348,10 @@ class MDP:
     def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04) -> torch.Tensor:
         """Differentiable termination probability for imagined rollouts."""
         p, R = S[0], S[1]
+        if self.pa is not None and self.pa.cfg.term:  # V2.8 --pa_term: the same tests as termination(), as sigmoids (geodesic scale soft_tilt_tau inside the windows)
+            zm, tm, fm = self.pa.term_margins(p, R, f, self.cfg.term_height, self.cfg.term_tilt)
+            tt_f = torch.where(self.pa.tilt_gate[f], self.pa.cfg.soft_tilt_tau, tt)
+            return 1 - (1 - torch.sigmoid(zm / tz)) * (1 - torch.sigmoid(tm / tt_f)) * (1 - torch.sigmoid(fm / tz))
         rp, rR = self.motion.root_p[f], self.motion.root_R[f]
         e_z = (rp[..., 2] - p[..., 2]).abs()
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()

@@ -42,6 +42,7 @@ def _job(args):
     onnx, idx, init, cname, kw = args
     from sim2sim_deploy import run, padded_motion
     kw = dict(kw)
+    if not kw.get("rel"): kw.pop("rel", None)
     if kw.pop('padded', False): kw['ref_override'] = padded_motion(); kw['run_s'] = (kw['ref_override']['T'] - 1) / 50.0
     try:
         o = run(onnx, init, record=False, seed=idx, **kw, **COND[cname])
@@ -55,17 +56,21 @@ def main():
     ap.add_argument("--auth", type=float, default=1.0); ap.add_argument("--ramp", type=float, default=0.1)
     ap.add_argument("--mode", default="running"); ap.add_argument("--run_s", type=float, default=7.0); ap.add_argument("--guard", default="new")
     ap.add_argument("--conds", default="nominal"); ap.add_argument("--procs", type=int, default=24); ap.add_argument("--padded", action="store_true"); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rel-sidecar", default=None, help="V2.8 opt-in: padded X.phase.npz -> also report success_rel (phase-aware, relative-to-reference criteria of pmpipe.evalpa); needs --padded")
     a = ap.parse_args()
     from sim2sim_deploy import PKG
     inits = sample_inits(a.n, a.seed); conds = a.conds.split(",")
     kw = dict(authority=a.auth, ramp_s=a.ramp, ref_mode=a.mode, run_s=a.run_s, guard=a.guard, padded=a.padded)
+    if a.rel_sidecar:
+        assert a.padded, "--rel-sidecar needs --padded"; kw["rel"] = dict(sidecar=a.rel_sidecar)
     jobs = [(a.onnx, i, init, c, kw) for c in conds for i, init in enumerate(inits)]
     with Pool(a.procs) as p: res = p.map(_job, jobs, chunksize=1)
     summ = {}
     for c in conds:
         r = [x for x in res if x["cond"] == c and "err" not in x]
         ok = [x["fell_t"] is None and x["max_tilt"] < 0.6 for x in r]
-        summ[c] = dict(n=len(r), success=float(np.mean(ok)), max_tilt_med=float(np.median([x["max_tilt"] for x in r])), max_tilt_p95=float(np.percentile([x["max_tilt"] for x in r], 95)),
+        rel_ = {} if not any("success_rel" in x for x in r) else dict(success_rel=float(np.mean([x["success_rel"] for x in r])), fell_rel_frac=float(np.mean([x["fell_t_rel"] is not None for x in r])))
+        summ[c] = dict(**rel_, n=len(r), success=float(np.mean(ok)), max_tilt_med=float(np.median([x["max_tilt"] for x in r])), max_tilt_p95=float(np.percentile([x["max_tilt"] for x in r], 95)),
                        mae_med=float(np.median([x["mae"] for x in r if x["mae"] is not None])) if any(x["mae"] is not None for x in r) else None,
                        tau_ratio_p95=float(np.percentile([x["tau_ratio"] for x in r], 95)), dq_ratio_p95=float(np.percentile([x["dq_ratio"] for x in r], 95)), act_max_p95=float(np.percentile([x["max_abs_action"] for x in r], 95)))
     json.dump(dict(args=vars(a), summary=summ, runs=res), open(a.out, "w"), indent=1, default=float)

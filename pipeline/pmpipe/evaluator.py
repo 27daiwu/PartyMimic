@@ -100,11 +100,16 @@ def build(ckpt_path, motion_dir, N, dev):
 
 
 @torch.no_grad()
-def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=False):
+def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=False, conds=None, phase=None):
+    """`conds` (V2.8, opt-in): evaluate only these condition names (must include "nominal"); `phase` (V2.8, opt-in): dict(sidecar=<X_padded.phase.npz>, include_in_combined=0.0, keep_runs=False,
+    criteria={...RelCriteria overrides}) -> adds out["phase_aware"] (relative-to-reference success + per-phase metrics, pmpipe.evalpa).  Without `phase` / `conds` nothing changes."""
     t0 = time.time()
     torch.manual_seed(seed); np.random.seed(seed)
     global CONDS, ROBUST
     CONDS = CONDS_BASE + (CONDS_HARD if hard else [])
+    if conds is not None:
+        assert "nominal" in conds, "conds must include nominal"
+        CONDS = [c for c in CONDS if c[0] in conds]
     ROBUST = [c for c, _ in CONDS if c != "nominal"]
     N = len(CONDS) * reps
     ck, cfg, robot, kin, motion, mdp, pi, K, H = build(ckpt_path, motion_dir, N, dev)
@@ -202,6 +207,11 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         acc["sat"] += (tau >= 0.98 * lim).float() * on[:, None]
         acc["n"] += on
         acc["taumax"] = torch.maximum(acc["taumax"], tau / lim * on[:, None])
+        if PH is not None:                                   # per-control-step statistics (independent of `dance`/`active`): every substep of the step
+            stp["pen"] = torch.maximum(stp["pen"], torch.relu(-clear).amax(-1))
+            stp["sat"] += (tau >= 0.98 * lim).float(); stp["n"] += 1
+            stp["tau"] = torch.maximum(stp["tau"], tau / lim)
+            stp["clr"] = torch.stack([clear[:, fside == 0].amin(-1), clear[:, fside == 1].amin(-1)], -1)
 
     sim.step = observed_step
     state["ss_mask"] = torch.zeros(N, dtype=torch.bool, device=dev)
@@ -221,6 +231,13 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         motion.set_ref_contact(feet); rc = motion.ref_contact
     rec = {k: [] for k in ("mpjpe", "jmae", "tilt", "wrms", "alive", "zerr", "ss", "cagree", "gerr", "vxy")}
     history = None
+    PH = None
+    if phase is not None:                                      # V2.8 opt-in: per-control-step traces for the phase-aware analysis
+        from . import evalpa as EPA
+        PH = {k: [] for k in ("root_p", "root_q", "body", "q", "com", "foot_clr", "pen", "sat", "tau_peak")}
+        stp = dict(pen=torch.zeros(N, device=dev), sat=torch.zeros(N, J, device=dev), tau=torch.zeros(N, J, device=dev), n=torch.zeros(N, device=dev), clr=torch.zeros(N, 2, device=dev))
+        legacy_over = torch.zeros((), dtype=torch.bool, device=dev); n_legacy = None
+        pel_id = next((i for i in range(sim.mj_model.nbody) if (sim.mj_model.body(i).name or "").split("/")[-1] == "pelvis"), None)
     fail_hist = []  # V2.2: failed_eval after every control step -> first-failure time per env (graded survival)
     push_seen = torch.zeros(N, device=dev)
     nb = len(robot.tracked_bodies)
@@ -231,6 +248,9 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         fi = env.f - cs                                   # frame index of this step's start
         in_dance = (fi >= dance_lo) & (fi < dance_hi)
         state["dance"] = in_dance
+        if PH is not None:
+            state["dance"] = in_dance & ~legacy_over          # after the legacy loop would have stopped, the legacy accumulators stay frozen (legacy numbers bit-identical)
+            stp["pen"].zero_(); stp["sat"].zero_(); stp["tau"].zero_(); stp["n"].zero_()
         state["ss_mask"] = (rc[env.f].sum(-1) == 1)
         state["active"] = ~env.done_eval
         out = env.step(a)
@@ -248,6 +268,10 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         rec["wrms"].append(w.norm(dim=-1))
         rec["vxy"].append(v[:, :2].norm(dim=-1))
         rec["zerr"].append((p[:, 2] - rp[:, 2]).abs())
+        if PH is not None:
+            PH["root_p"].append(p.clone()); PH["root_q"].append(mat_to_quat(R)); PH["body"].append(bp.clone()); PH["q"].append(q.clone())
+            PH["com"].append(sim.data.subtree_com[:, pel_id].clone() - env.scene.env_origins if pel_id is not None else None)
+            PH["foot_clr"].append(stp["clr"].clone()); PH["pen"].append(stp["pen"].clone()); PH["sat"].append(stp["sat"] / stp["n"].clamp(min=1)[:, None]); PH["tau_peak"].append(stp["tau"].clone())
         rec["alive"].append(~env.done_eval | out["done"] & ~out["term"])
         rec["ss"].append(state["ss_mask"].clone())
         rec["cagree"].append(((state["prev_c"].float() * (fside == 0)[None]).amax(-1) == rc[f1][:, 0]).float() * 0.5 + ((state["prev_c"].float() * (fside == 1)[None]).amax(-1) == rc[f1][:, 1]).float() * 0.5)
@@ -259,9 +283,14 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
             ent.write_root_link_velocity_to_sim(torch.cat((v[idk] + dv, w[idk]), -1), env_ids=idk)
             kicked = env.state()[2][idk, :2].norm(dim=-1); push_seen[idk] = kicked
         if bool(env.done_eval.all()):
-            break
+            if PH is None:
+                break
+            if n_legacy is None:                               # V2.8: keep simulating (no auto-reset in eval mode) so the relative criteria can judge the whole clip
+                n_legacy = step + 1; legacy_over = torch.ones((), dtype=torch.bool, device=dev)
     sim.step = real_step
     S = {k: torch.stack(v, 0) for k, v in rec.items()}      # (steps, N)
+    if PH is not None and n_legacy is not None:
+        S = {k: v[:n_legacy] for k, v in S.items()}; fail_hist = fail_hist[:n_legacy]
     Tn = S["mpjpe"].shape[0]
     stepi = torch.arange(Tn, device=dev)[:, None]
     fidx = stepi + 1                                      # reference frame index after the step
@@ -306,7 +335,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         )
     nom = rows["nominal"]; rob = [rows[c] for c in ROBUST]
     g = lambda k: [r[k] for r in rob if r[k] is not None]
-    surv_rob = float(np.mean([r["survival"] for r in rob]))
+    surv_rob = float(np.mean([r["survival"] for r in rob])) if rob else float(nom["survival"])   # (V2.8 `conds` subset without robust conditions: fall back to nominal)
     tilt_st = float(np.mean(g("tilt_p95_rad"))) if g("tilt_p95_rad") else 1.0
     slip_m = float(np.mean(g("foot_slip_mps"))) if g("foot_slip_mps") else 1.0
     sat_m = float(np.mean(g("torque_sat_frac"))) if g("torque_sat_frac") else 1.0
@@ -341,9 +370,39 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         graded[name] = dict(frac_mean=float(frac[sl].mean()), frac_min=float(frac[sl].min()), survival=float((~anyf[sl]).float().mean()),
                             mpjpe_alive_mm=1000 * float(mp_alive[sl][has[sl]].mean()) if bool(has[sl].any()) else None)
     out["graded"] = dict(version=1, dance_seconds=dlen / 50.0, per_cond=graded)
+    if PH is not None:
+        out["phase_aware"] = _phase_aware(phase, PH, motion, robot, kin, reps, [c for c, _ in CONDS], out)
     del env
     torch.cuda.empty_cache()
     return out
+
+
+def _phase_aware(phase, PH, motion, robot, kin, reps, names, out):
+    """V2.8 opt-in: relative-to-reference verdict + per-phase metrics of every env (pmpipe.evalpa).  Adds keys only; `scores` is untouched unless include_in_combined > 0
+    (then `scores.combined_legacy` keeps the old number and `scores.combined` = (1-w)*combined_legacy + w*nominal phase score)."""
+    from . import evalpa as EPA
+    crit = EPA.RelCriteria(**(phase.get("criteria") or {}))
+    cs = int(motion.clip_start[0]); T = int(motion.clip_len[0])
+    sl = slice(cs, cs + T)
+    side = EPA.load_side(phase["sidecar"], T)
+    ref = dict(root_p=motion.root_p[sl].cpu().numpy().astype(float), root_q=mat_to_quat(motion.root_R[sl]).cpu().numpy().astype(float), body_p=motion.body_p[sl].cpu().numpy().astype(float),
+               q=motion.q[sl].cpu().numpy().astype(float), T=T)
+    arr = {}
+    for k, v in PH.items():
+        if k == "com" and (not v or v[0] is None):
+            arr[k] = None; continue
+        arr[k] = torch.stack(v, 0).cpu().numpy().astype(float)
+    lim = dict(q_lo=kin.q_lo.cpu().numpy(), q_hi=kin.q_hi.cpu().numpy())
+    pc = EPA.analyze_envs(arr, ref, side, reps, names, crit, lim, keep_runs=bool(phase.get("keep_runs")))
+    pa = dict(version=1, sidecar=str(phase["sidecar"]), criteria=EPA.asdict(crit), score_weights=EPA.SCORE_W, per_cond=pc, frame_index="trace row j = reference frame j+1 of the padded clip (PAD=50)",
+              note="rows of the trace are NOT truncated at the legacy termination; legacy keys of this JSON are computed on the legacy-truncated rollout (unchanged)")
+    w = float(phase.get("include_in_combined", 0.0) or 0.0)
+    ps = pc["nominal"].get("phase_score")
+    if w > 0 and ps is not None:
+        out["scores"]["combined_legacy"] = out["scores"]["combined"]
+        out["scores"]["combined"] = (1 - w) * out["scores"]["combined"] + w * ps
+        pa["include_in_combined"] = w
+    return pa
 
 
 def main():

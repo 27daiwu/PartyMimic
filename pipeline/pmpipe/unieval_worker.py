@@ -81,7 +81,17 @@ def simulate(job):
             e = rng.normal(0, nzd, 3); quat = pm_stack.qmul(quat, np.array([1.0, e[0] / 2, e[1] / 2, e[2] / 2])); quat = quat / np.linalg.norm(quat)
         return q, dq, gyro, quat
     q_, dq_, g_, quat_ = read(); q_hold = q_.copy()
-    st = S.Stack(onnx, P, M); st.reset(q_, dq_, g_, quat_, False)
+    if job.get("policy") in ("stand", "replay"):   # V2.8 controls (no network): "stand" = hold the start pose; "replay" = open-loop PD on the reference joint angles (next frame)
+        class _Ctl:
+            def __init__(self): self.M = M; self.k = 0
+            def reset(self, *a): self.k = 0
+            def tick(self, q, dq, gyro, quat):
+                self.k += 1
+                qt = q0.copy() if job["policy"] == "stand" else M["jp"][min(self.k, T - 1)].astype(np.float64)
+                return np.zeros(29), qt
+        st = _Ctl(); st.reset()
+    else:
+        st = S.Stack(onnx, P, M); st.reset(q_, dq_, g_, quat_, False)
     Gd = S.Guard(P, "new")
     steps = T - 1
     push = spec.get("push"); push_tick = int(round(PAD + push[2] * (T - 2 * PAD))) if push else -1
@@ -90,6 +100,14 @@ def simulate(job):
              sat=np.zeros((steps, 29)), tau_peak=np.zeros((steps, 29)), guard_dev=np.zeros(steps),
              pen_a=np.zeros((steps, 4)), pen_b=np.zeros((steps, 4)), clr=np.zeros((steps, 4, 14), np.float32), pxy=np.zeros((steps, 4, 14, 2), np.float32),
              clr50=np.zeros((steps, 14), np.float32), pxy50=np.zeros((steps, 14, 2), np.float32))
+    rt = None
+    if job.get("rel"):   # V2.8 opt-in: phase-aware relative-to-reference fell rule (pmpipe.evalpa) replaces the absolute one as the STOP criterion; the legacy fall time is still recorded
+        from pmpipe import evalpa as EPA
+        Ms = np.load(padded, allow_pickle=True); Mr = dict(root_p=Ms["body_pos_w"][:, 0].astype(float), root_q=Ms["body_quat_w"][:, 0].astype(float))
+        R0, Rq = U.quat_to_R(quat0), U.quat_to_R(M["rq"][0].astype(np.float64))
+        yaw_off = U.yaw_of_R(R0) - U.yaw_of_R(Rq)          # heading of the start pose relative to the reference start (arbitrary for the "real" starts)
+        rt = EPA.RelTick(Mr, EPA.load_side(job["rel"]["sidecar"], len(Mr["root_p"])), EPA.RelCriteria(**(job["rel"].get("criteria") or {})), yaw_off=yaw_off)
+        R["com"] = np.zeros((steps, 3)); legacy_fell = None
     pipe = [q0.copy()] * dsub; fell = None; n_done = 0; run_max = -1.0; attrib = None; f6 = np.zeros(6)
     for k in range(steps):
         t = k * 0.02
@@ -138,10 +156,21 @@ def simulate(job):
         xp = d.geom_xpos[fg]; ax = d.geom_xmat[fg].reshape(-1, 3, 3)[:, :, 2]; sgn = np.where(ax[:, 2] > 0, -1.0, 1.0); pt = xp + ax * (sgn * fhalf)[:, None]
         R["clr50"][k] = pt[:, 2] - frad - floor_z; R["pxy50"][k] = pt[:, :2]
         n_done = k + 1
+        if rt is not None:
+            R["com"][k] = d.subtree_com[1]
+            if legacy_fell is None and (R["tilt"][k] > 1.0 or d.qpos[2] < 0.45):
+                legacy_fell = (k + 1) * 0.02
+            if rt.step(k, d.qpos[3:7], float(d.qpos[2]))[0]:
+                fell = (k + 1) * 0.02
+                break
+            continue
         if R["tilt"][k] > 1.0 or d.qpos[2] < 0.45:
             fell = (k + 1) * 0.02
             break
     meta = dict(fell_t=fell, n=n_done, steps=steps, T=T, start_pose=start_pose, attrib=attrib, joint_names=list(names), floor_z=floor_z)
+    if rt is not None:
+        meta.update(rel=True, yaw_off=yaw_off, legacy_fell_t=legacy_fell, success_rel=bool(rt.first_fail is None), fail_tick_rel=None if rt.first_fail is None else rt.first_fail[0],
+                    fail_reason_rel=None if rt.first_fail is None else rt.first_fail[1], limits=dict(q_lo=P["pos_lo"], q_hi=P["pos_hi"], vel_lim=P["vel_lim"]))
     return R, meta
 
 
@@ -149,7 +178,7 @@ def job_entry(job):
     t0 = time.time()
     try:
         R, meta = simulate(job)
-        rec = U.run_metrics(dict(cond=job["cond"], kind=job["kind"], start=job["start"], idx=job["idx"], seed=job["seed"]), R, meta, U.load_ref(job["padded"]))
+        rec = U.run_metrics(dict(cond=job["cond"], kind=job["kind"], start=job["start"], idx=job["idx"], seed=job["seed"]), R, meta, U.load_ref(job["padded"]), rel=job.get("rel"))
         if job.get("traces_dir"):
             np.savez_compressed(Path(job["traces_dir"]) / f"{job['cond']}_{job['start']}{job['idx']:02d}.npz", start_pose=meta["start_pose"], **R)
         rec["wall_s"] = round(time.time() - t0, 1)

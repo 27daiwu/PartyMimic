@@ -511,7 +511,7 @@ def cmd_validate(a):
     if a.it and not (run.final / f"assets/it{a.it:06d}/policy.onnx").exists():
         from .post import export_model
         export_model(run, a.it, _eval_cfg(a, run), _deploy_cfg(a, run), Logger(run.logs / "post.log"))
-    res = unieval.validate(run, cfg_name=a.cfg, it=a.it, conds=a.conds, n_ref=a.n_ref, n_real=a.n_real, procs=a.procs, traces=a.traces)
+    res = unieval.validate(run, cfg_name=a.cfg, it=a.it, conds=a.conds, n_ref=a.n_ref, n_real=a.n_real, procs=a.procs, traces=a.traces, phase_aware=getattr(a, "phase_aware", False))
     v = res.get("verdict") or {}
     print(f"[pm] unified validation: {run.reports / 'UNIFIED_EVAL.md'}\n     {res['by_group']['all']['n']} runs; existing survival gates (independent set): "
           f"{'PASS' if v.get('existing_gates_pass') else 'FAIL'}; 5 mm penetration guard: {'PASS' if v.get('penetration_guard_pass') else 'FAIL'}; (report only: admission unchanged)")
@@ -597,6 +597,18 @@ def cmd_postprocess(a):
     m = r["metrics"]; bad = [i["name"] for i in m["invariants"] if not i["passed"]]
     print(f"[pm] postprocess {plan.status.upper()} OK ({plan.profile}: {'+'.join(plan.steps)}): invariants {sum(i['passed'] for i in m['invariants'])}/{len(m['invariants'])}{' FAILED ' + str(bad) if bad else ''}\n     motion: {r['paths']['npz']}\n"
           f"     padded training clip (use as run motion_dir): {r['paths']['padded_dir']}\n     report: {m.get('report')}\n     metrics: {r['report_dir'] / 'metrics.json'}")
+
+
+def cmd_motionproc(a):
+    """V2.8: unified motion processing (phase labels / dynamics diagnostics / refine / recon); thin wrapper of pmpipe.motionproc.cli.run_cli. The source NPZ is only read; outputs go to a NEW directory."""
+    from .motionproc import cli as MPC
+    d = _dance(a); src = Path(a.src) if a.src else d.npz
+    if not src.exists():
+        die(f"{src} not found: run `./pm prepare {d.name}` first (or give --in NPZ)")
+    out = Path(a.out) if a.out else d.motions / f"{d.name}_mp"
+    cfg = MPC.build_cfg(a.cfg, a.set, a.recon_target, a.no_padded, a.no_figs, a.name or d.name, True if a.write_npz else None)
+    rep = MPC.run_cli(src, out, a.steps, cfg)
+    print(f"[pm] motionproc OK: flights {[tuple(f['window']) for f in rep['summary']['flights']]}, warnings {len(rep['warnings'])}\n     report: {out / 'report.md'}\n     outputs: {json.dumps({k: v for k, v in rep['outputs'].items() if isinstance(v, str)}, ensure_ascii=False)}")
 
 
 def cmd_scan(a):
@@ -726,7 +738,18 @@ def cmd_run(a):
         # up to a cap that grows with the dance length. Numeric / reward-hack failures, collapse, or no improving trend (patience) still stop the run. See gate_decide().
         every = int(ecfg0.get("periodic", {}).get("every", 2000))
         dance_s = _dance_seconds(d)
-        cap_it = min(gate_cap_iterations(dance_s, every), target0)
+        pa_gate = bool((ecfg0.get("phase_aware") or {}).get("enabled"))   # V2.8 opt-in (eval config `phase_aware.enabled`); default off = V2.2 behaviour bit for bit
+        dyn = False
+        if pa_gate:
+            from .evalpa import find_sidecar, load_side, is_dynamic
+            from .core import REPO as _R  # noqa: F401
+            sc = find_sidecar(d.padded_npz)
+            if sc is not None:
+                import numpy as _np
+                with _np.load(d.padded_npz, allow_pickle=True) as z:
+                    dyn = is_dynamic(load_side(sc, len(z["joint_pos"])), z["body_quat_w"][:, 0])["dynamic"]
+            log("V2.8 phase-aware gate", sidecar=str(sc), dynamic_motion=dyn)
+        cap_it = min(gate_cap_iterations(dance_s, every, dyn=dyn), max(target0, 0))
         points = [it for it in range(gate_it, cap_it + 1, every)] or [gate_it]
         log("V2.2 adaptive short-run gate", points=points, cap_it=cap_it, dance_s=round(dance_s, 1), full_target=target0)
         a_train.marker = "gate_stage_done"
@@ -745,7 +768,7 @@ def cmd_run(a):
             s1 = live_session(run)
             if s1 and "train" in tmux_windows(s1):
                 tmux_kill_window(s1, "train")
-            verdict, why, m, ev = _gate_on_checkpoint(run, d, it, cap_it, prev, log)
+            verdict, why, m, ev = _gate_on_checkpoint(run, d, it, cap_it, prev, log, phase_aware=pa_gate)
             table.append((it, verdict, why, m))
             (run.reports / "SHORT_RUN_GATE.md").write_text(format_gate_report(table, cap_it, dance_s))
             log(f"gate it{it}: {verdict}", reasons=why)
@@ -852,7 +875,7 @@ def _wait_stage(run: Run, d: Dance, marker: str, log, poll: int = 20):
     log("stage 1 finished", it=run.iteration())
 
 
-def _gate_on_checkpoint(run: Run, d: Dance, it: int, cap_it: int, prev: list, log, timeout_s: int = 3 * 3600) -> tuple[str, list, dict, dict]:
+def _gate_on_checkpoint(run: Run, d: Dance, it: int, cap_it: int, prev: list, log, timeout_s: int = 3 * 3600, phase_aware: bool = False) -> tuple[str, list, dict, dict]:
     """Wait for the (daemon's) evaluation of ckpt_<it> + baseline, then apply gate_decide(). Missing evaluation => run it here; never default to PASS.
     Returns (verdict PASS|CONTINUE|FAIL, reasons, metrics, evaluation json)."""
     need = [run.eval / "ckpt_000000.json", run.eval / f"ckpt_{it:06d}.json"]
@@ -870,7 +893,7 @@ def _gate_on_checkpoint(run: Run, d: Dance, it: int, cap_it: int, prev: list, lo
         time.sleep(20)
     e0, e1 = read_json(run.eval / "ckpt_000000.json"), read_json(run.eval / f"ckpt_{it:06d}.json")
     rows = [r for r in run.train_rows() if int(float(r["iteration"])) <= it]
-    verdict, why, m = gate_decide(it, e1, e0, prev, rows, cap_it)
+    verdict, why, m = gate_decide(it, e1, e0, prev, rows, cap_it, phase_aware=phase_aware)
     return verdict, why, m, e1
 
 
@@ -887,12 +910,26 @@ GATE = dict(
     prog_step_err=0.03,       # ... or 3 % lower error
     patience=2,               # consecutive observation points without progress => FAIL
     sec_per_cap_unit=20.0,    # cap = every * (1 + ceil(dance_seconds / 20)) iterations
+    # ---- V2.8 phase-aware gate (opt-in; none of these is used unless `phase_aware=True` / `dyn` is passed) ----
+    dyn_cap_mult=2,           # cap of a motion with a high-dynamic window = dyn_cap_mult x the length-based cap ...
+    dyn_cap_floor_it=8000,    # ... and never below this many iterations (TYT 4.5 s: 4000 -> 8000; KUN 36.9 s: 6000 -> 12000). Evidence: E report 1.5 G1 - TYT's 4000 it cost 0.18 h and the cap hit while "still
+                              # improving"; KUN's term_frac only began to fall after it 3000 (0.45 -> 0.16 @3-4k -> 0.03 @6k). 8000 it ~ 0.4 h at the TYT speed.
+    pa_prog_frac=0.10,        # phase-aware progress vs the baseline: >= 10 % of the headroom of ANY of reach_frac / flight retention / CoM-rise retention / rotation retention closed ...
+    pa_prog_step=0.03,        # ... vs the previous point: +0.03 absolute of any of them
+    pa_pass_score_gain=5.0,   # PASS: phase_score >= baseline + 5 (replaces `combined >= baseline + 5`)
 )
+PA_KEYS = ("reach_frac", "flight_duration_retention", "com_rise_retention", "rot_retention_window")
 
 
-def gate_cap_iterations(dance_s: float, every: int = 2000, p: dict = GATE) -> int:
+def gate_cap_iterations(dance_s: float, every: int = 2000, p: dict = GATE, dyn: bool = False) -> int:
+    """observation cap of the adaptive gate.  Default (dyn=False) is the V2.2 rule, unchanged.  V2.8 opt-in `dyn=True` (the motion contains a flight / flip window, see
+    evalpa.is_dynamic): max(dyn_cap_mult x the length-based cap, dyn_cap_floor_it) -- the shorter and more dynamic a motion is, the LESS budget the V2.2 rule gave it."""
     import math
-    return int(every * (1 + math.ceil(max(dance_s, 1.0) / p["sec_per_cap_unit"])))
+    base = int(every * (1 + math.ceil(max(dance_s, 1.0) / p["sec_per_cap_unit"])))
+    if not dyn:
+        return base
+    cap = max(int(p["dyn_cap_mult"] * base), int(p["dyn_cap_floor_it"]))
+    return int(math.ceil(cap / every) * every)
 
 
 def _dance_seconds(d: Dance) -> float:
@@ -901,24 +938,47 @@ def _dance_seconds(d: Dance) -> float:
         return max(len(z["joint_pos"]) - 100, 1) / 50.0
 
 
-def _gate_nom(e: dict):
+def _pa_cond(e: dict, c: str = "nominal"):
+    return (((e.get("phase_aware") or {}).get("per_cond") or {}).get(c))
+
+
+def _gate_nom(e: dict, pa: bool = False):
+    if pa:   # V2.8: reach_frac = share of the dance reached before the first RELATIVE failure (phase-aware), error = XY/yaw-anchored MPJPE over those frames
+        g = _pa_cond(e)
+        return (g["reach_frac"], g.get("mpjpe_alive_mm")) if g and g.get("reach_frac") is not None else (None, None)
     g = (e.get("graded") or {}).get("per_cond", {}).get("nominal")
     return (g["frac_mean"], g.get("mpjpe_alive_mm")) if g else (None, None)
 
 
-def _gate_rob_frac(e: dict):
+def _gate_rob_frac(e: dict, pa: bool = False):
+    if pa:
+        pc = (e.get("phase_aware") or {}).get("per_cond") or {}
+        v = [r["reach_frac"] for k, r in pc.items() if k != "nominal" and r.get("reach_frac") is not None]
+        return sum(v) / len(v) if v else None
     pc = (e.get("graded") or {}).get("per_cond") or {}
     v = [r["frac_mean"] for k, r in pc.items() if k != "nominal"]
     return sum(v) / len(v) if v else None
 
 
-def gate_progress(cur: dict, ref: dict, p: dict = GATE, vs_baseline: bool = True) -> tuple[bool, str, dict]:
-    """Did `cur` improve on `ref` (the baseline, or the previous observation point)? Graded survival and the tracking error on the frames before the first termination."""
-    fc, ec = _gate_nom(cur)
-    fr, er = _gate_nom(ref)
+def gate_progress(cur: dict, ref: dict, p: dict = GATE, vs_baseline: bool = True, pa: bool = False) -> tuple[bool, str, dict]:
+    """Did `cur` improve on `ref` (the baseline, or the previous observation point)? Graded survival and the tracking error on the frames before the first termination.
+    pa=True (V2.8 opt-in): the same rules on the phase-aware nominal block (reach_frac = farthest phase reached before the first relative failure) PLUS any of the flight-quality
+    components (flight duration / CoM rise / rotation retention) improving -- progress that the survived fraction cannot show (TYT: the apex rose 0.84 -> 1.0 m at a fixed death frame)."""
+    fc, ec = _gate_nom(cur, pa)
+    fr, er = _gate_nom(ref, pa)
     if fc is None or fr is None:
         return False, "no graded signal", {}
-    d, why, ok = dict(frac=fc, frac_ref=fr, err=ec, err_ref=er, rob_frac=_gate_rob_frac(cur), rob_frac_ref=_gate_rob_frac(ref)), [], False
+    d, why, ok = dict(frac=fc, frac_ref=fr, err=ec, err_ref=er, rob_frac=_gate_rob_frac(cur, pa), rob_frac_ref=_gate_rob_frac(ref, pa)), [], False
+    if pa:
+        cc, rr = _pa_cond(cur), _pa_cond(ref)
+        for k in PA_KEYS[1:]:
+            a, b = cc.get(k), rr.get(k)
+            if a is None or b is None:
+                continue
+            a, b = min(max(a, 0.0), 1.0), min(max(b, 0.0), 1.0)
+            d[k], d[k + "_ref"] = a, b
+            if (vs_baseline and 1.0 - b > 0.05 and (a - b) / (1.0 - b) >= p["pa_prog_frac"]) or (not vs_baseline and a - b >= p["pa_prog_step"]):
+                ok = True; why.append(f"{k} {b:.2f}->{a:.2f}")
     if vs_baseline:
         if 1.0 - fr > 0.05:
             r = (fc - fr) / (1.0 - fr)
@@ -937,30 +997,41 @@ def gate_progress(cur: dict, ref: dict, p: dict = GATE, vs_baseline: bool = True
     return ok, "; ".join(why) or "no improvement", d
 
 
-def gate_decide(it: int, cur: dict, base: dict, prev: list, log_rows: list, cap_it: int, p: dict = GATE) -> tuple[str, list, dict]:
+def gate_decide(it: int, cur: dict, base: dict, prev: list, log_rows: list, cap_it: int, p: dict = GATE, phase_aware: bool = False) -> tuple[str, list, dict]:
     """Decision at observation iteration `it`: PASS (training continues to the full target), CONTINUE (one more observation window) or FAIL.
     cur / base: evaluator JSONs of `it` and of the pretrained baseline; prev: [(it, eval json, progressed)] of the earlier points of this run; log_rows: train_log rows up to `it`."""
     s, b = cur["scores"], base["scores"]
     sane = all(all(v == v and abs(v) < 1e9 for v in (float(r[k]) for k in ("wm_loss", "pi_loss", "v_loss", "sim_rew"))) for r in log_rows) if log_rows else True
     hack = bool(log_rows) and float(log_rows[-1]["sim_rew"]) >= p["sim_rew_max"]
     fin_eval = all(v == v and abs(v) < 1e9 for v in s.values())
-    nomf, _ = _gate_nom(cur)
+    nomf, _ = _gate_nom(cur, phase_aware)
     legacy = [("训练日志有限", sane), ("评估数值有限", fin_eval), ("nominal 存活 100%", cur["conditions"]["nominal"]["survival"] >= 1.0),
               ("鲁棒存活 >= 基线-0.02", s["survival_robust"] >= b["survival_robust"] - p["pass_robust_slack"]),
               ("综合分 >= 基线+5", s["combined"] >= b["combined"] + p["pass_combined_gain"]), ("平衡分 >= 基线", s["balance"] >= b["balance"]),
               ("nominal MPJPE <= 基线", s["mpjpe_nominal_mm"] <= b["mpjpe_nominal_mm"]), ("sim_rew < 1.2 (无奖励漏洞)", not hack)]
+    if phase_aware:   # V2.8: absolute-tilt / termination-based criteria replaced by their relative-to-reference, phase-aware counterparts (the legacy ones stay in the table for reference)
+        cn, bn = _pa_cond(cur), _pa_cond(base)
+        if cn is None or bn is None:
+            return "FAIL", ["phase-aware gate requested but the evaluation JSON carries no `phase_aware` block (evaluate with the phase_aware_v1 eval config)"], dict(it=it, legacy=legacy, nominal_frac=None, cap_it=cap_it, combined=s["combined"], combined_base=b["combined"])
+        rob = [v["success"] for k, v in cur["phase_aware"]["per_cond"].items() if k != "nominal"]; robb = [v["success"] for k, v in base["phase_aware"]["per_cond"].items() if k != "nominal"]
+        sc, sb = cn.get("phase_score"), bn.get("phase_score")
+        legacy = [("训练日志有限", sane), ("评估数值有限", fin_eval), ("nominal 相对参考成功 100%", cn["success"] >= 1.0),
+                  ("鲁棒相对成功 >= 基线-0.02", (sum(rob) / len(rob) if rob else cn["success"]) >= (sum(robb) / len(robb) if robb else bn["success"]) - p["pass_robust_slack"]),
+                  ("分相位分 >= 基线+5", sc is not None and (sb is None or sc >= sb + p["pa_pass_score_gain"])),
+                  ("nominal 锚定 MPJPE(存活帧) <= 基线或基线无值", cn.get("mpjpe_alive_mm") is not None and (bn.get("mpjpe_alive_mm") is None or cn["mpjpe_alive_mm"] <= bn["mpjpe_alive_mm"])),
+                  ("sim_rew < 1.2 (无奖励漏洞)", not hack)]
     m = dict(it=it, legacy=legacy, nominal_frac=nomf, cap_it=cap_it, combined=s["combined"], combined_base=b["combined"])
     if not (sane and fin_eval) or hack:
         return "FAIL", ["numerics / reward-hack sanity check failed (hard stop, no patience)"], m
     if all(c for _, c in legacy):
         return "PASS", ["all legacy criteria met"], m
-    bf, _ = _gate_nom(base)
+    bf, _ = _gate_nom(base, phase_aware)
     if nomf is None or bf is None:
         return "FAIL", ["legacy criteria not met and the evaluation JSONs carry no graded survival signal (pre-V2.2 evaluator): no extension possible"], m
     if nomf < bf - p["collapse_drop"]:
         return "FAIL", [f"collapse: nominal survived fraction {bf:.2f} -> {nomf:.2f} (more than {p['collapse_drop']} below the pretrained baseline)"], m
     ref, vsb = (prev[-1][1], False) if prev else (base, True)
-    prog, why, dd = gate_progress(cur, ref, p, vs_baseline=vsb)
+    prog, why, dd = gate_progress(cur, ref, p, vs_baseline=vsb, pa=phase_aware)
     m["progress"] = dict(ok=prog, vs="baseline" if vsb else f"it{prev[-1][0]}", why=why, **dd)
     if it >= cap_it:
         return "FAIL", [f"not passed within the observation cap it{cap_it} ({'still improving' if prog else 'no improvement'})"], m
@@ -1103,6 +1174,7 @@ def build_parser():
     s = add("validate", cmd_validate, "V2.2：统一独立验证（还原度/稳定性/穿透/滑移/根漂移/力矩饱和，独立工况集，CPU）→ reports/UNIFIED_EVAL.md；仅报告，不改准入")
     s.add_argument("--it", type=int, default=None, help="验证的迭代（默认=准入最终模型）"); s.add_argument("--cfg", default="unified_v1"); s.add_argument("--conds", default="all", help="all | envelope | stress | 逗号分隔")
     s.add_argument("--n-ref", type=int, default=None); s.add_argument("--n-real", type=int, default=None); s.add_argument("--procs", type=int, default=16); s.add_argument("--traces", action="store_true")
+    s.add_argument("--phase-aware", action="store_true", help="V2.8 opt-in: relative-to-reference success + per-phase metrics (needs the padded clip's X.phase.npz); default off")
     s.add_argument("--strict", action="store_true", help="既有存活门槛（独立集）未过时返回码 1（默认总是 0）"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = add("finetune", cmd_finetune, "V1.6：基于已训练 run 的完整状态(last.pt)在指定动作目录上微调（resume 式：保留优化器/EMA/迭代数；tmux+监督器+评估守护）")
     s.add_argument("--from-ckpt", default="40000", help="起点：迭代数 | ckpt_*.pt | last.pt 路径（自动解析到同迭代的完整状态文件）"); s.add_argument("--motion-dir", default=None, help="padded 动作目录（默认=原始 <舞蹈>_padded）")
@@ -1139,6 +1211,11 @@ def build_parser():
     s.add_argument("--profile", default=None, help=f"profile：{' | '.join(PPC.PROFILES)}（默认 conservative；只有 conservative 标记为已验证，其余 EXPERIMENTAL）"); s.add_argument("--pp-steps", default=None, help="显式步骤（覆盖 profile）：逗号分隔 smooth,velocity,ankle,contact,slip,root,ground")
     s.add_argument("--pp-root-mode", default="xyz", choices=["xy", "xyz", "repair", "pin-ik"]); s.add_argument("--tag", default=None, help="输出名后缀（默认=profile 名或步骤列表）"); s.add_argument("--src", default=None); s.add_argument("--force", action="store_true")
     s.add_argument("--video", action="store_true", help="另渲染 原始 vs 后处理 并排对照 mp4（MuJoCo EGL，CPU）"); s.add_argument("--allow-qa-fail", action="store_true", help="slip 步骤的 contact_refine 冻结 QA 门未通过时仍落盘（EXPERIMENTAL）"); s.add_argument("--no-labels", action="store_true"); s.add_argument("--params", default=None)
+    s = add("motionproc", cmd_motionproc, "V2.8：统一动作处理（阶段标签 phase / 动力学诊断 diag / 精修 refine / 重构 recon；只读源 NPZ，写新目录 motions/<舞蹈>_mp/ 或 --out，含 report.md/json、*.phase.npz）")
+    s.add_argument("--in", dest="src", default=None, help="源 50Hz NPZ（默认 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）"); s.add_argument("--out", default=None, help="输出目录（默认 results/<舞蹈>/motions/<舞蹈>_mp/）")
+    s.add_argument("--steps", default="phase,diag", help="逗号分隔，按序执行：phase,diag,refine,recon（refine/recon 由 motionproc.refine/recon 注册）"); s.add_argument("--recon-target", default=None, choices=["keep_duration", "keep_rise", "g1_feasible"])
+    s.add_argument("--name", default=None); s.add_argument("--cfg", default=None, help="JSON 配置文件"); s.add_argument("--set", nargs="*", default=None, help="覆盖配置 a.b=value（JSON 值），如 phase.c_h=0.04")
+    s.add_argument("--no-padded", action="store_true"); s.add_argument("--no-figs", action="store_true"); s.add_argument("--write-npz", action="store_true", help="分析类步骤也写 <名>_mp.npz（默认仅动作被修改时写）")
     sub.add_parser("doctor", help="环境自检").set_defaults(fn=cmd_doctor)
     sub.add_parser("list", help="已有舞蹈/run").set_defaults(fn=cmd_list)
     return p

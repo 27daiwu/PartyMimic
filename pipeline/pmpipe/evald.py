@@ -113,7 +113,16 @@ def main():
             for it, c, dst in todo:
                 time.sleep(2)
                 log("evaluating", c.name)
-                r = E.evaluate(str(c), motion_dir, reps, seed)
+                pa_cfg = ecfg.get("phase_aware") or {}
+                phase = None
+                if pa_cfg.get("enabled"):   # V2.8 opt-in (eval config `phase_aware.enabled: true`): + relative-to-reference per-phase block in the JSON; legacy keys unchanged
+                    from .evalpa import find_sidecar
+                    sc = pa_cfg.get("sidecar") or find_sidecar(motion_dir)
+                    if sc is None:
+                        log("phase_aware enabled but no phase sidecar next to", motion_dir, "-> evaluating without it")
+                    else:
+                        phase = dict(sidecar=str(sc), include_in_combined=float(pa_cfg.get("include_in_combined", 0.0)), criteria=pa_cfg.get("criteria"))
+                r = E.evaluate(str(c), motion_dir, reps, seed, phase=phase)
                 run.eval.mkdir(parents=True, exist_ok=True)
                 tmp = dst.with_suffix(".tmp"); tmp.write_text(json.dumps(r, indent=1)); os.replace(tmp, dst)
                 s = r["scores"]

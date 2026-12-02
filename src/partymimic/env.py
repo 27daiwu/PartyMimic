@@ -104,6 +104,7 @@ class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
     v19_soft_sat = None  # V1.9 (B2): callable target -> soft-saturated target (set by train.py --v19_soft_sat_margin); None = off
+    pa = None  # V2.8 (T1): partymimic.phase_tables.PhaseAware (train.py sets it with --pa_sample); None = the V2.7 reset sampling / reset noise bit for bit
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
@@ -208,7 +209,11 @@ class TrackingSim:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        pa = self.pa if (self.pa is not None and self.pa.cfg.sample) else None
+        if pa is None:
+            soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        else:  # V2.8 --pa_sample: lower temperature and a cap on one bin's share (short clips: the winner took 93.5% of the softmax mass)
+            soft = pa.cap_softmax(torch.softmax(-pa.cfg.soft_temp * self.bin_G / self.G_max, 0))
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
         else:
@@ -218,6 +223,9 @@ class TrackingSim:
             probs = (1 - self.alloc_lambda) * floor + self.alloc_lambda * self.alloc.bin_probs()
         else:
             probs = 0.5 * floor + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+        if pa is not None:  # bins made of padded hold frames carry less mass, bins with take-off / landing windows more (mean frame weight of the bin)
+            probs = probs * pa.bin_scale
+            probs = probs / probs.sum()
         if self.fail_reset > 0:
             fail = torch.zeros_like(self.bin_fail).index_add_(0, self.bin_prev, self.bin_fail)
             fail = fail / fail.sum().clamp(min=1e-6)
@@ -229,10 +237,21 @@ class TrackingSim:
         bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
         clip_end = m.clip_end[m.bin_clip[bins]]
+        if pa is not None:  # frame inside the bin ~ frame weight (hold frames down, the windows before take-off / landing up)
+            return pa.draw_frames(bins, n, clip_end), bins
         end = torch.minimum(start + 50, clip_end)  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         # a clip's last bin can hold only its last frame (start == clip_end)
         return torch.minimum(f, clip_end - 1), bins
+
+    def _noise_scale(self, frames: torch.Tensor):
+        """V2.8 --pa_sample: factor on the rotation / velocity reset noise inside the take-off / flight / landing windows. The reset always writes the REFERENCE root linear and
+        angular velocity and joint velocities (ref_state), so an airborne reset carries the reference momentum; the noise around it shrinks (reset_noise_scale) instead of
+        being forbidden. Identity when the option is off."""
+        if self.pa is None or not self.pa.cfg.sample:
+            return lambda x: x
+        s = self.pa.noise_scale[frames].unsqueeze(-1)
+        return lambda x: x * s
 
     def _oem_start(self, q: torch.Tensor, frames: torch.Tensor):
         """P4: with probability dr.reset_oem_prob an episode starting in the first dr.reset_oem_frames frames of its clip starts from a
@@ -262,15 +281,16 @@ class TrackingSim:
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        ns = self._noise_scale(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
-            R = so3_exp(u(c.reset_rot)) @ R
-            v = v + u(c.reset_lin_vel)
-            w = w + u(c.reset_ang_vel)
+            R = so3_exp(ns(u(c.reset_rot))) @ R
+            v = v + ns(u(c.reset_lin_vel))
+            w = w + ns(u(c.reset_ang_vel))
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
-                qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+                qd = qd + ns(torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel))
         q, oem = self._oem_start(q, frames)
         p = p - torch.stack([torch.zeros_like(p[:, 0]), torch.zeros_like(p[:, 0]), 0.06 * oem.float()], -1)  # OEM stance is lower than the SSB start
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
@@ -309,15 +329,16 @@ class TrackingSim:
         else:
             bins = m.frame_bin[frames]
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        ns = self._noise_scale(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(N, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
-            R = so3_exp(u(c.reset_rot)) @ R
-            v = v + u(c.reset_lin_vel)
-            w = w + u(c.reset_ang_vel)
+            R = so3_exp(ns(u(c.reset_rot))) @ R
+            v = v + ns(u(c.reset_lin_vel))
+            w = w + ns(u(c.reset_ang_vel))
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
-                qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+                qd = qd + ns(torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel))
         q, oem = self._oem_start(q, frames)
         p = p - torch.stack([torch.zeros_like(p[:, 0]), torch.zeros_like(p[:, 0]), 0.06 * oem.float()], -1)  # OEM stance is lower than the SSB start
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)

@@ -9,6 +9,7 @@ from typing import Callable
 import numpy as np
 import torch
 
+from . import phase_io
 from .kinematics import Kinematics
 from .robot import MotionArrays, RobotSpec
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
@@ -43,12 +44,15 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 
 
 class MotionLib:
-    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
+    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
+                 phase_dir: str | None = None):
+        """``phase_dir`` (V2.8): optional directory searched first for the ``<clip>.phase.npz`` sidecars (see phase_io); the clip's own placement is the fallback."""
         self.device = device
         self.files = list(files)
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
         lens = []
+        sidecars = []  # V2.8: per clip the resampled phase sidecar dict or None
         for f in files:
             p, quat, j, src_fps = load_motion(f)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
@@ -64,6 +68,12 @@ class MotionLib:
             quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
             lens.append(n)
+            sc = phase_io.find_sidecar(f, phase_dir)
+            if sc is not None:
+                d = phase_io.read_sidecar(sc, T_src, src_fps)
+                sidecars.append((phase_io.resample_sidecar(d, t.numpy().astype(np.float64)), d["meta"], str(sc)))
+            else:
+                sidecars.append(None)
         self.clip_len = torch.tensor(lens, device=device)
         self.clip_start = torch.cumsum(torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0).to(device)  # dtype: one clip gives an empty (float) tensor
         self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
@@ -112,6 +122,44 @@ class MotionLib:
             s = bin_start[b]
             e = min(s + BIN_FRAMES, int(self.clip_end[c]) + 1)
             self.frame_bin[s:e] = b
+        self._attach_phase(sidecars)
+
+    # ---- V2.8 (T1): per-frame phase labels of the `X.phase.npz` sidecar; None / absent = the V2.7 motion library, bit for bit
+    phase = None  # (N,) long [0 support, 1 takeoff, 2 flight, 3 landing] (clips without a sidecar: 0)
+    ph_flight_id = None  # (N,) long, -1 none
+    ph_contact = None  # (N, 2) float [left, right foot contact]
+    ph_ground = None  # (N,) local ground height [m]
+    ph_com = None  # (N, 3) reference CoM of the labeller
+    ph_com_vel = None
+    ph_ang_mom = None
+    ph_valid = None  # (N,) bool: the frame's clip has a sidecar
+    phase_meta: dict | None = None  # clip name -> sidecar meta (label version, source sha, code head)
+
+    def _attach_phase(self, sidecars: list) -> None:
+        if not any(sc is not None for sc in sidecars):
+            return
+        dev, N = self.device, self.num_frames
+        phase = torch.zeros(N, dtype=torch.long)
+        fid = torch.full((N,), -1, dtype=torch.long)
+        contact, prob = torch.zeros(N, 2), torch.zeros(N, 2)
+        ground, com, cv, am = torch.zeros(N), torch.zeros(N, 3), torch.zeros(N, 3), torch.zeros(N, 3)
+        valid = torch.zeros(N, dtype=torch.bool)
+        self.phase_meta = {}
+        for c, sc in enumerate(sidecars):
+            if sc is None:
+                continue
+            d, meta, path = sc
+            s0, e0 = int(self.clip_start[c]), int(self.clip_end[c]) + 1
+            n = e0 - s0
+            assert len(d["phase"]) == n, (self.names[c], len(d["phase"]), n)
+            phase[s0:e0], fid[s0:e0] = torch.from_numpy(d["phase"]), torch.from_numpy(d["flight_id"])
+            contact[s0:e0], prob[s0:e0] = torch.from_numpy(d["contact"]), torch.from_numpy(d["contact_prob"])
+            ground[s0:e0], com[s0:e0] = torch.from_numpy(d["ground"]), torch.from_numpy(d["com"])
+            cv[s0:e0], am[s0:e0] = torch.from_numpy(d["com_vel"]), torch.from_numpy(d["ang_mom"])
+            valid[s0:e0] = True
+            self.phase_meta[self.names[c]] = dict(meta, sidecar=path)
+        self.phase, self.ph_flight_id, self.ph_contact, self.ph_contact_prob = phase.to(dev), fid.to(dev), contact.to(dev), prob.to(dev)
+        self.ph_ground, self.ph_com, self.ph_com_vel, self.ph_ang_mom, self.ph_valid = ground.to(dev), com.to(dev), cv.to(dev), am.to(dev), valid.to(dev)
 
     def bin_features(self) -> torch.Tensor:
         """(num_bins, 5) per 1 s bin of the reference: root height mean and std, log(1 + horizontal root speed),
@@ -140,11 +188,11 @@ class MotionLib:
         return torch.cdist(x, c).argmin(1)
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, phase_dir: str | None = None) -> MotionLib:
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
-        return MotionLib(files, kin, device, robot.load_motion)
+            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz, phase_dir)
+        return MotionLib(files, kin, device, robot.load_motion, phase_dir)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the

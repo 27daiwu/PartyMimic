@@ -118,7 +118,8 @@ class V19Terms:
         return (bp_z.unsqueeze(-1) + off_z).amin(-1) - mdp.sole_r
 
     # ------------------------------------------------------------------ reward
-    def __call__(self, mdp, S, B, f, a) -> torch.Tensor:
+    def __call__(self, mdp, S, B, f, a, gate=None) -> torch.Tensor:
+        """``gate`` (V2.8 --pa_reward): optional (...) factor on the slip and swing terms (0 inside the flight window); None = the V1.9 terms unchanged."""
         c = self.cfg
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = B
@@ -131,7 +132,8 @@ class V19Terms:
             hs, vpt, _ = mdp._sole_state(bp, bR, bv, bw)  # (..., 2)
             if c.slip_w != 0:
                 grounded = torch.sigmoid((c.grounded_h - hs) / c.grounded_tau)
-                pen = pen + c.slip_w * (grounded * (1 - torch.exp(-((vpt / c.slip_std) ** 2)))).mean(-1)
+                t_slip = c.slip_w * (grounded * (1 - torch.exp(-((vpt / c.slip_std) ** 2)))).mean(-1)
+                pen = pen + (t_slip if gate is None else gate * t_slip)
             if c.pen_w != 0:
                 pen = pen + c.pen_w * ((torch.relu(-hs - c.pen_tol) / c.pen_scale) ** 2).mean(-1)
         if c.swing_w != 0:
@@ -139,8 +141,9 @@ class V19Terms:
             hs = mdp._sole_state(bp, bR, bv, bw)[0]
             F = mdp.feet
             h_ref = self.sole_height(mdp, m.body_p[f][..., F, 2], m.body_R[f][..., F, :, :])
-            gate = torch.sigmoid((h_ref - c.swing_gate_h) / c.swing_gate_w)
-            pen = pen + c.swing_w * (gate * (1 - torch.exp(-(((hs - h_ref) / c.swing_std) ** 2)))).mean(-1)
+            sgate = torch.sigmoid((h_ref - c.swing_gate_h) / c.swing_gate_w)
+            t_sw = c.swing_w * (sgate * (1 - torch.exp(-(((hs - h_ref) / c.swing_std) ** 2)))).mean(-1)
+            pen = pen + (t_sw if gate is None else gate * t_sw)
         if c.root_drift_w != 0:
             rp = mdp.motion.root_p[f]
             e = (((p[..., :2] - rp[..., :2]) ** 2).sum(-1) + 1e-8).sqrt()

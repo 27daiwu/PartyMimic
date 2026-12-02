@@ -67,8 +67,10 @@ def smoothstep(x):
     x = min(max(x, 0.0), 1.0); return x * x * x * (10 + x * (-15 + 6 * x))
 
 def run(onnx, init, authority=0.3, ramp_s=0.1, run_s=1.0, ref_mode="paused", guard="old", delay_substeps=0, seed=0, push=None,
-        friction=None, kp_scale=1.0, record=True, fall_tilt=1.0, q_hold_mode="init", freeze_at=None, ref_override=None, stack=None, tail_hold_s=0.0, noise=0.0):
-    """init: dict(q, dq, quat, gyro). Returns dict with traces + summary. Control tick 50 Hz, physics 200 Hz."""
+        friction=None, kp_scale=1.0, record=True, fall_tilt=1.0, q_hold_mode="init", freeze_at=None, ref_override=None, stack=None, tail_hold_s=0.0, noise=0.0, rel=None):
+    """init: dict(q, dq, quat, gyro). Returns dict with traces + summary. Control tick 50 Hz, physics 200 Hz.
+    rel (V2.8, opt-in, default None = nothing changes): dict(sidecar=<padded X.phase.npz>, criteria={...}) -> additionally judges the run against the reference with the phase-aware
+    relative criteria of pmpipe.evalpa (needs the padded reference, i.e. ref_override): adds fell_t_rel / success_rel / fail_* keys; fell_t / max_tilt / the legacy success inputs are unchanged."""
     m, qadr, vadr, names = get_model(); d = mujoco.MjData(m); P = load_params()
     if friction is not None:
         for g in range(m.ngeom): m.geom_friction[g, 0] = friction
@@ -86,6 +88,13 @@ def run(onnx, init, authority=0.3, ramp_s=0.1, run_s=1.0, ref_mode="paused", gua
     st.reset(q0, dq0, g0, quat0, ref_mode == "paused")
     kp, kd = P["kp"] * kp_scale, P["kd"]
     steps = int(round((run_s + tail_hold_s) * 50)); log = dict(t=[], tilt=[], act=[], qt=[], qcmd=[], q=[], gyro=[], z=[], tau=[], dq=[])
+    rt = None; fell_rel = None
+    if rel is not None:
+        sys.path.insert(0, os.path.join(PM, "pipeline"))
+        from pmpipe import evalpa as EPA
+        Mr = st.M; R0, Rq = quat_to_mat(np.asarray(quat0, float)), quat_to_mat(np.asarray(Mr["rq"][0], float))
+        yaw0 = math.atan2(R0[1, 0], R0[0, 0]) - math.atan2(Rq[1, 0], Rq[0, 0])          # the robot starts at an arbitrary heading; the reference is played rotated by it (Stack.off)
+        rt = EPA.RelTick(dict(root_p=np.asarray(Mr["rp"], float), root_q=np.asarray(Mr["rq"], float)), EPA.load_side(rel["sidecar"], Mr["T"]), EPA.RelCriteria(**(rel.get("criteria") or {})), yaw_off=yaw0)
     qcmd_pipe = [q0.copy()] * delay_substeps; fell = None; max_tilt = 0; max_gyro = 0; tmax_act = 0; tau_r = 0.0; dq_r = 0.0; mae = []; Mref = st.M; vl = np.where(P['vel_lim'] > 0, P['vel_lim'], 20.0)
     for k in range(steps):
         t = k * 0.02
@@ -110,8 +119,13 @@ def run(onnx, init, authority=0.3, ramp_s=0.1, run_s=1.0, ref_mode="paused", gua
             log["t"].append(t + 0.02); log["tilt"].append(ti); log["act"].append(a); log["qt"].append(qt); log["qcmd"].append(qf)
             log["q"].append(q); log["gyro"].append(gyro); log["z"].append(float(d.qpos[2])); log["tau"].append(tau); log["dq"].append(dq)
         if fell is None and (ti > fall_tilt or d.qpos[2] < 0.45): fell = t + 0.02
+        if rt is not None and fell_rel is None:
+            if rt.step(k, d.qpos[3:7], float(d.qpos[2]))[0]: fell_rel = t + 0.02
     out = dict(max_tilt=max_tilt, max_gyro=max_gyro, max_abs_action=tmax_act, fell_t=fell, final_tilt=tilt_of(d.qpos[3:7]), final_z=float(d.qpos[2]),
                guard=G.stats, tau_ratio=tau_r, dq_ratio=dq_r, mae=(float(np.mean(mae)) if mae else None))
+    if rt is not None:
+        ff = rt.first_fail; fe = rt.first_fell
+        out.update(fell_t_rel=fell_rel, success_rel=bool(ff is None), fail_tick_rel=None if ff is None else ff[0], fail_reason_rel=None if ff is None else ff[1], fell_reason_rel=None if fe is None else fe[1])
     if record: out["log"] = {k: np.array(v) for k, v in log.items()}
     return out
 
