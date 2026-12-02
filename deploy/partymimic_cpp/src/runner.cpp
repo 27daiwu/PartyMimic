@@ -692,6 +692,15 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       if (!clean) { logf("REFUSED: policy state after reset is not clean"); sess.emergency(Fault::INFERENCE, "policy state not clean after reset"); }
       ev_write("tilt_judge_config", "\"lead_in_frames\":" + std::to_string(lead_in_frames) + ",\"ref_mode\":\"" + ref_mode + "\",\"judge\":" + sess.tilt_judge_json());  // V1.6 A1: which instability limits this run used
     }
+    // V2.6.1 dance music / LED strip: publish the predicted instant of dance frame 0 ONCE, before the tick loop (one small atomic file write, ~0.2 ms, never inside the loop). The service (which owns the
+    // audio client) reads it and schedules the music; mono() is the system-wide CLOCK_MONOTONIC. The lead-in of lead_in_frames ticks of DT precedes dance frame 0. Nothing here can fail the run.
+    if (ref_mode == "running" && !check_only && !run_dir.empty()) {
+      const double t_pub = mono();
+      char b[640];
+      snprintf(b, sizeof b, "{\"schema\":1,\"runner_pid\":%d,\"dance\":\"%s\",\"t_take_mono\":%.6f,\"t_dance0_mono\":%.6f,\"lead_in_s\":%.4f,\"dance_s\":%.4f,\"failsafe_s\":%.3f,\"wall\":%.4f}\n",
+               (int)getpid(), P.dance.name.c_str(), t_pub, t_pub + lead_in_frames * DT + 0.0003, lead_in_frames * DT, tl.dance_s, tl.failsafe_s, wall());
+      write_atomic(run_dir + "/dance_t0.json", b);
+    }
     const double t_take = mono();
     double next_t = mono();
     int div_count = 0;

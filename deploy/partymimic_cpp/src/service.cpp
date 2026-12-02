@@ -33,6 +33,7 @@
 #include "pm/link.hpp"
 #include "pm/logtool.hpp"
 #include "pm/remote.hpp"
+#include "pm/audio.hpp"
 #include "pm/tts.hpp"
 #include "pm/exit_policy.hpp"
 #include "pm/version.hpp"
@@ -342,6 +343,7 @@ class Service {
   }
   uint64_t say_(const std::string& text, const char* why = "", bool force = false) {  // ONLY the six whitelisted phrases (pm/tts.hpp) are ever spoken; everything else is logged by its own log line
     svc_event("voice", jstr("text", text) + "," + jstr("why", why) + "," + jstr("state", st_name(m_->state)));
+    if (tts_emergency(text)) av_.end_run(std::string("emergency announcement: ") + text);   // V2.6.1: START x2 / L2+B end the dance: music stops + idle colour at once (non-blocking; the voice worker waits for the stop before it speaks)
     return tts_.say(text, force);
   }
   void write_state();
@@ -436,6 +438,13 @@ class Service {
   int standby_quick_fails_ = 0;
   bool pending_go_ = false;
   double pending_go_t0_ = 0;
+  // ---- V2.6.1 dance music + LED strip (pm/audio.hpp). The runner publishes <run>/dance_t0.json right after the take-over; everything audio runs in the Audio worker threads of THIS process.
+  Audio av_;
+  bool av_on_ = false;
+  struct AvRun { bool armed = false, t0_seen = false; std::string run_dir, dance; double t_arm = 0; } avr_;
+  void av_start();
+  void av_arm();
+  void av_poll(double now);
   void release_gate();
   void announce_gate();   // V1.6: "开始执行" finished? -> ANNOUNCED file (the runner then waits announce_wait_s and takes over)
   // V1.6 announce_wait: GO file written -> runner in phase GO_WAIT (monitoring, NOT in control) -> announcement -> ANNOUNCED file -> runner waits announce_wait_s -> re-verification -> take-over
@@ -828,6 +837,72 @@ Settle Service::settle_status() {
   return x;
 }
 
+// ---------------------------------------------------------------------------------------------------- V2.6.1 dance music + LED strip
+void Service::av_start() {
+  AudioOptions ao;
+  ao.enabled = armed_ && !keytest_ && !a_.has("--no-audio");
+  ao.audio_dir = P_.root + "/audio"; ao.logs_dir = P_.logs;
+  ao.g = P_.cfg.audio;
+  for (auto& d : P_.cfg.dances) if (d.enabled) ao.dances.emplace_back(d.name, d.audio);
+  ao.event = [this](const std::string& kind, const std::string& fields) { svc_event(kind, fields); };
+  ao.tts_busy = [this] { return tts_.busy(); };
+  av_.start(ao);
+  av_on_ = ao.enabled;
+  if (!av_on_) { logf("[audio] disabled (%s)", !armed_ ? "check mode: never dances" : keytest_ ? "--keytest" : "--no-audio"); return; }
+  tts_.set_pre_speak([this](const std::string&) { av_.end_run("emergency announcement", 0.5); });   // the music is stopped BEFORE 急停 / 阻尼模式 is handed to the audio service
+  int n_music = 0;
+  for (auto& d : P_.cfg.dances) if (d.enabled && d.audio.music) { n_music++; logf("[audio] dance %s: music %s offset %.3f s volume %d%%", d.name.c_str(), d.audio.pcm.c_str(), d.audio.offset_s, d.audio.volume); }
+  logf("[audio] light %s (dance colour RGB(%d,%d,%d), idle colour RGB(%d,%d,%d)); %d dance(s) with music; stream chunk %.2f s, lead %.2f s", ao.g.light ? "on" : "off", DANCE_RGB[0], DANCE_RGB[1], DANCE_RGB[2],
+       ao.g.idle_rgb[0], ao.g.idle_rgb[1], ao.g.idle_rgb[2], n_music, ao.g.chunk_s, ao.g.lead_s);
+  av_.prepare_all();
+  av_.recover_light();
+}
+
+// GO (keys released, announcement starts): from now on the runner's dance_t0.json of THIS run is accepted. A mode with a paused reference (hold / exit) never dances: no music, no light.
+void Service::av_arm() {
+  if (!av_on_) return;
+  av_.prepare(cur_dance_);   // re-check the file of this dance (changed on disk -> reloaded now, before the announcement)
+  avr_ = AvRun();
+  avr_.armed = ref_mode_ == "running";
+  avr_.run_dir = run_dir_; avr_.dance = cur_dance_; avr_.t_arm = mono();
+  if (!avr_.armed) svc_event("audio_skipped", jstr("why", "reference mode is " + ref_mode_ + ": no dance, no music, no light"));
+}
+
+// every main-loop pass (<= 20 ms): pick up the runner's dance start, and end the audio of a run that is over - whatever the cause (normal end, START x2, L2+B, fault, runner crash, cancel, service state change)
+void Service::av_poll(double now) {
+  if (!av_on_ || !avr_.armed) return;
+  if (!avr_.t0_seen && !avr_.run_dir.empty()) {
+    std::string doc;
+    if (read_file(avr_.run_dir + "/dance_t0.json", doc)) {
+      const int rp = atoi(json_find_raw(doc, "runner_pid").c_str());
+      const std::string dn = json_find_string(doc, "dance");
+      if (rp != cur_runner_pid_ || dn != avr_.dance) {
+        logf("[audio] dance_t0.json ignored: written by runner pid %d dance '%s', expected pid %d dance '%s'", rp, dn.c_str(), cur_runner_pid_, avr_.dance.c_str());
+        svc_event("audio_t0_ignored", jnum("pid", rp) + "," + jstr("dance", dn));
+        avr_.t0_seen = true;   // never retried: a foreign file is not this run's
+      } else {
+        avr_.t0_seen = true;
+        RunSchedule sc;
+        sc.token = avr_.run_dir; sc.dance = avr_.dance;
+        sc.t_take = atof(json_find_raw(doc, "t_take_mono").c_str());
+        sc.t_dance0 = atof(json_find_raw(doc, "t_dance0_mono").c_str());
+        sc.failsafe_s = atof(json_find_raw(doc, "failsafe_s").c_str());
+        if (!(sc.t_dance0 > 0) || !(sc.t_take > 0)) { logf("[audio] dance_t0.json unreadable: %s", doc.c_str()); svc_event("audio_t0_ignored", jstr("why", "unreadable")); }
+        else {
+          char tb[96]; snprintf(tb, sizeof tb, "\"t_take_mono\":%.6f,\"t_dance0_mono\":%.6f", sc.t_take, sc.t_dance0);
+          svc_event("dance_t0", std::string(tb) + "," + jnum("seen_after_t_take_ms", (now - sc.t_take) * 1e3) + "," + jnum("until_dance0_s", sc.t_dance0 - now) + "," + jnum("failsafe_s", sc.failsafe_s));
+          av_.begin_run(sc);
+        }
+      }
+    }
+  }
+  std::string why;
+  if (!runner_.alive()) why = "runner process ended";
+  else if (runner_phase_ == "EXIT" || runner_phase_ == "REPORTED") why = "runner phase " + runner_phase_ + " (dance over, operator exit or fault)";
+  else if (m_->state != St::RUNNING) why = std::string("service state ") + st_name(m_->state);
+  if (!why.empty()) { av_.end_run(why); avr_.armed = false; }
+}
+
 void Service::reset_run_state() {
   ::unlink(go_file_.c_str());
   ::unlink(announced_file_.c_str());
@@ -938,6 +1013,7 @@ void Service::release_gate() {
       write_atomic(go_file_, b);
       pending_go_ = false;
       log_state("keys released, announcing 开始舞蹈，请保持安全距离; the runner takes control only after the announcement finished + announce_wait_s (ARM -> take-over -> motion window -> hand-back)");
+      av_arm();
       go_ph_.ticket = say_(PH_GO, "go", true);  // force: the take-over waits for THIS announcement
       svc_event("announce_begin", jstr("text", PH_GO) + "," + jnum("ticket", (double)go_ph_.ticket) + "," + jnum("announce_max_s", site_.announce_max_s) + "," + jnum("announce_wait_s", site_.announce_wait_s));
     }
@@ -1177,6 +1253,7 @@ int Service::run() {
   Link link(iface_, domain_, lo);
   link.add_state_listener([this](const LinkState& st) { on_lowstate(st); });
   tts_.start(site_.tts && !a_.has("--no-tts") && !keytest_, site_.tts_volume, site_.announce_s_per_char);
+  av_start();
   if (!keytest_) say_(PH_STARTED, "start");
   if (have_mode_) {
     logf("test mode: %s (%s) ref=%s run_s=%.2f validated=%d%s%s", mode_.name.c_str(), mode_.desc.c_str(), ref_mode_.c_str(), run_s_, (int)mode_.validated, mode_.check_only ? " CHECK ONLY (never armed)" : "", mode_overrides_ ? " [explicit options override the mode: not the validated envelope]" : "");
@@ -1212,6 +1289,7 @@ int Service::run() {
     in_control_ = runner_phase_ == "GO_WAIT" || runner_phase_ == "ARM" || runner_phase_ == "RUN";   // L2+B is spoken from the go announcement on (during GO_WAIT the runner cancels, from ARM on it damps)
     const bool in_control = runner_phase_ == "ARM" || runner_phase_ == "RUN" || runner_phase_ == "GO_WAIT";  // GO_WAIT (V1.6): not in control yet, but a dead guardian must cancel the take-over
     do_acts(m_->tick(now, runner_.alive(), guardian_ok_running() || !in_control, m_->state == St::SETTLE ? settle_status() : Settle(), runner_phase_ == "REPORTED"));
+    av_poll(now);
     if (now - t_g > 0.5) { t_g = now; if (!keytest_) ensure_guardian(); }
     const bool idle_like = m_->state == St::IDLE || m_->state == St::SELECT_WAIT;   // standbys keep warming while the operator selects a dance
     if (!keytest_ && idle_like && !run_active_ && !runner_.alive() && !pending_go_) spawn_standby();  // V1.5.1: model + DDS pre-warm at start-up and after every finished run
@@ -1233,6 +1311,7 @@ int Service::run() {
     }
   }
   logf("service stopping");
+  av_.end_run("service stop");   // music + LED strip first: the hand-back below can take seconds
   if (runner_.alive()) {
     term_child(runner_, "service stop");
     double t_end = mono() + 25;
@@ -1245,6 +1324,7 @@ int Service::run() {
   St s = m_->state;
   if (guardian_.alive() && (s == St::IDLE || s == St::SETTLE || s == St::READY || s == St::LOADING)) term_child(guardian_, "service stop");
   tts_.stop(5.0);
+  av_.shutdown(3.0);
   write_state();
   fast_exit(0);
 }

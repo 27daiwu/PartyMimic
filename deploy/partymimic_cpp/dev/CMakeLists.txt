@@ -11,3 +11,6 @@ add_executable(dds_stress dds_stress.cpp)
 target_link_libraries(dds_stress PRIVATE pm_robot)
 add_executable(golden_actions golden_actions.cpp)
 target_link_libraries(golden_actions PRIVATE pm_policy)
+
+add_executable(audio_test audio_test.cpp)
+target_link_libraries(audio_test PRIVATE pm_robot)

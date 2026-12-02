@@ -23,6 +23,7 @@
 #define PM_HAVE_OFFICIAL_CRC 1
 #endif
 
+#include "pm/audio.hpp"
 #include "pm/runlog.hpp"
 #include "pm/app.hpp"
 #include "pm/identity.hpp"
@@ -101,6 +102,15 @@ int run_selfcheck(int argc, char** argv, const Paths& P0) {
     const bool ok = bounded && ordered && n_start2 == 1 && n_bad == 0 && worst < 0.005;
     rec("2.voice_queue", ok ? "PASS" : "FAIL", fmt("worker speaks in its own thread (worst say() call %.0f us while the speaker blocks 150 ms); queue <= 2 %s; emergency first %s (spoken: %zu phrases, 急停 x%d); duplicate dropped; non-whitelisted phrase not spoken %s", worst * 1e6, bounded ? "OK" : "VIOLATED", ordered ? "OK" : "VIOLATED", order.size(), n_start2, n_bad ? "VIOLATED" : "OK"));
     t.stop(1.0);
+  }
+  {  // 2.audio: config audio blocks + every enabled music file (format / length) + the PCM gain path; information and WARN only: audio never decides whether a dance may run
+    for (auto& d : P.cfg.dances) {
+      if (!d.enabled || !d.audio.music) continue;
+      std::vector<uint8_t> v; std::string e;
+      if (load_pcm_file(P.root + "/audio/" + d.audio.pcm, d.audio.volume, v, e)) rec("2.audio", "PASS", fmt("dance %s: audio/%s %.1f s, offset %+.3f s, volume %d%%; dance %.1f s", d.name.c_str(), d.audio.pcm.c_str(), (double)v.size() / PCM_BYTES_PER_S, d.audio.offset_s, d.audio.volume, d.run_s));
+      else rec("2.audio", "WARN", fmt("dance %s: music configured but audio/%s unusable (%s): this dance runs WITHOUT music", d.name.c_str(), d.audio.pcm.c_str(), e.c_str()));
+      if (d.audio.offset_s < -site.lead_in_s - 1e-9) rec("2.audio", "WARN", fmt("dance %s: offset_s %.3f starts before the take-over (lead_in_s %.2f): the music starts at the take-over instead", d.name.c_str(), d.audio.offset_s, site.lead_in_s));
+    }
   }
   {  // 2.async_run_logger: the run log (compact layout + fault snapshot) never blocks the control thread
     namespace fs = std::filesystem;

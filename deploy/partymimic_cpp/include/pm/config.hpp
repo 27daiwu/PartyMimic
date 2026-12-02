@@ -14,6 +14,8 @@
 //       params: assets/shuo_ai_ni/policy_params.txt
 //       motion: assets/shuo_ai_ni/motion.bin
 //       sha256: {onnx: ..., params: ..., motion: ...}  (block mapping; verified at service start and at every load)
+//       audio:                     (optional) per-dance music: music: true|false, pcm: <file in audio/>, offset_s: <sync offset>, volume: 0..100
+//   audio:                         (optional, top level) light: true|false, idle_color: [R, G, B] (LED strip pink while dancing, idle colour afterwards)
 //   modes: [...]                   test modes (check / hold / exit / clip2 / clip4 / dance); `run_s: dance` = the dance's own window
 //   runtime: {...}                 the former config/site.conf keys (same names, same range checks)
 //
@@ -36,6 +38,21 @@ struct ModeSpec {
   bool check_only = false;  // F1+F3 checks only, never armed
 };
 
+// V2.6.1 audio / light (config.yaml `audio:` block of a dance + the top-level `audio:` block). A malformed audio value is NEVER fatal: it is reported in Config::warnings and the dance runs without music.
+struct DanceAudio {
+  bool music = false;           // true = play audio/<pcm> from the dance start
+  std::string pcm;              // file name inside audio/ (16 kHz mono signed 16-bit little-endian raw PCM; a .wav of that format is accepted too). Default <dance>.pcm
+  double offset_s = 0.0;        // music start = dance start + offset_s  (> 0 later, < 0 earlier; early starts need runtime.lead_in_s >= |offset_s|)
+  int volume = 100;             // 0..100: software gain applied to the PCM samples (the device volume / the spoken phrases are never touched)
+};
+struct AudioGlobal {
+  bool light = true;            // LED strip: pink RGB(255,105,180) while a dance runs, idle colour afterwards
+  int idle_rgb[3] = {0, 0, 255};  // restored after the dance (normal end, operator exit, any abnormal end)
+  double chunk_s = 0.5;         // PlayStream chunk length in seconds of audio
+  double lead_s = 2.0;          // how far ahead of real time the PCM is pushed to the audio service (bounds what keeps playing if this process dies)
+};
+inline constexpr int DANCE_RGB[3] = {255, 105, 180};   // fixed: the strip colour while dancing
+
 struct DanceCfg {
   std::string name, onnx, params, motion;        // paths relative to the package root (under assets/)
   std::string sha_onnx, sha_params, sha_motion;  // 64 hex
@@ -43,6 +60,7 @@ struct DanceCfg {
   uint16_t trigger_keys = 0;
   bool enabled = true, experimental = false;
   double run_s = 0;
+  DanceAudio audio;                              // V2.6.1
 };
 
 struct Config {
@@ -51,6 +69,7 @@ struct Config {
   uint16_t prepare_keys = 0;
   std::vector<DanceCfg> dances;
   std::vector<ModeSpec> modes;
+  AudioGlobal audio;                  // V2.6.1: top-level `audio:` block (light + streaming parameters)
   KV runtime;                         // former site.conf keys: "key v1 v2 ..."
   std::string err;                    // non-empty = INVALID (every consumer refuses)
   std::vector<std::string> warnings;

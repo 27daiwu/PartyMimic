@@ -50,7 +50,7 @@ target_include_directories(pm_policy PUBLIC include ${EIGEN3_INCLUDE_DIR} ${ORT_
 target_link_libraries(pm_policy PUBLIC ${ORT_LIB} Threads::Threads)
 
 # ---- robot-facing core + the single executable (service | runner | guardian | release | selfcheck)
-add_library(pm_robot STATIC src/identity.cpp src/guard.cpp src/link.cpp src/exit_policy.cpp src/handback.cpp src/session.cpp src/tts.cpp)
+add_library(pm_robot STATIC src/identity.cpp src/guard.cpp src/link.cpp src/exit_policy.cpp src/handback.cpp src/session.cpp src/tts.cpp src/audio.cpp)
 target_include_directories(pm_robot PUBLIC include ${SDK2_INCLUDE_DIR} ${DDSCXX_INCLUDE_DIR})
 foreach(d ${DDSC_INCLUDE_DIR} ${ICEORYX_INCLUDE_DIR})
   if(d)

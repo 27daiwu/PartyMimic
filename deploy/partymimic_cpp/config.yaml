@@ -1,17 +1,25 @@
-# PartyMimic deployment config.yaml (V2.6) - THE single configuration of the fixed C++ template. Edit, then ./stop.sh && ./start.sh (no recompilation, no rebuild).
+# PartyMimic deployment config.yaml (V2.6.1) - THE single configuration of the fixed C++ template. Edit, then ./stop.sh && ./start.sh (no recompilation, no rebuild).
 #   keys     : `prepare` (default F1+F3) ENTERS dance selection: nothing is loaded or armed, the service waits (no timeout) for a dance chord. START x2 = hand back to WalkRun, L2+B = emergency PASSIVE,
 #              the e-stop file, guard / guardian / stability exit are FIXED (not configurable). Chords need >= 2 keys, must not contain START or L2+B together, must not contain each other.
 #              Available keys: R1 L1 START SELECT R2 L2 F1 F3 A B X Y UP RIGHT DOWN LEFT.
 #   dances   : one entry per dance. `trigger` = the chord that STARTS that dance (only after `prepare`): load + real-time admission + announcement + take-over. Slots: L1+A L1+B L1+X L1+Y R1+A R1+B R1+X R1+Y.
 #              `enabled: false` = shipped but unusable (no trigger, not warmed, files not verified); enable = change to true + restart. `experimental: true` = label only.
 #              The first ENABLED dance is the default (pre-warmed first). Adding a dance = copy its model files to assets/<name>/ and add an entry with their sha256 (./partymimic.sh dance-entry does this).
+#   audio    : V2.6.1 dance music + LED strip (G1 audio service, Unitree SDK2 AudioClient PlayStream / PlayStop / LedControl). Per dance (`audio:` under the dance): music true|false, pcm = file name in audio/,
+#              offset_s = sync offset (music starts at dance start + offset_s; < 0 earlier, only inside the lead-in), volume 0..100 (software gain on the samples, the robot's system volume is not touched).
+#              Top-level `audio:` : light true|false, idle_color [R,G,B]. While a dance runs the strip is pink RGB(255,105,180); after ANY end (normal, START x2, L2+B, fault) the music stops and idle_color is restored.
+#              PCM format: 16 kHz mono signed 16-bit little-endian (.pcm) or a .wav of that format:  ffmpeg -i song.mp3 -ar 16000 -ac 1 -f s16le audio/song.pcm . A missing / bad file, a failing RPC or an
+#              unreachable audio service are only LOGGED (logs/audio_events.jsonl, service.log): the dance runs exactly the same. ./start.sh --no-audio switches the module off.
 #   modes    : test modes of ./start.sh --mode (check | hold | exit | clip2 | clip4 | dance); `run_s: dance` = the loaded dance's own window.
 #   runtime  : the former config/site.conf keys (same names, same range checks, same defaults).
 # Strict parser: unknown keys, a bad sha256, a missing model file, an ambiguous key binding all make the service REFUSE to start with the exact reason.
-framework: V2.6.0
+framework: V2.6.1
 package: dev_ssb_example
 keys:
   prepare: F1+F3
+audio:
+  light: true
+  idle_color: [0, 0, 255]   # [R, G, B] restored after the dance (default: blue)
 dances:
   - name: ssb
     trigger: L1+A
@@ -19,6 +27,11 @@ dances:
     onnx: assets/ssb/policy.onnx
     params: assets/ssb/policy_params.txt
     motion: assets/ssb/motion.bin
+    audio:
+      music: false          # true = play audio/<pcm> from the dance start
+      pcm: ssb.pcm
+      offset_s: 0.0
+      volume: 100
     sha256:
       onnx: 06f02449ecca31877dcf96f33100663953abe555dc9edc1aaf8de67c26ea3b01
       params: fe62993f65b7fd13fc95ccfdec7bf19fb7b326a4906afdd42b547adcc2d60292

@@ -50,6 +50,43 @@ bool valid_asset_path(const std::string& p) {  // strictly inside assets/, relat
   return p.back() != '/';
 }
 std::string at(const Yaml& y) { return " (line " + std::to_string(y.line) + ")"; }
+bool valid_pcm_name(const std::string& n) {  // a plain file name inside audio/: no path, no hidden file, .pcm or .wav
+  if (n.empty() || n.size() > 64 || n[0] == '.') return false;
+  for (char c : n) if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
+  if (n.find("..") != std::string::npos) return false;
+  auto ends = [&](const char* e) { const std::string x = e; return n.size() > x.size() && n.compare(n.size() - x.size(), x.size(), x) == 0; };
+  return ends(".pcm") || ends(".wav");
+}
+// V2.6.1: audio configuration problems are warnings, never errors: the dance must stay usable (music off) whatever is written in the audio block.
+void parse_dance_audio(const Yaml& a, const std::string& dance, DanceAudio& out, std::vector<std::string>& warns) {
+  DanceAudio x;
+  x.pcm = dance + ".pcm";
+  auto warn = [&](const std::string& m) { warns.push_back("dance " + dance + ": audio block ignored (music off): " + m + at(a)); };
+  if (a.type != Yaml::Map) { warn("`audio` must be a mapping (music, pcm, offset_s, volume)"); return; }
+  for (auto& kv : a.map) if (kv.first != "music" && kv.first != "pcm" && kv.first != "offset_s" && kv.first != "volume") { warn("unknown key '" + kv.first + "' (music, pcm, offset_s, volume)"); return; }
+  if (const Yaml* v = a.get("music")) { if (!v->as_bool(x.music)) { warn("music must be true|false"); return; } }
+  if (const Yaml* v = a.get("pcm")) { std::string s; if (!v->as_str(s) || !valid_pcm_name(s)) { warn("pcm must be a plain file name ending in .pcm or .wav (stored in audio/, no path)"); return; } x.pcm = s; }
+  if (!valid_pcm_name(x.pcm)) { warn("default pcm name '" + x.pcm + "' is not a valid file name: give `pcm:`"); return; }
+  if (const Yaml* v = a.get("offset_s")) { double d; if (!v->as_num(d) || !(d >= -5.0 && d <= 30.0)) { warn("offset_s must be a number in [-5, 30] seconds"); return; } x.offset_s = d; }
+  if (const Yaml* v = a.get("volume")) { double d; if (!v->as_num(d) || !(d >= 0 && d <= 100) || d != (int)d) { warn("volume must be an integer in [0, 100]"); return; } x.volume = (int)d; }
+  out = x;
+}
+void parse_global_audio(const Yaml& a, AudioGlobal& out, std::vector<std::string>& warns) {
+  AudioGlobal x;
+  auto warn = [&](const std::string& m) { warns.push_back("audio: block ignored (defaults used): " + m + at(a)); };
+  if (a.type == Yaml::Null) return;
+  if (a.type != Yaml::Map) { warn("`audio` must be a mapping (light, idle_color)"); return; }
+  for (auto& kv : a.map) if (kv.first != "light" && kv.first != "idle_color" && kv.first != "stream_chunk_s" && kv.first != "stream_lead_s") { warn("unknown key '" + kv.first + "' (light, idle_color, stream_chunk_s, stream_lead_s)"); return; }
+  if (const Yaml* v = a.get("light")) { if (!v->as_bool(x.light)) { warn("light must be true|false"); return; } }
+  if (const Yaml* v = a.get("idle_color")) {
+    if (v->type != Yaml::Seq || v->seq.size() != 3) { warn("idle_color must be [R, G, B]"); return; }
+    for (int i = 0; i < 3; i++) { double d; if (!v->seq[(size_t)i].as_num(d) || !(d >= 0 && d <= 255) || d != (int)d) { warn("idle_color values must be integers in [0, 255]"); return; } x.idle_rgb[i] = (int)d; }
+  }
+  if (const Yaml* v = a.get("stream_chunk_s")) { double d; if (!v->as_num(d) || !(d >= 0.1 && d <= 2.0)) { warn("stream_chunk_s must be in [0.1, 2] s"); return; } x.chunk_s = d; }
+  if (const Yaml* v = a.get("stream_lead_s")) { double d; if (!v->as_num(d) || !(d >= 0.5 && d <= 5.0)) { warn("stream_lead_s must be in [0.5, 5] s"); return; } x.lead_s = d; }
+  if (x.lead_s < x.chunk_s) { warn("stream_lead_s must be >= stream_chunk_s"); return; }
+  out = x;
+}
 }  // namespace
 
 Config Config::parse(const std::string& text, const std::string& label) {
@@ -61,7 +98,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
   std::string e;
   if (!Yaml::parse(text, y, e)) { bad("YAML error: " + e); return c; }
   if (y.type != Yaml::Map) { bad("the top level must be a mapping"); return c; }
-  static const std::set<std::string> top = {"framework", "package", "keys", "dances", "modes", "runtime"};
+  static const std::set<std::string> top = {"framework", "package", "keys", "dances", "modes", "runtime", "audio"};
   for (auto& kv : y.map) if (!top.count(kv.first)) bad("unknown top-level key '" + kv.first + "'" + at(kv.second));
   if (!c.err.empty()) return c;
   auto scalar = [&](const Yaml& m, const char* k, std::string& out, bool required) {
@@ -118,7 +155,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
   else if (ds->seq.size() > 16) bad("at most 16 dances");
   else for (auto& d : ds->seq) {
     if (d.type != Yaml::Map) { bad("every dance must be a mapping" + at(d)); continue; }
-    static const std::set<std::string> dk = {"name", "trigger", "enabled", "experimental", "run_s", "onnx", "params", "motion", "sha256"};
+    static const std::set<std::string> dk = {"name", "trigger", "enabled", "experimental", "run_s", "onnx", "params", "motion", "sha256", "audio"};
     for (auto& kv : d.map) if (!dk.count(kv.first)) bad("unknown dance key '" + kv.first + "'" + (kv.first == "load" ? " (V2.6: `load` was renamed `trigger`; F1+F3 is `keys.prepare`)" : "") + at(kv.second));
     DanceCfg x;
     std::string rs;
@@ -139,9 +176,11 @@ Config Config::parse(const std::string& text, const std::string& label) {
     scalar(*sh, "onnx", x.sha_onnx, true); scalar(*sh, "params", x.sha_params, true); scalar(*sh, "motion", x.sha_motion, true);
     if (!c.err.empty()) continue;
     for (const std::string* h : {&x.sha_onnx, &x.sha_params, &x.sha_motion}) if (!is_sha(*h)) { bad("dance " + x.name + ": sha256 must be 64 lowercase hex characters" + at(*sh)); break; }
+    if (const Yaml* au = d.get("audio")) parse_dance_audio(*au, x.name, x.audio, c.warnings);
     if (c.err.empty()) c.dances.push_back(x);
   }
   if (!c.err.empty()) return c;
+  if (const Yaml* au = y.get("audio")) parse_global_audio(*au, c.audio, c.warnings);
   // ---- key bindings: protections stay reachable and unambiguous. ALL configured chords are checked (also of disabled dances: enabling one later must never create a conflict).
   const uint16_t DAMP = COMBO_DAMP;
   if (c.n_enabled() == 0) bad("no dance is enabled (every dance has `enabled: false`)");

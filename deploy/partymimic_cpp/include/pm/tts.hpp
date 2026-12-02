@@ -59,6 +59,10 @@ class Tts {
   uint64_t say(const std::string& text, bool force = false);
   SayStatus status(uint64_t id) const;
   size_t queued_now() const;
+  // V2.6.1 (dance music): called in the TTS worker thread right before an EMERGENCY phrase (急停 / 阻尼模式) is handed to the audio service - the music is stopped first (bounded wait in the hook).
+  void set_pre_speak(std::function<void(const std::string&)> fn);
+  // an announcement is queued, in its RPC, or estimated to be still speaking (used to LOG an overlap with the music start; never delays anything)
+  bool busy() const;
   void stop(double drain_s = 4.0);    // waits (bounded) for pending announcements, then joins the worker
  struct Impl;  // (public only so the worker loop in tts.cpp can name it; the layout is private to tts.cpp)
  private:

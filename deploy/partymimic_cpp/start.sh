@@ -3,7 +3,7 @@
 #   F1+F3 (enter dance selection)  ->  the dance's own chord (config.yaml dances[].trigger): admission, announcement, take-over, run, hand-back.   START x2 = hand back, L2+B = emergency PASSIVE.
 # ./start.sh                  start the service (mode dance = the full dance), print ONE result for THIS start: listening | monitor only | failed + the reason
 # ./start.sh --list           chord table + test modes     ./start.sh --mode M   check | hold | exit | clip2 | clip4 | dance     ./start.sh --keytest   debug: listen only, log every recognised chord
-# options: --iface IFACE (default: the 192.168.123.x interface)  --entry-fsm N  --foreground  --no-tts  --no-standby  --dry-run  --sim (DEV loopback robot)  --torque-ff / --no-torque-ff
+# options: --iface IFACE (default: the 192.168.123.x interface)  --entry-fsm N  --foreground  --no-tts  --no-standby  --dry-run  --sim (DEV loopback robot)  --no-audio (no dance music / LED strip)  --torque-ff / --no-torque-ff
 #          expert: --run-s S  --ref running|paused  --authority A  --ramp-s S  --end-hold-s S   (explicit values leave the named mode)
 # No prompt, no authorisation, no confirmation of any kind (never reads stdin). Logs: ./logs/   Stop: ./stop.sh   Status: ./status.sh   Export logs: ./export_logs.sh
 set -euo pipefail
@@ -12,13 +12,13 @@ chmod +x start.sh stop.sh ack.sh status.sh export_logs.sh build.sh 2>/dev/null |
 BIN="${PM_BIN:-$HERE/build/partymimic}"; LOGS="${PM_LOGS:-logs}"
 [ -x "$BIN" ] || { echo "not built yet: run ./build.sh first"; exit 1; }
 [ -f build/env.sh ] && . build/env.sh
-IFACE=""; ENTRY=""; RUN_S=""; REF=""; AUTH=""; RAMP=""; ENDH=""; FG=0; NOTTS=""; SIM=0; MODE=""; LIST=0; EXPLICIT=0; DRY=0; FF=0; NOFF=0; NOSB=0; KT=0
+IFACE=""; ENTRY=""; RUN_S=""; REF=""; AUTH=""; RAMP=""; ENDH=""; FG=0; NOTTS=""; NOAUD=0; SIM=0; MODE=""; LIST=0; EXPLICIT=0; DRY=0; FF=0; NOFF=0; NOSB=0; KT=0
 while [ $# -gt 0 ]; do case "$1" in
   --mode) MODE="$2"; shift;; --list) LIST=1;; --dry-run) DRY=1;; --keytest) KT=1;;
   --iface) IFACE="$2"; shift;; --entry-fsm) ENTRY="$2"; shift;; --run-s) RUN_S="$2"; EXPLICIT=1; shift;; --ref) REF="$2"; EXPLICIT=1; shift;;
   --authority) AUTH="$2"; EXPLICIT=1; shift;; --ramp-s) RAMP="$2"; shift;; --end-hold-s) ENDH="$2"; shift;;
   --torque-ff) FF=1;; --no-torque-ff) NOFF=1;; --no-standby) NOSB=1;;
-  --sim) SIM=1;; --foreground) FG=1;; --no-tts) NOTTS="--no-tts";;
+  --sim) SIM=1;; --foreground) FG=1;; --no-tts) NOTTS="--no-tts";; --no-audio) NOAUD=1;;
   -h|--help) sed -n 2,9p "$0"; exit 0;; *) echo "unknown argument $1 (./start.sh --help)"; exit 2;; esac; shift; done
 chord_table() {   # one call of the binary: prepare chord + per-dance trigger chords (name trigger window enabled experimental)
   echo "  prepare   $("$BIN" cfg prepare)   -> dance selection (nothing is armed)"
@@ -41,7 +41,7 @@ fi
 ARGS=(); [ -n "$IFACE" ] && ARGS+=(--iface "$IFACE")   # no --iface: the service finds the 192.168.123.x interface itself
 [ -n "$MODE" ] && ARGS+=(--mode "$MODE"); [ -n "$ENTRY" ] && ARGS+=(--entry-fsm "$ENTRY"); [ -n "$RUN_S" ] && ARGS+=(--run-s "$RUN_S"); [ -n "$REF" ] && ARGS+=(--ref-mode "$REF"); [ -n "$AUTH" ] && ARGS+=(--authority-max "$AUTH")
 [ -n "$RAMP" ] && ARGS+=(--ramp-s "$RAMP"); [ -n "$ENDH" ] && ARGS+=(--end-hold-s "$ENDH")
-[ $SIM -eq 1 ] && ARGS+=(--sim); [ -n "$NOTTS" ] && ARGS+=("$NOTTS"); [ $FF -eq 1 ] && ARGS+=(--torque-ff); [ $NOFF -eq 1 ] && ARGS+=(--no-torque-ff); [ $NOSB -eq 1 ] && ARGS+=(--no-standby); [ $KT -eq 1 ] && ARGS+=(--keytest)
+[ $SIM -eq 1 ] && ARGS+=(--sim); [ -n "$NOTTS" ] && ARGS+=("$NOTTS"); [ $NOAUD -eq 1 ] && ARGS+=(--no-audio); [ $FF -eq 1 ] && ARGS+=(--torque-ff); [ $NOFF -eq 1 ] && ARGS+=(--no-torque-ff); [ $NOSB -eq 1 ] && ARGS+=(--no-standby); [ $KT -eq 1 ] && ARGS+=(--keytest)
 ARGS+=(--cleanup-stale)   # the service cleans up older framework processes of this user cautiously (SIGTERM, verified; never while the control lock is held) and refuses to start if that is impossible
 if [ $DRY -eq 1 ]; then echo "DRY-RUN: mode=${MODE:-custom} armed=$([ "$M_REF" = check ] && echo 0 || echo 1) service-args: ${ARGS[*]}"; exit 0; fi
 mkdir -p "$LOGS"

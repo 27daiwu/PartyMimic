@@ -18,6 +18,8 @@ namespace pm {
 struct Tts::Impl {
   std::unique_ptr<unitree::robot::g1::AudioClient> audio;
   std::function<int(const std::string&)> speaker;  // test hook (replaces the audio client)
+  std::function<void(const std::string&)> pre_speak;  // V2.6.1: emergency phrases only (stop the dance music first)
+  std::atomic<bool> in_rpc{false};
   struct Item { std::string text; uint64_t id; bool emergency; };
   std::deque<Item> q;
   std::map<uint64_t, SayStatus> recs;  // last 32 announcements
@@ -40,16 +42,19 @@ static void tts_worker_loop(Tts::Impl& I) {
   for (;;) {
     std::string msg;
     uint64_t id = 0;
+    bool emerg = false;
     {
       std::unique_lock<std::mutex> lk(I.mtx);
       I.cv.wait(lk, [&] { return !I.q.empty() || !I.running; });
       if (I.q.empty()) return;  // not running and drained
-      msg = I.q.front().text; id = I.q.front().id;
+      msg = I.q.front().text; id = I.q.front().id; emerg = I.q.front().emergency;
       I.q.pop_front();
       I.recs[id].t_rpc_start = mono();
     }
     int rc = 0;
     bool played = false;
+    if (emerg && I.pre_speak) { try { I.pre_speak(msg); } catch (...) {} }
+    I.in_rpc = true;
     if (I.speaker) {
       rc = I.speaker(msg);
       played = rc == 0;
@@ -60,6 +65,7 @@ static void tts_worker_loop(Tts::Impl& I) {
         if (rc != 0) logf("[tts] TtsMaker rc=%d for \"%s\"", rc, msg.c_str());
       } catch (const std::exception& e) { rc = -1; logf("[tts] TtsMaker failed: %s", e.what()); }
     }
+    I.in_rpc = false;
     std::lock_guard<std::mutex> lk(I.mtx);
     SayStatus& r = I.recs[id];
     r.t_rpc_end = mono(); r.rc = rc; r.audio = I.audio != nullptr || (bool)I.speaker; r.rpc_done = true;
@@ -104,6 +110,9 @@ void Tts::start_with(std::function<int(const std::string&)> speaker, double est_
 }
 
 void Tts::set_dedupe_s(double s) { std::lock_guard<std::mutex> lk(impl_->mtx); impl_->dedupe_s = s; }
+
+void Tts::set_pre_speak(std::function<void(const std::string&)> fn) { std::lock_guard<std::mutex> lk(impl_->mtx); impl_->pre_speak = std::move(fn); }
+bool Tts::busy() const { std::lock_guard<std::mutex> lk(impl_->mtx); return !impl_->q.empty() || impl_->in_rpc.load() || mono() < impl_->busy_until; }
 
 size_t Tts::queued_now() const { std::lock_guard<std::mutex> lk(impl_->mtx); return impl_->q.size(); }
 

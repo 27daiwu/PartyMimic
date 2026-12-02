@@ -46,7 +46,7 @@ struct Paths {
 // (service -> guardian / runner). A flag missing from a parser's list is read as "--key value" and fails with "missing value for --flag": that is exactly the
 // P4 field bug (service forwarded --accept-unvalidated to a guardian whose parser did not know it -> 178 restarts, F1+F3 refused).
 // The guardian is also given the runner-only flags and IGNORES them (never forwarded any more, but accepted so the two can never disagree again).
-inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby", "--keytest", "--cleanup-stale"}; return s; }
+inline const std::set<std::string>& flags_service() { static const std::set<std::string> s{"--sim", "--no-tts", "--no-audio", "--allow-partial-authority", "--not-armed", "--torque-ff", "--no-torque-ff", "--no-standby", "--keytest", "--cleanup-stale"}; return s; }
 inline const std::set<std::string>& flags_runner() { static const std::set<std::string> s{"--sim", "--allow-partial-authority", "--check-only", "--torque-ff", "--no-torque-ff", "--standby"}; return s; }
 inline const std::set<std::string>& flags_guardian() { static const std::set<std::string> s{"--sim", "--allow-partial-authority"}; return s; }
 struct GuardianCmd { std::string self, iface, report, entry_fsm, expect_id, dance; int domain = 0; bool sim = false; };

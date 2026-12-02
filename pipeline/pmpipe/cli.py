@@ -444,8 +444,18 @@ def cmd_bundle(a):
                 die(f"--chords wants name:KEY+KEY[,name:KEY+KEY]: '{kv}'", 6)
             chords[n.strip()] = c.strip()
     off = [x.strip() for x in (getattr(a, "disable", None) or "").split(",") if x.strip()]
+    music: dict = {}
+    for opt, key, cast in (("music", "src", str), ("music_offset", "offset_s", float), ("music_volume", "volume", int)):
+        for kv in (getattr(a, opt, None) or []):
+            n, _, v = kv.partition("=")
+            if not v:
+                die(f"--{opt.replace('_', '-')} wants name=VALUE: '{kv}'", 6)
+            try:
+                music.setdefault(n.strip(), {})[key] = cast(v.strip())
+            except ValueError:
+                die(f"--{opt.replace('_', '-')} {kv}: not a valid number", 6)
     out = bundle(names, dcfg, out_dir=Path(a.out) if a.out else None, pname=a.pkg_name, chords=chords, experimental=a.experimental, allow_unadmitted=a.allow_unadmitted,
-                 build_check=False if a.no_build_check else None, disable=off)
+                 build_check=False if a.no_build_check else None, disable=off, music=music)
     print(pack_summary(out))
     print("[pm] package size (exact):\n" + size_md(out["size_table"]))
 
@@ -1078,6 +1088,9 @@ def build_parser():
         s = sub.add_parser(nm, help="V2.6：舞蹈库 -> 一个多舞蹈模板包（--dances a,b,c；自动分配舞蹈键；无参数 = 交互选择；bundle = pack 的别名）"); s.set_defaults(fn=cmd_bundle)
         s.add_argument("names", nargs="*"); s.add_argument("--dances", default=None, help="逗号分隔的库名（1..16 个）"); s.add_argument("--chords", default=None, help="name:KEY+KEY[,…] 覆盖自动分配的舞蹈键")
         s.add_argument("--disable", default=None, help="逗号分隔：打进包但 enabled: false 的舞蹈（也可事后改 config.yaml 一行）")
+        s.add_argument("--music", action="append", default=None, metavar="NAME=FILE", help="V2.6.1：该舞蹈的音乐（16 kHz 单声道 16-bit 的 .pcm / .wav）→ audio/<名>.pcm，config.yaml 写 music: true；也可把 music.pcm|wav 放进 library/<名>/ 自动带入")
+        s.add_argument("--music-offset", action="append", default=None, metavar="NAME=SEC", help="音频同步偏移（秒，[-5,30]；>0 晚于舞蹈开始，<0 提前，提前量不得超过 runtime.lead_in_s）；之后可直接改 config.yaml")
+        s.add_argument("--music-volume", action="append", default=None, metavar="NAME=0..100", help="音量（对 PCM 采样做软件增益，不改机器人系统音量）")
         s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true")
         s.add_argument("--deploy-cfg", default=None); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--no-validate", action="store_true", help=argparse.SUPPRESS)
     s = sub.add_parser("library", help="V2.6：列出舞蹈库（来源 / 轮数 / 时长 / 等级 / 准入 / Sim2Sim / 默认舞蹈键）；./partymimic.sh list 即此命令"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_library)

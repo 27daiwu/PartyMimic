@@ -1,7 +1,7 @@
 // DEV ONLY (never shipped): loopback test robot for the control-exit-path checks. Domain 77 on `lo`.
 //  * publishes rt/lowstate (500 Hz) with a standing G1; joints follow rt/user_lowcmd while the fsm is 1000 (user control), else hold
 //  * "sport" RPC service: GetFsmId 7001, SwitchToUserCtrl 7110, SwitchToInternalCtrl 7111 (fsm: WalkRun 500/505/801 -> 1000 -> 500 | 1)
-//  * "voice" service stub: logs every TtsMaker text (verifies the voice announcements)
+//  * "voice" service stub: logs every TtsMaker text (verifies the voice announcements) + V2.6.1 PlayStream / PlayStop / LedControl (--voice-delay S, --voice-fail-play, --voice-fail-led)
 //  * remote keys: hex mask in <dir>/keys (same bit order as gamepad.hpp)
 //  * OEM model for the exit paths (all test hooks are command-line options):
 //      --tilt-ramp D,R,T      after D s in user control the roll ramps 0 -> R rad over T s (gyro = ramp rate); stays there while fsm 1000/1
@@ -27,6 +27,7 @@
 #include <unitree/robot/server/server.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -54,6 +55,10 @@ static void ev(const std::string& s) {
   fclose(f);
 }
 
+static double g_voice_delay = 0;                   // --voice-delay S: a slow audio service (every PlayStream RPC takes S seconds)
+static std::atomic<long> g_play_n{0};
+static bool g_voice_fail_play = false, g_voice_fail_led = false;   // --voice-fail-play / --voice-fail-led
+static double mono_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static std::atomic<int> g_fsm{802};
 static int g_entry_fsm = 802;  // the field robot reads 802 under the factory WalkRun
 static std::atomic<int> g_user_since{0};
@@ -130,6 +135,20 @@ class SimVoice : public unitree::robot::Server {
       return 0;
     });
     RegistHandler(1006, [](const std::string& p, std::string&) { ev("SetVolume " + p); return 0; });
+    // V2.6.1 dance music / LED strip: PlayStream carries (JSON {app_name, stream_id}, PCM bytes) as a binary request; every call is logged with the system-wide monotonic time (sync measurements)
+    RegistBinaryHandler(1003, [this](const std::vector<uint8_t>& p, std::vector<uint8_t>&) {
+      const double t = mono_now();
+      if (g_voice_delay > 0) usleep((useconds_t)(g_voice_delay * 1e6));
+      const long n = ++g_play_n;
+      std::string head(p.begin(), p.begin() + (long)std::min<size_t>(p.size(), 160));
+      for (auto& c : head) if ((unsigned char)c < 32 || (unsigned char)c > 126) c = '.';
+      char b[320];
+      snprintf(b, sizeof b, " n=%ld bytes=%zu mono=%.6f done=%.6f", n, p.size(), t, mono_now());
+      ev("AUDIO PlayStream" + std::string(b) + " head=" + head);
+      return g_voice_fail_play ? 3104 : 0;
+    });
+    RegistHandler(1004, [](const std::string& p, std::string&) { char b[96]; snprintf(b, sizeof b, " mono=%.6f ", mono_now()); ev("AUDIO PlayStop" + std::string(b) + p); return 0; });
+    RegistHandler(1010, [](const std::string& p, std::string&) { char b[96]; snprintf(b, sizeof b, " mono=%.6f ", mono_now()); ev("AUDIO LED" + std::string(b) + p); return g_voice_fail_led ? 3104 : 0; });
   }
 };
 
@@ -146,6 +165,9 @@ int main(int argc, char** argv) {
     else if (a == "--fsm") g_entry_fsm = atoi(nx().c_str());
     else if (a == "--rpc-delay") g_rpc_delay = atof(nx().c_str());
     else if (a == "--ignore-internal") g_ignore_internal = true;
+    else if (a == "--voice-delay") g_voice_delay = atof(nx().c_str());
+    else if (a == "--voice-fail-play") g_voice_fail_play = true;
+    else if (a == "--voice-fail-led") g_voice_fail_led = true;
     else if (a == "--user-reject") g_user_reject = true;
     else if (a == "--ignore-walkrun") g_ignore_walkrun = true;
     else if (a == "--walkrun-fsm1") g_walkrun_fsm1 = true;

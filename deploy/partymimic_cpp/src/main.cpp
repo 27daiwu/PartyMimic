@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "pm/app.hpp"
+#include "pm/audio.hpp"
 
 namespace pm {
 
@@ -298,6 +299,17 @@ int run_check(int argc, char** argv, const Paths& p) {
     for (auto& d : p.cfg.dances) {
       if (d.enabled) printf("  dance %-16s trigger %-8s window %5.1f s  %s onnx/params/motion sha256 OK\n", d.name.c_str(), d.trigger_text.c_str(), d.run_s, d.experimental ? "[EXPERIMENTAL, enabled]" : "");
       else printf("  dance %-16s trigger %-8s window %5.1f s  DISABLED (enabled: false: no trigger, not warmed, not verified)%s\n", d.name.c_str(), d.trigger_text.empty() ? "-" : d.trigger_text.c_str(), d.run_s, d.experimental ? " [EXPERIMENTAL]" : "");
+    }
+    {  // V2.6.1: dance music / LED strip status (information only: audio problems never fail `check`, never stop a dance)
+      printf("  audio: LED strip %s (dancing RGB(%d,%d,%d), idle RGB(%d,%d,%d))\n", p.cfg.audio.light ? "on" : "off", DANCE_RGB[0], DANCE_RGB[1], DANCE_RGB[2], p.cfg.audio.idle_rgb[0], p.cfg.audio.idle_rgb[1], p.cfg.audio.idle_rgb[2]);
+      for (auto& d : p.cfg.dances) {
+        if (!d.enabled) continue;
+        if (!d.audio.music) { printf("    music %-16s off\n", d.name.c_str()); continue; }
+        std::vector<uint8_t> v; std::string e;
+        const bool ok = load_pcm_file(p.root + "/audio/" + d.audio.pcm, d.audio.volume, v, e);
+        if (ok) printf("    music %-16s audio/%s  %.1f s  offset %+.3f s  volume %d%%  OK\n", d.name.c_str(), d.audio.pcm.c_str(), (double)v.size() / PCM_BYTES_PER_S, d.audio.offset_s, d.audio.volume);
+        else printf("    music %-16s audio/%s  PROBLEM: %s  (the dance runs without music)\n", d.name.c_str(), d.audio.pcm.c_str(), e.c_str());
+      }
     }
     printf("  fixed: START x2 = hand back to WalkRun, L2+B = emergency PASSIVE (not configurable)\n");
   }

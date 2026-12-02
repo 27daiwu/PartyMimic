@@ -410,13 +410,15 @@ def timeline_check(dance_frames: int, fps: float, run_s: float, lead_in_s: float
 
 # ----------------------------------------------------------------------------------------------------------------------------- build
 # ----------------------------------------------------------------------------------------------------------------------------- V2.5 size report, chord rules, pack-info
-SIZE_GROUPS = ("policy.onnx (per dance)", "policy_params.txt + motion.bin (per dance)", "ONNX Runtime aarch64 .so", "ONNX Runtime headers", "C++ sources + headers", "scripts + CMake + config.yaml", "docs / info files")
+SIZE_GROUPS = ("policy.onnx (per dance)", "policy_params.txt + motion.bin (per dance)", "ONNX Runtime aarch64 .so", "ONNX Runtime headers", "C++ sources + headers", "scripts + CMake + config.yaml", "docs / info files", "audio/ (dance music PCM)")
 
 
 def _size_group(rel: str) -> str:
     rel = rel.replace("partymimic_cpp/", "", 1)
     if rel.startswith("assets/"):
         return SIZE_GROUPS[0] if rel.endswith("policy.onnx") else SIZE_GROUPS[1]
+    if rel.startswith("audio/"):
+        return SIZE_GROUPS[7]
     if rel.startswith("third_party/onnxruntime/lib"):
         return SIZE_GROUPS[2]
     if rel.startswith("third_party/"):
@@ -477,11 +479,59 @@ def _yaml_cfg(text: str) -> dict:
     return yaml.safe_load(text) or {}
 
 
+AUDIO_EXTS = (".pcm", ".wav")
+
+
+def audio_block(n: str, music: dict | None) -> str:
+    """V2.6.1: per-dance `audio:` block of config.yaml. music = {file, offset_s, volume} (file = the name inside audio/) or None (music: false, the default name stays ready to be edited)."""
+    mu = music or {}
+    return (f"    audio:\n      music: {'true' if music else 'false'}\n      pcm: {mu.get('file', n + '.pcm')}\n      offset_s: {float(mu.get('offset_s', 0.0)):g}\n      volume: {int(mu.get('volume', 100))}\n")
+
+
+def music_source(m: dict, spec: dict | None) -> dict | None:
+    """Resolve the music of one library entry: an explicit spec {src, offset_s, volume} (CLI) wins, else <library>/<name>/music.pcm|wav. Returns {src, file, offset_s, volume} or None. Never fatal for a missing optional file."""
+    spec = dict(spec or {})
+    src = spec.get("src")
+    if not src:
+        for ext in AUDIO_EXTS:
+            c = Path(m["dir"]) / f"music{ext}"
+            if c.is_file():
+                src = str(c)
+                break
+    if not src:
+        return None
+    sp = Path(src).expanduser()
+    if not sp.is_file() or sp.suffix.lower() not in AUDIO_EXTS:
+        die(f"--music for '{m['name']}': {src} is not a readable .pcm / .wav file (16 kHz mono signed 16-bit)", 6)
+    off, vol = float(spec.get("offset_s", 0.0)), int(spec.get("volume", 100))
+    if not (-5.0 <= off <= 30.0) or not (0 <= vol <= 100):
+        die(f"music of '{m['name']}': offset_s must be in [-5, 30] and volume in [0, 100]", 6)
+    return dict(src=str(sp), file=m["name"] + sp.suffix.lower(), offset_s=off, volume=vol)
+
+
+def check_pcm(path: Path) -> dict:
+    """Format check of a music file at packaging time (raw .pcm: even size, >= 0.1 s; .wav: PCM 16 kHz mono 16-bit). Returns {seconds, bytes}."""
+    import wave
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as w:
+                ch, sw, rate, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        except Exception as ex:
+            die(f"music {path}: not a readable wav ({ex})", 6)
+        if (ch, sw, rate) != (1, 2, 16000):
+            die(f"music {path}: wav must be 16 kHz mono 16-bit (this file: {rate} Hz, {ch} ch, {sw * 8} bit); convert: ffmpeg -i in.mp3 -ar 16000 -ac 1 -f s16le out.pcm", 6)
+        return dict(seconds=n / 16000.0, bytes=path.stat().st_size)
+    n = path.stat().st_size
+    if n % 2 or n < 3200:
+        die(f"music {path}: a raw .pcm must be 16 kHz mono s16le (even byte count, >= 0.1 s); convert: ffmpeg -i in.mp3 -ar 16000 -ac 1 -f s16le out.pcm", 6)
+    return dict(seconds=n / 32000.0, bytes=n)
+
+
 def dance_block(m: dict, chord: str, enabled: bool = True) -> str:
     n = m["name"]
     exp = "    experimental: true\n" if m.get("grade") not in (None, "formal") else ""
     return (f"  - name: {n}\n    trigger: {chord}\n    enabled: {'true' if enabled else 'false'}\n{exp}    run_s: {m['window_s']:g}\n    onnx: assets/{n}/policy.onnx\n    params: assets/{n}/policy_params.txt\n    motion: assets/{n}/motion.bin\n"
-            f"    sha256:\n      onnx: {m['onnx_sha256']}\n      params: {m['params_sha256']}\n      motion: {m['motion_sha256']}\n")
+            f"    sha256:\n      onnx: {m['onnx_sha256']}\n      params: {m['params_sha256']}\n      motion: {m['motion_sha256']}\n" + audio_block(n, m.get("_music")))
 
 
 def dance_entry(name: str, load: str | None = None, config: Path | None = None, apply_dir: Path | None = None) -> dict:
@@ -519,10 +569,12 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
                 return [l for l in t.splitlines() if l.split(" ")[0] in ("joint_names", "kp", "kd", "pos_lo", "pos_hi", "vel_lim", "effort_lim")]
             if robot_lines(base.read_text()) != robot_lines((Path(m["dir"]) / "policy_params.txt").read_text()):
                 die(f"'{name}' has different robot-level parameters (kp / kd / joint limits / velocity + effort limits) than {cfg['dances'][0]['name']}: all dances of one config.yaml must share them (the guardian holds the robot with ONE parameter set)", 6)
+    m["_music"] = music_source(m, None)   # library/<name>/music.pcm|wav -> audio/<name>.pcm|wav
     blk = dance_block(m, load)
     cmds = [f"# 1) on the PC: the model files   ({m['dir']})",
             f"scp -r {m['dir']}/policy.onnx {m['dir']}/policy_params.txt {m['dir']}/motion.bin   unitree@<robot-ip>:~/<package dir>/assets/{name}/      # create the directory first: ssh ... mkdir -p",
             "# 2) on the robot: append the block below to the `dances:` list of config.yaml (before the line `modes:`)" + (f", and set runtime.max_run_s to {need:g}" if notes else ""),
+            *([f"#    (music) scp {m['_music']['src']}  unitree@<robot-ip>:~/<package dir>/audio/{m['_music']['file']}"] if m.get("_music") else []),
             "# 3) on the robot: verify (no compile), then restart the service", "./build/partymimic check", "./stop.sh && ./start.sh"]
     out = dict(name=name, load=load, block=blk, commands=cmds, notes=notes, window_s=float(m["window_s"]), grade=m.get("grade"), admitted=m.get("admitted"))
     if apply_dir:
@@ -531,6 +583,9 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
         dst.mkdir(parents=True, exist_ok=True)
         for f in REG.FILES:
             shutil.copy2(Path(m["dir"]) / f, dst / f)
+        if m.get("_music"):
+            (d / "audio").mkdir(exist_ok=True)
+            shutil.copy2(m["_music"]["src"], d / "audio" / m["_music"]["file"])
         t = cfgp.read_text()
         i = re.search(r"^modes:\s*$", t, re.M)
         if not i:
@@ -623,6 +678,14 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
         d.mkdir(parents=True)
         for f in REG.FILES:
             shutil.copy2(Path(e["dir"]) / f, d / f)
+    (stage / "audio").mkdir(exist_ok=True)
+    (stage / "audio" / ".keep").write_text("")   # V2.6.1: dance music (PCM) of the package; per-dance settings: config.yaml dances[].audio
+    audio_info = {}
+    for e in entries:
+        mu = e.get("_music")
+        if mu:
+            shutil.copy2(mu["src"], stage / "audio" / mu["file"])
+            audio_info[e["name"]] = dict(file=mu["file"], offset_s=mu["offset_s"], volume=mu["volume"], sha256=sha256(stage / "audio" / mu["file"]), **check_pcm(stage / "audio" / mu["file"]))
     cfg_text, cfginfo = render_config(entries, pname, dcfg.get("site_overrides"), chords=(extra or {}).get("chords"))
     (stage / "config.yaml").write_text(cfg_text)
     rules = template_rules(stage, dcfg)
@@ -645,7 +708,7 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
                              dance_seconds=e["dance_s"], sha256=dict(onnx=e["onnx_sha256"], params=e["params_sha256"], motion=e["motion_sha256"]), clip=e.get("clip"), run_timeline=tls[e["name"]],
                              sim2sim=(e.get("admission") or {}).get("sim2sim"), onnx_parity=(e.get("admission") or {}).get("onnx_parity"), eval_gate=(e.get("admission") or {}).get("eval_gate"),
                              admission_provenance=(e.get("admission") or {}).get("provenance")) for e in entries],
-                built=now(), admitted_offline=admitted, unadmitted_override=bool(allow_unadmitted and not admitted), run_caps=cfginfo["caps"], rules=rules, cpp_dev_selfcheck=rep,
+                audio=audio_info, built=now(), admitted_offline=admitted, unadmitted_override=bool(allow_unadmitted and not admitted), run_caps=cfginfo["caps"], rules=rules, cpp_dev_selfcheck=rep,
                 real_robot_status="NOT TESTED ON THE ROBOT. This package never connects to a robot by itself; ./start.sh only listens, the robot moves only after F1+F3 and a dance chord on the remote (no authorisation or confirmation step; see the repository README.md).")
     info.update(extra and {k: v for k, v in extra.items() if k != "chords"} or {})
     sz = stage_size_table(stage)
@@ -714,7 +777,7 @@ def pack_grade(entries: list[dict], force_experimental: bool = False) -> tuple[s
 
 
 def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str | None = None, chords: dict | None = None, experimental: bool = False, allow_unadmitted: bool = False,
-           build_check: bool | None = None, log=None, disable: list[str] | None = None) -> dict:
+           build_check: bool | None = None, log=None, disable: list[str] | None = None, music: dict | None = None) -> dict:
     """`./partymimic.sh pack --dances a,b,c`: ONE template package from library models. names[i] may carry its own trigger chord via `name:L1+B`; `chords` overrides; `disable` = dances shipped with
     `enabled: false`. Chords are auto-assigned in CHORD_ORDER (never L2+B). The first ENABLED dance is the default (pre-warmed first)."""
     from .core import RESULTS
@@ -727,7 +790,10 @@ def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str
         m = REG.load(nm)
         if c:
             ch[nm] = c
-        entries.append(dict(m, chord=ch.get(nm), enabled=nm not in off))
+        entries.append(dict(m, chord=ch.get(nm), enabled=nm not in off, _music=music_source(m, (music or {}).get(nm))))
+    bad_music = set(music or {}) - {e["name"] for e in entries}
+    if bad_music:
+        die(f"--music / --music-offset / --music-volume names not in the package: {sorted(bad_music)}", 6)
     miss = off - {e["name"] for e in entries}
     if miss:
         die(f"--disable names not in the package: {sorted(miss)}", 6)

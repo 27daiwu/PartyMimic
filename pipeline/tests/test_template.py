@@ -123,7 +123,7 @@ class TestRules(unittest.TestCase):
             (st / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0].replace("announce_wait_s: 0.5", "announce_wait_s: 9"))
             with self.assertRaises(SystemExit):
                 P.template_rules(st, dcfg)
-        self.assertEqual(P.framework_version(), "V2.6.0")
+        self.assertEqual(P.framework_version(), "V2.6.1")
         files = P.framework_files()
         for need in ("start.sh", "src/runner.cpp", "include/pm/guard.hpp", "include/pm/config.hpp", "src/yamlmini.cpp"):
             self.assertIn(need, files)
@@ -280,6 +280,98 @@ class TestV25Docs(unittest.TestCase):
             finally:
                 os.environ.pop("PM_LIBRARY", None)
         self.assertTrue(callable(P.pack_info))
+
+
+class TestAudio(unittest.TestCase):
+    """V2.6.1: dance music / LED strip configuration of the package (config.yaml audio blocks, audio/ directory, --music options). CPU only."""
+    @staticmethod
+    def _pcm(path, seconds=1.0, rate=16000):
+        import wave
+        n = int(seconds * rate); x = (8000 * np.sin(2 * np.pi * 440 * np.arange(n) / rate)).astype("<i2")
+        if str(path).endswith(".wav"):
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(x.tobytes())
+        else:
+            Path(path).write_bytes(x.tobytes())
+
+    def test_default_block_is_music_off_and_music_block_is_rendered(self):
+        from pmpipe import package as P
+        t, _ = P.render_config([_entry("a")], "pk")
+        self.assertIn("    audio:\n      music: false\n      pcm: a.pcm\n      offset_s: 0\n      volume: 100\n", t)
+        self.assertRegex(t, r"(?m)^audio:\n  light: true\n  idle_color: \[0, 0, 255\]")
+        e = dict(_entry("a"), _music=dict(src="x", file="a.wav", offset_s=-0.25, volume=80))
+        t, _ = P.render_config([e], "pk")
+        self.assertIn("music: true\n      pcm: a.wav\n      offset_s: -0.25\n      volume: 80\n", t)
+
+    def test_music_source_and_format_checks(self):
+        from pmpipe import package as P
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); d = td / "lib"; d.mkdir()
+            self._pcm(d / "music.wav", 1.0)
+            m = dict(name="a", dir=str(d))
+            mu = P.music_source(m, None)                                       # library/<name>/music.wav is picked up
+            self.assertEqual((mu["file"], mu["offset_s"], mu["volume"]), ("a.wav", 0.0, 100))
+            self._pcm(td / "s.pcm", 2.0)
+            mu = P.music_source(m, dict(src=str(td / "s.pcm"), offset_s=0.5, volume=70))   # an explicit --music wins
+            self.assertEqual((mu["file"], mu["offset_s"], mu["volume"]), ("a.pcm", 0.5, 70))
+            self.assertAlmostEqual(P.check_pcm(td / "s.pcm")["seconds"], 2.0)
+            self.assertIsNone(P.music_source(dict(name="b", dir=str(td)), None))          # no music: None, never an error
+            with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "nope.pcm")))
+            with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "s.pcm"), offset_s=99))
+            with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "s.pcm"), volume=101))
+            self._pcm(td / "st.wav", 1.0, rate=44100)
+            with self.assertRaises(SystemExit): P.check_pcm(td / "st.wav")               # wrong sample rate is refused at packaging time
+            (td / "odd.pcm").write_bytes(b"x" * 3201)
+            with self.assertRaises(SystemExit): P.check_pcm(td / "odd.pcm")
+
+    def test_binary_reports_music_files_and_never_fails_on_audio(self):
+        from pmpipe import package as P
+        b = P.dev_template_build(print)
+        if not b.get("ok"):
+            self.skipTest("template dev build unavailable: " + str(b.get("reason")))
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "pk"; (st / "assets").mkdir(parents=True); (st / "audio").mkdir()
+            shutil.copytree(SSB, st / "assets/a")
+            self._pcm(st / "audio/a.pcm", 3.0)
+            e = dict(_entry("a", 7.1, d=st / "assets/a"), onnx_sha256=P.sha256(SSB / "policy.onnx"), params_sha256=P.sha256(SSB / "policy_params.txt"), motion_sha256=P.sha256(SSB / "motion.bin"),
+                     _music=dict(src="x", file="a.pcm", offset_s=0.2, volume=90))
+            (st / "config.yaml").write_text(P.render_config([e], "pk")[0])
+            env = {**os.environ, **b["env"], "PM_ROOT": str(st), "PM_LOGS": str(Path(td) / "l")}
+            r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout, r"music a\s+audio/a.pcm\s+3.0 s\s+offset \+0.200 s\s+volume 90%\s+OK")
+            (st / "audio/a.pcm").unlink()                                                # missing file: PROBLEM line, still rc 0 (the dance simply runs without music)
+            r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertIn("PROBLEM", r.stdout)
+            cfg = (st / "config.yaml").read_text().replace("offset_s: 0.2", "offset_s: 500")   # an invalid audio value: config stays valid, WARN only
+            (st / "config.yaml").write_text(cfg)
+            r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertIn("audio block ignored", r.stdout)
+
+    def test_dance_entry_apply_copies_library_music(self):
+        from pmpipe import package as P, registry as REG
+        from pmpipe.core import sha256, write_json
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); reg = t / "reg" / "nd"; reg.mkdir(parents=True)
+            for f in REG.FILES:
+                shutil.copy2(SSB / f, reg / f)
+            self._pcm(reg / "music.pcm", 1.0)
+            write_json(reg / "meta.json", dict(name="nd", dance="n", run="r", iteration=1, grade="formal", admitted=True, window_s=9.0, onnx_sha256=sha256(reg / "policy.onnx"),
+                                               params_sha256=sha256(reg / "policy_params.txt"), motion_sha256=sha256(reg / "motion.bin")))
+            os.environ["PM_LIBRARY"] = str(t / "reg")
+            try:
+                pk = t / "pkg"; (pk / "assets").mkdir(parents=True); shutil.copytree(SSB, pk / "assets/a")
+                (pk / "config.yaml").write_text(P.render_config([_entry("a")], "pk")[0])
+                P.dance_entry("nd", apply_dir=pk)
+                self.assertTrue((pk / "audio/nd.pcm").is_file())
+                self.assertIn("music: true\n      pcm: nd.pcm", (pk / "config.yaml").read_text())
+            finally:
+                os.environ.pop("PM_LIBRARY", None)
+
+    def test_pack_cli_parses_music_options(self):
+        from pmpipe import cli
+        a = cli.build_parser().parse_args(["pack", "--dances", "a,b", "--music", "a=/x/s.pcm", "--music-offset", "a=0.3", "--music-volume", "a=60"])
+        self.assertEqual((a.music, a.music_offset, a.music_volume), (["a=/x/s.pcm"], ["a=0.3"], ["a=60"]))
 
 
 if __name__ == "__main__":
