@@ -440,7 +440,7 @@ sha256sum -c <包>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q <
 - 组合键要求 ≥ 2 键、不含 START、不含 L2+B、互不包含；`config.yaml` 违反即拒绝启动并给出原因。
 - **组合键与原厂遥控器的冲突未在真机上验证**：仅 `L1+A` 已知原厂也能看到；其余组合在原厂 WalkRun 下是否会触发原厂动作，只能上机确认。不确定时可先用 `./start.sh --keytest`（可选调试：只监听并记录识别到的组合，永不武装）逐个试。
 - 语音时长：开始舞蹈的播报按每字 0.30 s 估算（约 3.9 s），播完再等 `announce_wait_s`（默认 0.5 s）才接管；真机上的实际时长未验证，嫌慢可缩短提示语。
-- 音乐与灯光（V2.6.1）：每个舞蹈 `config.yaml` 的 `audio:`（`music / pcm / offset_s / volume`）+ 包内 `audio/` 目录；跳舞期间灯带粉红 RGB(255,105,180)，任何结束方式都停音乐并恢复待机色；音频或灯光故障只写日志，不影响舞蹈。`pack --music 舞蹈=文件.pcm`（或把 `music.pcm` 放进 `library/<舞蹈>/`）自动带入并写 `music: true`。细节见 `deploy/partymimic_cpp/README.md`。
+- 音乐与灯光（V2.6.1）：每个舞蹈 `config.yaml` 的 `audio:`（`music / pcm / offset_s / volume，默认 60`）+ 包内 `audio/` 目录；跳舞期间灯带粉红 RGB(255,105,180)，任何结束方式都停音乐并恢复待机色；音频或灯光故障只写日志，不影响舞蹈。`pack --music 舞蹈=文件.pcm`（或把 `music.pcm` 放进 `library/<舞蹈>/`；都没有时自动取 `~/motion_datasets/audio/<舞蹈名>.pcm|wav`，环境变量 `PM_AUDIO_DIR` 可改目录）自动带入并写 `music: true`。细节见 `deploy/partymimic_cpp/README.md`。
 - 日志：`logs/runs/<时间>/`（`field_summary.txt` 一页摘要）；`./export_logs.sh` 打包（`--light` 去大二进制流）；回传 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）；PC 上 `./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。
 - **机载加舞蹈（不重新编译）**：`./partymimic.sh dance-entry <库名> [--load L1+Y] [--config <机载 config.yaml 的拷贝>]` 打印 YAML 块（含 sha256），并检查组合键冲突和 `max_run_s`；`--apply <解压的包目录>` 直接写入；机载 `./build/partymimic check && ./stop.sh && ./start.sh`（运行中改 `config.yaml` 会被拒绝加载，需重启服务）。
 - 体积：每个舞蹈约 37.5 MB（fp32 权重，不改数值无法再小），固定部分约 19 MB；3 舞蹈包 zip 约 110 MB。

@@ -6,7 +6,7 @@
 #              `enabled: false` = shipped but unusable (no trigger, not warmed, files not verified); enable = change to true + restart. `experimental: true` = label only.
 #              The first ENABLED dance is the default (pre-warmed first). Adding a dance = copy its model files to assets/<name>/ and add an entry with their sha256 (./partymimic.sh dance-entry does this).
 #   audio    : V2.6.1 dance music + LED strip (G1 audio service, Unitree SDK2 AudioClient PlayStream / PlayStop / LedControl). Per dance (`audio:` under the dance): music true|false, pcm = file name in audio/,
-#              offset_s = sync offset (music starts at dance start + offset_s; < 0 earlier, only inside the lead-in), volume 0..100 (software gain on the samples, the robot's system volume is not touched).
+#              offset_s = sync offset (music starts at dance start + offset_s; < 0 earlier, only inside the lead-in), volume 0..100, default 60 (software gain on the samples, the robot's system volume is not touched).
 #              Top-level `audio:` : light true|false, idle_color [R,G,B]. While a dance runs the strip is pink RGB(255,105,180); after ANY end (normal, START x2, L2+B, fault) the music stops and idle_color is restored.
 #              PCM format: 16 kHz mono signed 16-bit little-endian (.pcm) or a .wav of that format:  ffmpeg -i song.mp3 -ar 16000 -ac 1 -f s16le audio/song.pcm . A missing / bad file, a failing RPC or an
 #              unreachable audio service are only LOGGED (logs/audio_events.jsonl, service.log): the dance runs exactly the same. ./start.sh --no-audio switches the module off.
@@ -20,6 +20,7 @@ keys:
 audio:
   light: true
   idle_color: [0, 0, 255]   # [R, G, B] restored after the dance (default: blue)
+  light_refresh_s: 1.0      # the pink colour is re-sent this often during the whole dance
 dances:
   - name: ssb
     trigger: L1+A
@@ -31,7 +32,7 @@ dances:
       music: false          # true = play audio/<pcm> from the dance start
       pcm: ssb.pcm
       offset_s: 0.0
-      volume: 100
+      volume: 60            # 0..100
     sha256:
       onnx: 06f02449ecca31877dcf96f33100663953abe555dc9edc1aaf8de67c26ea3b01
       params: fe62993f65b7fd13fc95ccfdec7bf19fb7b326a4906afdd42b547adcc2d60292

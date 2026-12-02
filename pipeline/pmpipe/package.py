@@ -480,12 +480,14 @@ def _yaml_cfg(text: str) -> dict:
 
 
 AUDIO_EXTS = (".pcm", ".wav")
+DEFAULT_VOLUME = 60   # config.yaml dances[].audio.volume (0..100), user adjustable
+AUDIO_DATASET_ENV = "PM_AUDIO_DIR"   # default ~/motion_datasets/audio: <dance>.pcm / <dance>.wav, the same name as the video / dance
 
 
 def audio_block(n: str, music: dict | None) -> str:
     """V2.6.1: per-dance `audio:` block of config.yaml. music = {file, offset_s, volume} (file = the name inside audio/) or None (music: false, the default name stays ready to be edited)."""
     mu = music or {}
-    return (f"    audio:\n      music: {'true' if music else 'false'}\n      pcm: {mu.get('file', n + '.pcm')}\n      offset_s: {float(mu.get('offset_s', 0.0)):g}\n      volume: {int(mu.get('volume', 100))}\n")
+    return (f"    audio:\n      music: {'true' if music else 'false'}\n      pcm: {mu.get('file', n + '.pcm')}\n      offset_s: {float(mu.get('offset_s', 0.0)):g}\n      volume: {int(mu.get('volume', DEFAULT_VOLUME))}\n")
 
 
 def music_source(m: dict, spec: dict | None) -> dict | None:
@@ -493,8 +495,8 @@ def music_source(m: dict, spec: dict | None) -> dict | None:
     spec = dict(spec or {})
     src = spec.get("src")
     if not src:
-        for ext in AUDIO_EXTS:
-            c = Path(m["dir"]) / f"music{ext}"
+        adir = Path(os.environ.get(AUDIO_DATASET_ENV) or Path.home() / "motion_datasets" / "audio")
+        for c in [Path(m["dir"]) / f"music{ext}" for ext in AUDIO_EXTS] + [adir / f"{m['name']}{ext}" for ext in AUDIO_EXTS]:   # library music first, then the audio dataset (same name as the video)
             if c.is_file():
                 src = str(c)
                 break
@@ -503,7 +505,7 @@ def music_source(m: dict, spec: dict | None) -> dict | None:
     sp = Path(src).expanduser()
     if not sp.is_file() or sp.suffix.lower() not in AUDIO_EXTS:
         die(f"--music for '{m['name']}': {src} is not a readable .pcm / .wav file (16 kHz mono signed 16-bit)", 6)
-    off, vol = float(spec.get("offset_s", 0.0)), int(spec.get("volume", 100))
+    off, vol = float(spec.get("offset_s", 0.0)), int(spec.get("volume", DEFAULT_VOLUME))
     if not (-5.0 <= off <= 30.0) or not (0 <= vol <= 100):
         die(f"music of '{m['name']}': offset_s must be in [-5, 30] and volume in [0, 100]", 6)
     return dict(src=str(sp), file=m["name"] + sp.suffix.lower(), offset_s=off, volume=vol)

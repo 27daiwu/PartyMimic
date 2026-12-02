@@ -297,7 +297,7 @@ class TestAudio(unittest.TestCase):
     def test_default_block_is_music_off_and_music_block_is_rendered(self):
         from pmpipe import package as P
         t, _ = P.render_config([_entry("a")], "pk")
-        self.assertIn("    audio:\n      music: false\n      pcm: a.pcm\n      offset_s: 0\n      volume: 100\n", t)
+        self.assertIn("    audio:\n      music: false\n      pcm: a.pcm\n      offset_s: 0\n      volume: 60\n", t)
         self.assertRegex(t, r"(?m)^audio:\n  light: true\n  idle_color: \[0, 0, 255\]")
         e = dict(_entry("a"), _music=dict(src="x", file="a.wav", offset_s=-0.25, volume=80))
         t, _ = P.render_config([e], "pk")
@@ -310,12 +310,19 @@ class TestAudio(unittest.TestCase):
             self._pcm(d / "music.wav", 1.0)
             m = dict(name="a", dir=str(d))
             mu = P.music_source(m, None)                                       # library/<name>/music.wav is picked up
-            self.assertEqual((mu["file"], mu["offset_s"], mu["volume"]), ("a.wav", 0.0, 100))
+            self.assertEqual((mu["file"], mu["offset_s"], mu["volume"]), ("a.wav", 0.0, 60))   # default volume 60
             self._pcm(td / "s.pcm", 2.0)
             mu = P.music_source(m, dict(src=str(td / "s.pcm"), offset_s=0.5, volume=70))   # an explicit --music wins
             self.assertEqual((mu["file"], mu["offset_s"], mu["volume"]), ("a.pcm", 0.5, 70))
             self.assertAlmostEqual(P.check_pcm(td / "s.pcm")["seconds"], 2.0)
-            self.assertIsNone(P.music_source(dict(name="b", dir=str(td)), None))          # no music: None, never an error
+            os.environ["PM_AUDIO_DIR"] = str(td / "ds"); (td / "ds").mkdir()
+            try:
+                self.assertIsNone(P.music_source(dict(name="b", dir=str(td)), None))          # no music: None, never an error
+                self._pcm(td / "ds" / "b.pcm", 1.0)                                             # the audio dataset: <name>.pcm next to the video name
+                self.assertEqual(P.music_source(dict(name="b", dir=str(td)), None)["file"], "b.pcm")
+                self.assertEqual(P.music_source(m, None)["file"], "a.wav")                    # library music wins over the dataset
+            finally:
+                os.environ.pop("PM_AUDIO_DIR", None)
             with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "nope.pcm")))
             with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "s.pcm"), offset_s=99))
             with self.assertRaises(SystemExit): P.music_source(m, dict(src=str(td / "s.pcm"), volume=101))

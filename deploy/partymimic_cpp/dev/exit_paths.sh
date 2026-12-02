@@ -1151,7 +1151,7 @@ PY
   check "L2+B in SELECT_WAIT: selection cancelled, nothing sent" 'log_has "dance selection cancelled (L2+B)" && sim_has "TTS.*阻尼模式"'
   stop_env
 }
-[ -f "$HERE/dev/audio_scn.sh" ] && . "$HERE/dev/audio_scn.sh"   # V2.6.1 dance music + LED strip scenarios (audio_sync audio_offset audio_exits audio_crash_recover audio_faults audio_repeat audio_realtime)
+[ -f "$HERE/dev/audio_scn.sh" ] && . "$HERE/dev/audio_scn.sh"   # V2.6.1 dance music + LED strip scenarios (audio_sync audio_offset audio_exits audio_crash_recover audio_faults audio_repeat audio_realtime audio_light_hold)
 [ -f "$HERE/dev/log_scn.sh" ] && . "$HERE/dev/log_scn.sh"   # V2.6 log-system scenarios (logc_complete logc_fault logc_full logc_compat)
 SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch)
 for s in "${SCN[@]}"; do "scn_$s"; done

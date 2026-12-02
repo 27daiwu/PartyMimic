@@ -131,6 +131,7 @@ struct Audio::Impl {
   std::atomic<bool> music_flag{false};
   uint64_t gen = 0;                                 // incremented by every begin / end: a stream job of an older generation is cancelled
   bool has_job = false, cmd_inflight = false;
+  double next_refresh = 0;                          // mono(): next re-assertion of the dance colour while the light is on (m)
   Job job;
   bool str_in_rpc = false, str_sent_any = false;    // stream worker state (m)
   uint64_t chunk_calls = 0;                         // total chunk RPCs completed (m): a chunk that lands after a stop makes the stop repeat
@@ -207,16 +208,20 @@ struct Audio::Impl {
     return ok;
   }
 
-  int led_call(int r, int g, int b, const char* why) {
+  // quiet = periodic refresh of the dance colour: successes are counted only (no log line per second), a failure is logged once per run
+  int led_call(int r, int g, int b, const char* why, bool quiet = false) {
     if (!o.g.light) return 0;
-    if (!ensure(be_ctl, backend_ok_ctl, last_init_ctl, "control")) { emit("audio_light_error", jstr_("why", "audio service not available") + "," + jstr_("for", why), ""); return -1; }
+    if (!ensure(be_ctl, backend_ok_ctl, last_init_ctl, "control")) { if (!quiet || !refresh_err_logged) emit("audio_light_error", jstr_("why", "audio service not available") + "," + jstr_("for", why), ""); if (quiet) refresh_err_logged = true; return -1; }
     const double t0 = mono();
     int rc = -1;
     try { rc = be_ctl->led((uint8_t)r, (uint8_t)g, (uint8_t)b); } catch (const std::exception& e) { rc = -2; emit("audio_light_error", jstr_("why", e.what()), ""); }
-    { std::lock_guard<std::mutex> lk(m); st.led_calls++; if (rc != 0) st.led_failures++; }
+    { std::lock_guard<std::mutex> lk(m); st.led_calls++; if (rc != 0) st.led_failures++; if (quiet) st.light_refreshes++; }
+    if (quiet && (rc == 0 || refresh_err_logged)) return rc;
+    if (quiet) refresh_err_logged = true;
     emit("audio_light", jnum_("r", r) + "," + jnum_("g", g) + "," + jnum_("b", b) + "," + jstr_("for", why) + "," + jnum_("rc", rc) + "," + jnum_("rpc_ms", (mono() - t0) * 1e3), token_snapshot());
     return rc;
   }
+  bool refresh_err_logged = false;
   std::string token_snapshot() { std::lock_guard<std::mutex> lk(m); return token; }
 
   // ---- end of a run (control worker): cancel the stream, PlayStop (again if a chunk landed after it), idle colour, marker
@@ -301,7 +306,7 @@ struct Audio::Impl {
     emit("audio_run_begin", jstr_("dance", sc.dance) + "," + jmono_("t_take_mono", sc.t_take) + "," + jmono_("t_dance0_mono", sc.t_dance0) + "," + jnum_("until_dance0_s", sc.t_dance0 - now) + "," + jmono_("deadline_mono", deadline) + "," + jbool_("music_cfg", have_cfg && da.music) + "," + jbool_("light", o.g.light), sc.token);
     // light first (independent of the music)
     if (o.g.light) {
-      { std::lock_guard<std::mutex> lk(m); light_on = true; }
+      { std::lock_guard<std::mutex> lk(m); light_on = true; next_refresh = mono() + o.g.light_refresh_s; refresh_err_logged = false; }
       { FILE* f = fopen(marker().c_str(), "w"); if (f) { fprintf(f, "pink since %.3f token %s\n", wall(), sc.token.c_str()); fclose(f); } }
       led_call(DANCE_RGB[0], DANCE_RGB[1], DANCE_RGB[2], "dance");
     }
@@ -338,17 +343,23 @@ struct Audio::Impl {
     ensure(be_ctl, backend_ok_ctl, last_init_ctl, "control");   // the AudioClient (DDS entities) is created NOW, not at the first RPC: its creation costs ~100 ms
     for (;;) {
       Cmd c;
-      bool expired = false;
+      bool expired = false, refresh = false;
       {
         std::unique_lock<std::mutex> lk(m);
         for (;;) {
           if (!q.empty()) { c = q.front(); q.pop_front(); cmd_inflight = true; break; }
           if (stopping) return;
-          if (run_active && deadline > 0 && mono() >= deadline) { expired = true; cmd_inflight = true; break; }
-          if (run_active && deadline > 0) cv_ctl.wait_until(lk, tp(deadline)); else cv_ctl.wait(lk);
+          const double now = mono();
+          if (run_active && deadline > 0 && now >= deadline) { expired = true; cmd_inflight = true; break; }
+          if (run_active && light_on && o.g.light && now >= next_refresh) { refresh = true; cmd_inflight = true; next_refresh = now + o.g.light_refresh_s; break; }
+          double wake = 0;
+          if (run_active && deadline > 0) wake = deadline;
+          if (run_active && light_on && o.g.light) wake = wake > 0 ? std::min(wake, next_refresh) : next_refresh;
+          if (wake > 0) cv_ctl.wait_until(lk, tp(wake)); else cv_ctl.wait(lk);
         }
       }
       try {
+        if (refresh) { led_call(DANCE_RGB[0], DANCE_RGB[1], DANCE_RGB[2], "dance (refresh)", true); { std::lock_guard<std::mutex> lk(m); cmd_inflight = false; } cv_done.notify_all(); continue; }
         if (expired) { do_end("hard deadline (runner fail-safe + margin): no end event was received"); { std::lock_guard<std::mutex> lk(m); cmd_inflight = false; } cv_done.notify_all(); continue; }
         switch (c.k) {  // (cmd_inflight is cleared below, after the command ran)
           case Cmd::PREP_ALL: { std::vector<std::string> names; { std::lock_guard<std::mutex> lk(m); for (auto& kv : cfg) names.push_back(kv.first); } for (auto& n : names) prepare_one(n); break; }

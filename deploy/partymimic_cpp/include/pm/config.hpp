@@ -43,11 +43,12 @@ struct DanceAudio {
   bool music = false;           // true = play audio/<pcm> from the dance start
   std::string pcm;              // file name inside audio/ (16 kHz mono signed 16-bit little-endian raw PCM; a .wav of that format is accepted too). Default <dance>.pcm
   double offset_s = 0.0;        // music start = dance start + offset_s  (> 0 later, < 0 earlier; early starts need runtime.lead_in_s >= |offset_s|)
-  int volume = 100;             // 0..100: software gain applied to the PCM samples (the device volume / the spoken phrases are never touched)
+  int volume = 60;              // 0..100 (default 60): software gain applied to the PCM samples (the device volume / the spoken phrases are never touched)
 };
 struct AudioGlobal {
   bool light = true;            // LED strip: pink RGB(255,105,180) while a dance runs, idle colour afterwards
   int idle_rgb[3] = {0, 0, 255};  // restored after the dance (normal end, operator exit, any abnormal end)
+  double light_refresh_s = 1.0; // the dance colour is sent again this often for the whole dance (0.2 .. 10 s)
   double chunk_s = 0.5;         // PlayStream chunk length in seconds of audio
   double lead_s = 2.0;          // how far ahead of real time the PCM is pushed to the audio service (bounds what keeps playing if this process dies)
 };

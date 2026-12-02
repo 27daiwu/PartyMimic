@@ -76,12 +76,13 @@ void parse_global_audio(const Yaml& a, AudioGlobal& out, std::vector<std::string
   auto warn = [&](const std::string& m) { warns.push_back("audio: block ignored (defaults used): " + m + at(a)); };
   if (a.type == Yaml::Null) return;
   if (a.type != Yaml::Map) { warn("`audio` must be a mapping (light, idle_color)"); return; }
-  for (auto& kv : a.map) if (kv.first != "light" && kv.first != "idle_color" && kv.first != "stream_chunk_s" && kv.first != "stream_lead_s") { warn("unknown key '" + kv.first + "' (light, idle_color, stream_chunk_s, stream_lead_s)"); return; }
+  for (auto& kv : a.map) if (kv.first != "light" && kv.first != "idle_color" && kv.first != "light_refresh_s" && kv.first != "stream_chunk_s" && kv.first != "stream_lead_s") { warn("unknown key '" + kv.first + "' (light, idle_color, light_refresh_s, stream_chunk_s, stream_lead_s)"); return; }
   if (const Yaml* v = a.get("light")) { if (!v->as_bool(x.light)) { warn("light must be true|false"); return; } }
   if (const Yaml* v = a.get("idle_color")) {
     if (v->type != Yaml::Seq || v->seq.size() != 3) { warn("idle_color must be [R, G, B]"); return; }
     for (int i = 0; i < 3; i++) { double d; if (!v->seq[(size_t)i].as_num(d) || !(d >= 0 && d <= 255) || d != (int)d) { warn("idle_color values must be integers in [0, 255]"); return; } x.idle_rgb[i] = (int)d; }
   }
+  if (const Yaml* v = a.get("light_refresh_s")) { double d; if (!v->as_num(d) || !(d >= 0.2 && d <= 10.0)) { warn("light_refresh_s must be in [0.2, 10] s"); return; } x.light_refresh_s = d; }
   if (const Yaml* v = a.get("stream_chunk_s")) { double d; if (!v->as_num(d) || !(d >= 0.1 && d <= 2.0)) { warn("stream_chunk_s must be in [0.1, 2] s"); return; } x.chunk_s = d; }
   if (const Yaml* v = a.get("stream_lead_s")) { double d; if (!v->as_num(d) || !(d >= 0.5 && d <= 5.0)) { warn("stream_lead_s must be in [0.5, 5] s"); return; } x.lead_s = d; }
   if (x.lead_s < x.chunk_s) { warn("stream_lead_s must be >= stream_chunk_s"); return; }

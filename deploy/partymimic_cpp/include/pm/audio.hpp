@@ -9,7 +9,8 @@
 //   sync    : the runner writes <run>/dance_t0.json once, right after the take-over and before its tick loop: {t_dance0_mono = predicted instant of dance frame 0 (after the lead-in)}. mono() is the
 //             system-wide CLOCK_MONOTONIC, so the stream worker issues the FIRST PlayStream call at t_dance0 + offset_s (an offset < 0 starts earlier, bounded by what is left of the lead-in).
 //   stream  : chunks of stream_chunk_s seconds, never more than stream_lead_s seconds ahead of real time: when this process dies at most stream_lead_s seconds keep playing; PlayStop ends it at once.
-//   light   : pink RGB(255,105,180) from the take-over until the end of the run, then the configured idle colour (a marker file lets the next service start restore it after a crash).
+//   light   : pink RGB(255,105,180) from the take-over until the end of the run, RE-ASSERTED every light_refresh_s (default 1 s) so that nothing on the robot (voice service, LED state machine) can switch it off
+//             in the middle of a dance; then the configured idle colour (a marker file lets the next service start restore it after a crash).
 //   end     : normal end, operator exit (START x2), emergency (L2+B), runner crash, service stop and a hard deadline (runner fail-safe + 3 s) ALL end the run: PlayStop + idle colour.
 //   faults  : a missing / invalid file, a failing RPC, an unreachable audio service are LOGGED (service.log + events) and never reach the dance.
 //   repeats : one run (token = run directory) starts at most once; a begin for a token already seen is ignored; a begin while another run is still active ends that run first.
@@ -66,7 +67,7 @@ struct RunSchedule {
 };
 
 struct AudioStats {      // tests / logs
-  int begins = 0, duplicates = 0, music_starts = 0, music_stops = 0, chunks_sent = 0, rpc_failures = 0, underruns = 0, led_calls = 0, led_failures = 0, tts_overlaps = 0;
+  int begins = 0, duplicates = 0, music_starts = 0, music_stops = 0, chunks_sent = 0, rpc_failures = 0, underruns = 0, led_calls = 0, led_failures = 0, tts_overlaps = 0, light_refreshes = 0;
   double target_mono = 0, first_call_mono = 0, first_done_mono = 0, sent_s = 0;
   bool backend_ready = false;
 };

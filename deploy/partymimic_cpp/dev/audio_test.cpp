@@ -88,7 +88,7 @@ int main() {
     CHECK("valid blocks parse: music / pcm / offset / volume", c.ok() && c.dances[0].audio.music && c.dances[0].audio.pcm == "song.pcm" && c.dances[0].audio.offset_s == -0.25 && c.dances[0].audio.volume == 80);
     CHECK("valid top-level block: idle colour + stream parameters, no warnings", c.audio.idle_rgb[0] == 10 && c.audio.idle_rgb[2] == 30 && c.audio.chunk_s == 0.4 && c.audio.lead_s == 1.5 && c.warnings.empty());
     Config d = Config::parse(cfg_text(""), "t");
-    CHECK("no audio block: music off, light on, idle colour blue, default pcm name", d.ok() && !d.dances[0].audio.music && d.audio.light && d.audio.idle_rgb[2] == 255 && d.dances[0].audio.volume == 100);
+    CHECK("no audio block: music off, light on, idle colour blue, default pcm name, default volume 60, light refresh 1 s", d.ok() && !d.dances[0].audio.music && d.audio.light && d.audio.idle_rgb[2] == 255 && d.dances[0].audio.volume == 60 && d.audio.light_refresh_s == 1.0);
     Config e = Config::parse(cfg_text("    audio:\n      music: true\n"), "t");
     CHECK("music: true without pcm -> <dance>.pcm", e.ok() && e.dances[0].audio.music && e.dances[0].audio.pcm == "a.pcm");
     struct Bad { const char* blk; const char* what; };
@@ -103,6 +103,10 @@ int main() {
     }
     Config y = Config::parse(cfg_text("", "audio:\n  idle_color: [0, 0]\n"), "t");
     CHECK("invalid top-level audio block: config valid, defaults, warning", y.ok() && y.audio.idle_rgb[2] == 255 && y.warnings.size() == 1);
+    Config lr = Config::parse(cfg_text("", "audio:\n  light_refresh_s: 0.5\n"), "t");
+    CHECK("light_refresh_s parses", lr.ok() && lr.audio.light_refresh_s == 0.5 && lr.warnings.empty());
+    Config lb = Config::parse(cfg_text("", "audio:\n  light_refresh_s: 60\n"), "t");
+    CHECK("light_refresh_s out of range: warning + default", lb.ok() && lb.audio.light_refresh_s == 1.0 && lb.warnings.size() == 1);
     Config z = Config::parse(cfg_text("", "audio:\n  stream_chunk_s: 3\n"), "t");
     CHECK("stream_chunk_s out of range: warning + defaults", z.ok() && z.audio.chunk_s == 0.5 && z.warnings.size() == 1);
   }
@@ -159,7 +163,7 @@ int main() {
     const double t_stop_call = mono();
     A.end_run("test end", 1.0);
     CHECK("end_run with wait: PlayStop reached the backend, music flag cleared", S.count("stop") >= 1 && !A.music_active());
-    CHECK("idle colour restored after the stop (LED sequence pink -> idle blue)", wait_for([&] { return S.count("led") >= 2; }, 1.0) && S.snap().back().what == "led" && S.snap().back().b == 255 && S.snap().back().r == 0);
+    CHECK("idle colour restored after the stop (LED sequence pink -> idle blue)", wait_for([&] { auto c = S.snap(); return !c.empty() && c.back().what == "led" && c.back().b == 255; }, 1.0) && S.snap().back().r == 0);
     sleep_s(0.6);
     CHECK("no PlayStream after the final PlayStop", S.last("play") <= S.last("stop"));
     (void)t_begin; (void)t_stop_call;
@@ -292,6 +296,37 @@ int main() {
     A.recover_light(); sleep_s(0.4);
     CHECK("marker of a crashed run: idle colour restored once, marker removed", S.count("led") == 1 && access((dir + "/logs/audio_light.active").c_str(), F_OK) != 0);
     A.shutdown(1.0);
+  }
+
+  printf("== light keep-alive\n");
+  {
+    Shared S; write_pcm(dir + "/audio/a.pcm", 6.0);
+    Audio A; AudioOptions o = opts(dir); o.g.light_refresh_s = 0.2;
+    A.start(o, [&] { return std::unique_ptr<AudioBackend>(new Fake(&S)); });
+    A.prepare_all(); sleep_s(0.3);
+    A.begin_run(sched(dir, "keep", 0.05, 0));
+    sleep_s(2.2);
+    auto pink = [&] { int n = 0; for (auto& c : S.snap()) n += c.what == "led" && c.b == 180; return n; };
+    auto idle = [&] { int n = 0; for (auto& c : S.snap()) n += c.what == "led" && c.b == 255; return n; };
+    CHECK("pink re-sent every 0.2 s while the run lasts (>= 9 calls in 2.2 s), idle colour never sent during it", pink() >= 9 && idle() == 0);
+    double gap = 0, prev = -1; for (auto& c : S.snap()) if (c.what == "led" && c.b == 180) { if (prev > 0) gap = std::max(gap, c.t - prev); prev = c.t; }
+    CHECK("max gap between pink calls < 0.3 s", gap < 0.3);
+    A.end_run("x", 1.0); sleep_s(0.8);
+    const int p1 = pink();
+    CHECK("after the end: exactly one idle call, last LED call is idle, no pink refresh afterwards", idle() == 1 && S.snap().back().what == "led" && S.snap().back().b == 255);
+    sleep_s(0.6);
+    CHECK("no further pink after the run ended", pink() == p1);
+    A.shutdown(1.0);
+  }
+  {
+    // a failing LED service during the dance: the refresh does not spam, does not stop the music
+    Shared S; S.led_fail_n = 1000; write_pcm(dir + "/audio/a.pcm", 6.0);
+    Audio A; AudioOptions o = opts(dir); o.g.light_refresh_s = 0.2;
+    A.start(o, [&] { return std::unique_ptr<AudioBackend>(new Fake(&S)); });
+    A.prepare_all(); sleep_s(0.3);
+    A.begin_run(sched(dir, "keepfail", 0.05, 0)); sleep_s(1.2);
+    CHECK("LED failing during the dance: music keeps playing, refresh continues without throwing", A.music_active() && S.count("play") >= 1 && S.count("led") >= 4);
+    A.end_run("x", 1.0); A.shutdown(1.0);
   }
 
   printf("== TTS vs music\n");
