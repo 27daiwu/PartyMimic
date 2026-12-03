@@ -38,6 +38,8 @@ class RootParams:
     fail_win_s: float = 1.0
     fail_frac: float = 0.3
     crop_margin_s: float = 0.3
+    ramp_v_min: float = 1.2       # m/s: the tail crop also drops the ramp into a failure (root speed above max(ramp_v_min, ramp_v_factor * p99 of the clean part))
+    ramp_v_factor: float = 1.5
     allow_crop: bool = True
 
     def as_dict(self):
@@ -106,12 +108,19 @@ def detect(root_p, root_q, q, fps, p: RootParams | None = None) -> dict:
         runs = SC.events(dense, fps, gap=int(2 * fps))
         a, b, _ = runs[-1]
         if b >= F - 1 - W or anom[b:].mean() > 0.5:
-            start = max(0, a - int(p.crop_margin_s * fps))
+            start = a
             # walk back to the last frame before the anomalies began
             k = start
             while k > 0 and anom[max(0, k - W // 2):k].mean() > 0:
                 k -= 1
-            out["failure"].append(dict(kind="tail", start=int(k), end=int(F), seconds=round((F - k) / fps, 2)))
+            # ... and further back over the ramp INTO the failure: root speed above the clip's own clean range (shuo_ai_ni_full: 2 m/s steps from ~7813 while the
+            # clean part has p99.9 = 1.05 m/s), then the crop margin
+            clean = v < p.v_max; clean[max(0, k - 1):] = False
+            vthr = max(p.ramp_v_min, p.ramp_v_factor * float(np.percentile(v[clean], 99))) if clean.sum() > 50 else p.ramp_v_min
+            while k > 1 and v[max(0, k - 6):k - 1].max() > vthr:
+                k -= 1
+            k = max(0, k - int(p.crop_margin_s * fps))
+            out["failure"].append(dict(kind="tail", start=int(k), end=int(F), seconds=round((F - k) / fps, 2), ramp_speed_thr=round(vthr, 3)))
         a0, b0, _ = runs[0]
         if a0 <= W and not (out["failure"] and out["failure"][0]["start"] <= b0):
             end = min(F, b0 + 1 + int(p.crop_margin_s * fps))
