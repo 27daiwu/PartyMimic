@@ -10,12 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-VERSION = "postprocess v2.10.0"
+VERSION = "postprocess v2.11.0"
 DEFAULT_PROFILE = "conservative"
 AVAILABLE_DANCES = ("kun", "diy", "shuo_ai_ni", "lztq")  # the references available for validation in V2.4
 
 # canonical execution order (the individual flags never change the order)
-STEPS = ("rootdyn", "smooth", "velocity", "ankle", "selfcol", "balance", "contact", "slip", "root", "ground")
+STEPS = ("rootdyn", "smooth", "velocity", "ankle", "selfcol", "balance", "dynfeas", "contact", "slip", "root", "ground")
 
 STEP_DOC = {
     "rootdyn": "V2.10 root plausibility: isolated pose glitches (incl. first / last frames) -> interpolation / hold; short root teleports -> interpolation; a lead / tail tracking-failure segment (dense teleports / abnormal pelvis height reaching the clip boundary) -> CROP (the only step that changes the frame count; reported)",
@@ -24,6 +24,7 @@ STEP_DOC = {
     "ankle": "ankle-roll soft limit, margin 0.08 rad (refprep.ankle: C1 tanh, slope<=1)",
     "selfcol": "V2.10 self-collision / near-collision reconstruction: G1 capsule distance field + FK, windowed joint-space optimisation (smooth corrections, joint / speed limits, planted feet, CoM) -> clearance >= 30 mm (adaptive up to 45 mm for fast approaches; 45 mm in feasible_safe; verified with tol 0.5 mm, hard floor 10 mm) on every monitored pair (arm-arm, leg-leg, hand-leg, arm-torso, leg-torso); root untouched",
     "balance": "V2.10 CoM / support consistency: where the cart-table ZMP leaves the supporting feet's hull, joint + root-XY optimisation (planted feet -> leg IK, smooth root shift, ~rigid in airborne frames) moves it inside (margin 10 mm); self-collision targets kept; root height / orientation untouched",
+    "dynfeas": "V2.11 dynamics-FEASIBLE reconstruction of the airborne / high-tilt windows (purposeful fidelity loss, frame count kept): ground = no airborne phase (stance-height pelvis, pre-window support foot planted and pivoting, other leg scaled towards its stance pose) | lowjump = ballistic hop with CoM take-off <= vz cap, early landing + hold; tilt cap (root rotated upright, legs follow), optional yaw-rate cap (rest of the clip rotated about the pivot); joint limits / 0.9x speed (never worse than source) / floor / self-collision (10 mm floor, 30 mm targets with selfcol) kept",
     "contact": "contact identification (support / swing / FLIGHT; flight only if the CoM is ballistic) + contact label sidecar; does not move anything by itself",
     "slip": "foot-slip optimisation = contact_refine stage 1+2 (planted-foot pins, root XYZ + bounded leg IK, hard lift); judged by the frozen contact_refine QA gate",
     "root": "root-trajectory correction (refprep.rootfix; mode xy|xyz|repair|pin-ik, default xyz = contact_refine stage 1, root only); superseded by `slip` when both are selected",
@@ -39,6 +40,7 @@ VALIDATION = {
     "ankle":    dict(history_closed_loop=("shuo_ai_ni",), reference_checked_on=AVAILABLE_DANCES, evidence="V1.9 B1 shuo_ai_ni: ankle-roll margin 0 -> 0.085; closed-loop margin 0.024 -> 0.065 (significant), MPJPE/survival unchanged"),
     "rootdyn":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10: repairs retargeting / tracking defects (shuo_ai_ni_full frame-0 tilt + 63 s tracking-failure tail; diy_full frame-0 joint jump)"),
     "balance":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10: reference-level (ZMP inside support) only"),
+    "dynfeas":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.11: changes flight geometry, root orientation and contacts ON PURPOSE (KUN / TYT jump windows); closed-loop value is measured per dance in research/v211"),
     "selfcol":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10 (research/v210): reference-level + fixed-policy closed-loop probes only, never trained on"),
     "contact":  dict(history_closed_loop=AVAILABLE_DANCES, reference_checked_on=AVAILABLE_DANCES, evidence="analysis + labels only (moves nothing); heuristic: label trust 21-63 % on shuo_ai_ni"),
     "slip":     dict(history_closed_loop=(), reference_checked_on=("diy",), evidence="V1.6 contact_refine QA gate PASS on diy (23/23), FAIL blind on ythn and kun; never trained on"),
@@ -54,6 +56,8 @@ PROFILES = {
     "feasible": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "contact"), doc="V2.10: conservative + self-collision-free reconstruction (selfcol, 30 mm adaptive clearance); root, contacts and flights untouched. EXPERIMENTAL"),
     "feasible_dyn": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "balance", "contact"), doc="V2.10 `feasible` + balance (ZMP / CoM inside the foot support via root-XY shift and leg IK). EXPERIMENTAL"),
     "feasible_safe": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "contact"), selfcol_clearance_mm=45.0, doc="V2.10 high-safety variant of `feasible`: 45 mm clearance on every pair class. EXPERIMENTAL"),
+    "dynfeas": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "dynfeas", "contact"), doc="V2.11 `feasible` + dynamics-feasible jumps: airborne / high-tilt windows rewritten in ground mode (no flight, tilt <= 30 deg, swing leg at 50 %), support foot planted. EXPERIMENTAL"),
+    "dynfeas_jump": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "dynfeas", "contact"), dyn_mode="lowjump", doc="V2.11 `feasible` + dynamics-feasible jumps: ballistic hop with CoM take-off <= 1.3 m/s, early landing, tilt <= 30 deg. EXPERIMENTAL"),
 }
 
 
@@ -72,6 +76,12 @@ class Plan:
     smooth_joints: str = "upper"       # upper = waist/arms/wrists (legs are never smoothed: they carry the contacts)
     selfcol_clearance_mm: float | None = None   # V2.10 selfcol: one base target clearance for every pair class (None = profile value or the 30 mm default)
     selfcol_adaptive: bool = True               # V2.10 selfcol: per-frame / per-pair target raised for fast approaches (cap 45 mm), relaxed where unreachable (floor 10 mm)
+    # ---- V2.11 dynfeas (step `dynfeas`)
+    dyn_mode: str = "ground"                    # ground | lowjump
+    dyn_vz: float = 1.3                         # m/s, lowjump: CoM take-off vertical speed cap
+    dyn_tilt: float = 30.0                      # deg, pelvis tilt cap
+    dyn_swing: float = 0.5                      # ground: swing-leg excursion towards its stance pose
+    dyn_yaw: float = 0.0                        # rad/s, pelvis yaw-rate cap (0 = off)
     tag: str = ""
     notes: list = field(default_factory=list)
 
@@ -92,6 +102,7 @@ class Plan:
         return dict(steps=list(self.steps), profile=self.profile, status=self.status, experimental_reasons=self.experimental_reasons, ankle_margin=self.ankle_margin, ankle_knee=self.ankle_knee,
                     vel_ratio=self.vel_ratio, root_mode=self.root_mode, ground_mode=self.ground_mode, smooth=dict(sigma=self.smooth_sigma, k=self.smooth_k, floor_rad=self.smooth_floor_rad, joints=self.smooth_joints),
                     selfcol_clearance_mm=self.selfcol_clearance_mm, selfcol_adaptive=self.selfcol_adaptive,
+                    dyn=dict(mode=self.dyn_mode, vz=self.dyn_vz, tilt_deg=self.dyn_tilt, swing=self.dyn_swing, yaw_rate_cap=self.dyn_yaw),
                     tag=self.tag, notes=self.notes)
 
 
@@ -117,6 +128,9 @@ def resolve(profile: str | None = None, steps: str | None = None, **over) -> Pla
         prof = PROFILES[name]
         if prof.get("selfcol_clearance_mm") is not None and over.get("selfcol_clearance_mm") is None:
             over = dict(over, selfcol_clearance_mm=prof["selfcol_clearance_mm"])
+        for k in ("dyn_mode",):
+            if prof.get(k) is not None and over.get(k) is None:
+                over = {**over, k: prof[k]}
         plan = Plan(steps=tuple(prof["steps"]), profile=name, **over)
     if "slip" in plan.steps and "root" in plan.steps:
         plan.notes.append("both `slip` and `root` selected: `slip` (contact_refine stage 1+2) already optimises the root, `root` is superseded")
@@ -136,6 +150,17 @@ def default_tag(plan: Plan) -> str:
         base += f"-c{plan.selfcol_clearance_mm:g}"
     if "selfcol" in plan.steps and not plan.selfcol_adaptive:
         base += "-fixed"
+    if "dynfeas" in plan.steps:   # V2.11: non-default dynfeas parameters get their own tag (profile `dynfeas` with --pp-dyn-* overrides must not collide with the default output)
+        if plan.profile == "custom":
+            base += f"-{plan.dyn_mode}"
+        if plan.dyn_vz != 1.3:
+            base += f"-vz{plan.dyn_vz:g}"
+        if plan.dyn_swing != 0.5:
+            base += f"-s{plan.dyn_swing:g}"
+        if plan.dyn_tilt != 30.0:
+            base += f"-t{plan.dyn_tilt:g}"
+        if plan.dyn_yaw:
+            base += f"-y{plan.dyn_yaw:g}"
     return base
 
 
@@ -160,6 +185,11 @@ def add_flags(p, default_profile_note=True):
     p.add_argument("--pp-root-mode", default="xyz", choices=["xy", "xyz", "repair", "pin-ik"], help="mode of the `root` step")
     p.add_argument("--pp-selfcol-clearance", type=float, default=None, metavar="MM", help="V2.10 `selfcol` step: base target clearance (mm) for every self-collision pair class (default 30; profile feasible_safe 45)")
     p.add_argument("--pp-selfcol-fixed", action="store_true", help="V2.10 `selfcol`: constant target (no speed-adaptive raise up to 45 mm)")
+    p.add_argument("--pp-dyn-mode", default=None, choices=["ground", "lowjump"], help="V2.11 `dynfeas`: ground (no flight) | lowjump (ballistic hop with early landing)")
+    p.add_argument("--pp-dyn-vz", type=float, default=None, metavar="M/S", help="V2.11 `dynfeas` lowjump: CoM take-off vertical speed cap (default 1.3)")
+    p.add_argument("--pp-dyn-tilt", type=float, default=None, metavar="DEG", help="V2.11 `dynfeas`: pelvis tilt cap (default 30)")
+    p.add_argument("--pp-dyn-swing", type=float, default=None, metavar="A", help="V2.11 `dynfeas` ground: swing-leg excursion towards its stance pose (default 0.5)")
+    p.add_argument("--pp-dyn-yaw", type=float, default=None, metavar="RAD/S", help="V2.11 `dynfeas`: pelvis yaw-rate cap, 0 = off (default 0)")
 
 
 def plan_from_args(a) -> "Plan | None":
@@ -168,7 +198,11 @@ def plan_from_args(a) -> "Plan | None":
     if prof is None and not steps:
         return None
     try:
-        return resolve(prof, steps, root_mode=getattr(a, "pp_root_mode", "xyz") or "xyz", selfcol_clearance_mm=getattr(a, "pp_selfcol_clearance", None), selfcol_adaptive=not getattr(a, "pp_selfcol_fixed", False))
+        over = dict(root_mode=getattr(a, "pp_root_mode", "xyz") or "xyz", selfcol_clearance_mm=getattr(a, "pp_selfcol_clearance", None), selfcol_adaptive=not getattr(a, "pp_selfcol_fixed", False))
+        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw")):
+            if getattr(a, arg, None) is not None:
+                over[k] = getattr(a, arg)
+        return resolve(prof, steps, **over)
     except ValueError as e:
         from ..core import die
         die(str(e))

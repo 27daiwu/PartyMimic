@@ -38,13 +38,15 @@ def load(path) -> dict:
     return Gm.load_motion(path)
 
 
-def with_joints(M: dict, q=None, root_p=None) -> dict:
-    """copy of the loaded motion with new q / root (joint velocity re-derived with np.gradient like the converter)."""
+def with_joints(M: dict, q=None, root_p=None, root_q=None) -> dict:
+    """copy of the loaded motion with new q / root (joint velocity re-derived with np.gradient like the converter).  root_q (V2.11 dynfeas) = new root orientation (wxyz)."""
     N = dict(M)
     if q is not None:
         N["q"] = np.asarray(q, float); N["jv"] = np.gradient(N["q"], 1.0 / M["fps"], axis=0)
     if root_p is not None:
         N["root_p"] = np.asarray(root_p, float)
+    if root_q is not None:
+        N["root_q"] = np.asarray(root_q, float)
     return N
 
 

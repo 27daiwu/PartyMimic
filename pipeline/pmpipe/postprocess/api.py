@@ -24,11 +24,12 @@ def out_names(name: str, plan: C.Plan, results_root: Path | None = None) -> dict
     return dict(name=n, npz=root / "motions" / n / f"{n}.npz", padded_dir=root / "motions" / f"{n}_padded", padded_npz=root / "motions" / f"{n}_padded" / f"{n}_padded.npz", report_dir=root / "postprocess" / plan.tag)
 
 
-def write_motion(src: Path, dst: Path, root_p, q, info: dict) -> dict:
-    """native npz layout: all source keys (same dtype / shape), states recomputed by the converter code from (root_p, SOURCE root orientation, q), + postprocess_info."""
+def write_motion(src: Path, dst: Path, root_p, q, info: dict, root_q=None) -> dict:
+    """native npz layout: all source keys (same dtype / shape), states recomputed by the converter code from (root_p, root orientation, q), + postprocess_info.
+    root_q None = the SOURCE root orientation (every step before V2.11 keeps it bit-identical); V2.11 dynfeas passes a new orientation."""
     from ..contact_refine import export
     z = dict(np.load(src, allow_pickle=True)); names = [str(n) for n in z["body_names"]]; r = names.index("pelvis")
-    root_q = z["body_quat_w"][:, r].astype(float); fps = float(np.ravel(z["fps"])[0])
+    root_q = z["body_quat_w"][:, r].astype(float) if root_q is None else np.asarray(root_q, float); fps = float(np.ravel(z["fps"])[0])
     st = export.recompute_states(np.asarray(root_p, float), root_q, np.asarray(q, float), fps)
     st["body_quat_w"] = export.sign_align(st["body_quat_w"], z["body_quat_w"]).astype(np.float32)
     out = dict(z); out.update(st)
@@ -84,7 +85,7 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
                 effective_source=str(src),
                 note="reference post-processed by PartyMimic V2.4 `postprocess`; no claim that it improves training")
     cand = od / "_candidate" / P["npz"].name; cand_p = od / "_candidate" / P["padded_npz"].name; cand.parent.mkdir(parents=True, exist_ok=True)
-    write_motion(src, cand, R["root_p"], R["q"], info)
+    write_motion(src, cand, R["root_p"], R["q"], info, root_q=R.get("root_q"))
     if cand_p.exists():
         cand_p.unlink()
     make_padded(str(cand), str(cand_p))
@@ -92,7 +93,7 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
     doc_cmp = CMP.build(src, cand, cand_p, R, plan, sha_eff, sha256(src), params=params, log=log)
     doc_cmp["invariants"].insert(0, dict(name="original_source_not_modified", passed=bool(sha256(src_orig) == sha0), hard=True, detail=f"{src_orig} sha256 {sha0[:12]} unchanged"))
     arr = doc_cmp.pop("_arrays")
-    bad = [i for i in doc_cmp["invariants"] if not i["passed"]]; qa = doc_cmp["qa_gate"]
+    bad = [i for i in doc_cmp["invariants"] if not i["passed"] and i.get("hard", True)]; qa = doc_cmp["qa_gate"]   # informational rows (hard=False, V2.11) never block
     doc = dict(version=C.VERSION, dance=name, tag=plan.tag, plan=plan.as_dict(), status=plan.status, source=str(src_orig), effective_source=str(src), source_sha256=sha0, output=str(P["npz"]), padded=str(P["padded_npz"]),
                output_sha256=sha256(cand), steps=R["steps"], seconds=time.time() - t0, **{k: v for k, v in doc_cmp.items() if k not in ("steps",)})
     gate_block = bool(qa and qa["verdict"] != "PASS" and not allow_qa_fail)

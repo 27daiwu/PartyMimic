@@ -67,8 +67,9 @@ def rhythm_lag(q0, q1, max_lag=10) -> dict:
     return dict(lag_frames=int(lags[int(np.argmax(c))]), corr_at_0=float(c[max_lag] / (np.linalg.norm(s0) * np.linalg.norm(s1) + 1e-12)))
 
 
-def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, air, rhythm, plan) -> list[dict]:
+def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, air, rhythm, plan, stance_after=None) -> list[dict]:
     z0 = np.load(src, allow_pickle=True); z1 = np.load(out, allow_pickle=True); lo, hi = joint_limits(); rows = []
+    dyn = "dynfeas" in plan.steps       # V2.11: this step changes root orientation, contacts and flight geometry ON PURPOSE -> those rows become informational, dynfeas rows are added
 
     def add(name, ok, detail, hard=True):
         rows.append(dict(name=name, passed=bool(ok), detail=detail, hard=hard))
@@ -79,14 +80,21 @@ def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, a
     add("native_keys_and_dtypes", all(k in z1.files and z1[k].dtype == z0[k].dtype for k in z0.files) and set(z1.files) - set(z0.files) <= set(KEYS_EXTRA), f"keys {sorted(z0.files)} (+ {sorted(set(z1.files) - set(z0.files))})")
     add("names_unchanged", np.array_equal(z0["joint_names"], z1["joint_names"]) and np.array_equal(z0["body_names"], z1["body_names"]), "joint_names / body_names identical")
     r = [str(n) for n in z0["body_names"]].index("pelvis"); dq = float(np.abs(z1["body_quat_w"][:, r].astype(float) - z0["body_quat_w"][:, r].astype(float)).max())
-    add("root_orientation_unchanged", dq < 1e-5, f"max |dq| = {dq:.2e}")
+    if dyn:
+        from .dynfeas import tilt_deg
+        from .selfcol import quat_wxyz_to_R
+        t1 = tilt_deg(quat_wxyz_to_R(z1["body_quat_w"][:, r].astype(float))); t0 = tilt_deg(quat_wxyz_to_R(z0["body_quat_w"][:, r].astype(float)))
+        add("root_orientation_unchanged", dq < 1e-5, f"max |dq| = {dq:.2e} (expected: dynfeas rotates the root in the high-tilt windows)", hard=False)
+        add("dynfeas_tilt_cap", float(t1.max()) <= float(plan.dyn_tilt) + 1.5, f"pelvis tilt max {t0.max():.1f} -> {t1.max():.1f} deg (cap {plan.dyn_tilt:.0f} + 1.5 tol)")
+    else:
+        add("root_orientation_unchanged", dq < 1e-5, f"max |dq| = {dq:.2e}")
     ww = np.minimum(z1["joint_pos"] - lo[None], hi[None] - z1["joint_pos"]); w0 = np.minimum(z0["joint_pos"] - lo[None], hi[None] - z0["joint_pos"])
     add("joint_limits_respected", float(ww.min()) >= min(float(w0.min()), 0.0) - 1e-6, f"min margin {float(w0.min()):.4f} -> {float(ww.min()):.4f} rad (never worse than the source)")
     add("finite", all(np.isfinite(z1[k]).all() for k in ("joint_pos", "joint_vel", "body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w")), "all state arrays finite")
     if out_padded is not None:
         zp = np.load(out_padded, allow_pickle=True)
         add("padded_twin", len(zp["joint_pos"]) == len(z1["joint_pos"]) + 100 and np.array_equal(zp["joint_pos"][50:-50], z1["joint_pos"]) and np.array_equal(zp["fps"], z1["fps"]), f"{len(zp['joint_pos'])} = {len(z1['joint_pos'])} + 2x50 lead-in/out, body identical")
-    add("rhythm_unchanged", rhythm["lag_frames"] == 0, f"joint-speed profile cross-correlation lag {rhythm['lag_frames']} frames (corr {rhythm['corr_at_0']:.4f})")
+    add("rhythm_unchanged", rhythm["lag_frames"] == 0, f"joint-speed profile cross-correlation lag {rhythm['lag_frames']} frames (corr {rhythm['corr_at_0']:.4f})", hard=not dyn)
     moves_feet = any(s in plan.steps for s in ("slip", "root", "ground", "balance"))  # balance moves the root XY and re-solves the legs (V2.10)
     ed = agreement["edge_shift_frames"]; rec, prec = min(agreement["support_recall"]), min(agreement["support_precision"])
     big = [e for e in agreement.get("shifted_edges", []) if abs(e["shift"]) > EDGE_SHIFT_MAX]
@@ -96,9 +104,39 @@ def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, a
     add("contact_timing_unchanged", ok,
         f"original contacts survive: {rec * 100:.1f} % of the original support frames are still support (min L/R), paired touch-down / lift-off shift median {ed['median_abs']:.0f} p95 {ed['p95_abs']:.0f} max {ed['max_abs']} frames, original edges without partner {agreement['edges_unpaired_before']}/{agreement['edges_before']}; "
         f"support precision {prec * 100:.1f} %, new edges without partner {agreement['edges_unpaired_after']}/{agreement['edges_after']}"
-        + (f"; edges shifted > {EDGE_SHIFT_MAX} frames: " + ", ".join(f"foot {e['foot']} f{e['frame']} {e['shift']:+d} (sole height change {e.get('dh_mm', float('nan')):.2f} mm{' = flicker, excused' if e not in real else ''})" for e in big) if big else "") + ("" if not moves_feet else " (feet are planted on purpose by this profile: new support frames are tolerated, vanished / shifted original ones are not)"))
-    add("flight_airborne_preserved", agreement["windows_all_matched"] and all(a["preserved"] for a in air), "; ".join(f"{a['start']}-{a['end']} {a['kind']}: apex d{a['apex_change_mm']:.1f} mm, shape d{a['root_z_shape_change_mm']:.1f} mm" for a in air) or "no flight / airborne window in this clip (vacuous)")
+        + (f"; edges shifted > {EDGE_SHIFT_MAX} frames: " + ", ".join(f"foot {e['foot']} f{e['frame']} {e['shift']:+d} (sole height change {e.get('dh_mm', float('nan')):.2f} mm{' = flicker, excused' if e not in real else ''})" for e in big) if big else "") + ("" if not moves_feet else " (feet are planted on purpose by this profile: new support frames are tolerated, vanished / shifted original ones are not)"), hard=not dyn)
+    add("flight_airborne_preserved", agreement["windows_all_matched"] and all(a["preserved"] for a in air), "; ".join(f"{a['start']}-{a['end']} {a['kind']}: apex d{a['apex_change_mm']:.1f} mm, shape d{a['root_z_shape_change_mm']:.1f} mm" for a in air) or "no flight / airborne window in this clip (vacuous)", hard=not dyn)
+    if dyn:
+        dynfeas_rows(add, z1, r, plan, stance_after if stance_after is not None else np.ones((len(z1["joint_pos"]), 2), bool))
     return rows
+
+
+def dynfeas_rows(add, z1, r, plan, stance):
+    """V2.11: airborne runs left in the OUTPUT, judged with the step's own definition (both soles > 30 mm above the output's floor envelope for >= 3 frames AND the pelvis rises
+    >= 5 cm over the last support frame before the run).  ground mode: no such run may remain longer than 12 frames; lowjump: informational."""
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+    from ..contact_refine.geometry import fk as _fk
+    F1 = _fk(z1["body_pos_w"][:, r].astype(float), z1["body_quat_w"][:, r].astype(float), z1["joint_pos"].astype(float)); low1 = (F1["sole"][..., 2] - F1["radius"]).min(2)
+    floor1 = uniform_filter1d(minimum_filter1d(low1.min(1), 25), 25)
+    both = (low1 - floor1[:, None] > 0.03).all(1); runs = []; i = 0
+    while i < len(both):
+        if both[i]:
+            j = i
+            while j < len(both) and both[j]:
+                j += 1
+            runs.append([int(i), int(j)]); i = j
+        else:
+            i += 1
+    pz = z1["body_pos_w"][:, r].astype(float)[:, 2]; jumps = []
+    for a, b in runs:
+        t = a - 1
+        while t >= 0 and not stance[t].any():
+            t -= 1
+        rise = pz[a:b].max() - pz[t] if (b > a and t >= 0) else 0.0
+        if b - a >= 3 and rise >= 0.05:
+            jumps.append([a, b, round(float(rise), 3)])
+    longest = max((b - a for a, b, _ in jumps), default=0); lim = 12 if plan.dyn_mode == "ground" else 10 ** 9
+    add("dynfeas_no_jump_left", longest <= lim, f"{plan.dyn_mode}: airborne runs after (both soles > 30 mm, pelvis rise >= 5 cm): {len(jumps)}, longest {longest} frames, runs [start, end, rise m]: {jumps}" + ("" if plan.dyn_mode == "ground" else " (lowjump: informational)"), hard=plan.dyn_mode == "ground")
 
 
 def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=None, qa_gate=True, log=print) -> dict:
@@ -106,7 +144,8 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
     vlim = load_vel_lim(params); p = Params(); M0 = Gm.load_motion(src); M1 = Gm.load_motion(out)
     mb, ma = ref_metrics(src, vlim), ref_metrics(out, vlim, src=src)
     A0, wins0 = R["A0"], R["wins0"]; A1 = CT.analyze(M1, p); wins1 = CT.windows(A1, p)
-    cm, A1z, _ = CRA.candidate_metrics(M0, A0, M1["root_p"], M1["q"], p, src); cm.pop("_series")
+    M0c = dict(M0, root_q=M1["root_q"]) if "dynfeas" in plan.steps else M0      # V2.11: metrics of a root-rotated output must use its orientation
+    cm, A1z, _ = CRA.candidate_metrics(M0c, A0, M1["root_p"], M1["q"], p, src); cm.pop("_series")
     sl, series = own_floor_slip(A0, A1, M0["fps"]); cm["slip_own_floor"] = sl; cm["height_own_floor"] = own_floor_height(A0, A1)
     # contact TIMING is judged against the floor the ORIGINAL defined, carried along with the root-height change (g1 = g0 + dz): a re-estimated floor (A1) differs from it by millimetres
     # and a foot that grazes the 12 mm stance threshold then flips by several frames, which says something about the estimator, not about the dance.  The re-estimated variant is reported too.
@@ -118,7 +157,7 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
     ag["reestimated_floor"] = {k: v for k, v in CT.agreement(A0, A1, wins0, wins1).items() if k in ("support_frame_agreement", "edge_shift_frames", "edges_unmatched", "edges_after")}
     air = airborne_check(M0, A0, M1, A1c, wins0); rh = rhythm_lag(M0["q"], M1["q"])
     sc = selfcol_compare(M0, M1)
-    inv = invariants(src, out, out_padded, sha_before, sha_after, ag, air, rh, plan)
+    inv = invariants(src, out, out_padded, sha_before, sha_after, ag, air, rh, plan, stance_after=A1c["ident"]["stance"])
     if "selfcol" in plan.steps:
         b, a = sc["before"], sc["after"]
         ok = a["collision_frac"] <= b["collision_frac"] + 1e-9 and a["min_dist_mm"] >= min(b["min_dist_mm"], 0.0) - 1e-6 and all(

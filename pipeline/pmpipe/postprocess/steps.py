@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter, uniform_filter1d, maximum_filter1d
 
+from . import selfcol as SC
 from ..contact_refine import pipeline as PL
 from ..contact_refine.config import Params
 from ..refprep import ankle as AN, ground as GR, rootfix as RF, velocity as VE
@@ -107,6 +108,16 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
         M = with_joints(M, q=B["q"], root_p=B["root_p"]); info["balance"] = B["info"]; touched = True
         log(f"[postprocess] balance: ZMP outside support >5 cm {B['info']['zmp_before']['frac_out_5cm'] * 100:.1f} -> {B['info']['zmp_after']['frac_out_5cm'] * 100:.1f} % of support frames, "
             f"p95 {B['info']['zmp_before']['p95_cm']:.1f} -> {B['info']['zmp_after']['p95_cm']:.1f} cm, root shift <= {B['info']['root_shift_max_mm']:.0f} mm")
+    if "dynfeas" in S:
+        from . import dynfeas as DF
+        col_C = None
+        if "selfcol" in S:
+            from . import feasible as FE
+            P0, R0 = SC.fk_bodies(M["root_p"], M["root_q"], M["q"]); D0 = SC.pair_distances(P0, R0, SC.tables()); col_C = FE.target_matrix(D0, FE.FeasParams(), fps)
+        dp = DF.DynParams(mode=plan.dyn_mode, vz_cap=plan.dyn_vz, tilt_cap_deg=plan.dyn_tilt, swing_scale=plan.dyn_swing, yaw_rate_cap=plan.dyn_yaw)
+        Dr = DF.reconstruct(M, dp, col_C=col_C, log=log)
+        M = with_joints(M, q=Dr["q"], root_p=Dr["root_p"], root_q=Dr["root_q"]); info["dynfeas"] = Dr["info"]; touched = True
+        log(f"[postprocess] dynfeas ({plan.dyn_mode}): {len(Dr['info']['per_window'])} window(s), tilt max {Dr['info']['tilt_max_deg'][0]:.1f} -> {Dr['info']['tilt_max_deg'][1]:.1f} deg, root orientation change <= {Dr['info']['root_orientation_change_deg']:.1f} deg, changed frames {Dr['info']['changed_frames']}")
     # ---- contact-based
     z_set = False; leg_changed = False
     if "slip" in S or "root" in S:
@@ -133,4 +144,4 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
     if touched:
         root, mx = GR.lift(M["root_p"], M["root_q"], M["q"], fps); M = with_joints(M, root_p=root); info["final_lift"] = dict(max_lift_mm=mx)
         info["effects_on_feet"] = AN.foot_effects(M0, M)
-    return dict(root_p=M["root_p"], q=M["q"], steps=info, A0=A0, wins0=wins0, params=p)
+    return dict(root_p=M["root_p"], q=M["q"], steps=info, A0=A0, wins0=wins0, params=p, root_q=M.get("root_q"))
