@@ -62,6 +62,12 @@ def _sampler_stub(motion, pa=None, seed=0, fail_reset=0.3):
                            bin_prev=torch.where((torch.arange(nb) - 1 >= 0) & (motion.bin_clip[(torch.arange(nb) - 1).clamp(min=0)] == motion.bin_clip), torch.arange(nb) - 1, torch.arange(nb)), pa=pa)
 
 
+
+def setUpModule():
+    # pmpipe.motionproc.recon sets torch's GLOBAL default dtype to float64 at import (V2.8); another test module importing it earlier in the same
+    # unittest process must not change the float32 training-side tensors these tests build.
+    torch.set_default_dtype(torch.float32)
+
 class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

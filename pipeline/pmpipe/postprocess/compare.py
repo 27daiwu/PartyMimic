@@ -109,7 +109,14 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
     A1c = CT.analyze(M1, p, g=A0["g"] + (M1["root_p"][:, 2] - M0["root_p"][:, 2])); wins1c = CT.windows(A1c, p)
     ag = CT.agreement(A0, A1c, wins0, wins1c); ag["reestimated_floor"] = {k: v for k, v in CT.agreement(A0, A1, wins0, wins1).items() if k in ("support_frame_agreement", "edge_shift_frames", "edges_unmatched", "edges_after")}
     air = airborne_check(M0, A0, M1, A1c, wins0); rh = rhythm_lag(M0["q"], M1["q"])
+    sc = selfcol_compare(M0, M1)
     inv = invariants(src, out, out_padded, sha_before, sha_after, ag, air, rh, plan)
+    if "selfcol" in plan.steps:
+        b, a = sc["before"], sc["after"]
+        ok = a["collision_frac"] <= b["collision_frac"] + 1e-9 and a["min_dist_mm"] >= min(b["min_dist_mm"], 0.0) - 1e-6 and all(
+            a["classes"][k]["collision_frac"] <= b["classes"][k]["collision_frac"] + 1e-9 for k in b["classes"])
+        inv.append(dict(name="self_collision_not_worse", passed=bool(ok), hard=True,
+                        detail=f"G1 capsule self-collision frames {b['collision_frac'] * 100:.2f} -> {a['collision_frac'] * 100:.2f} %, min clearance {b['min_dist_mm']:.1f} -> {a['min_dist_mm']:.1f} mm (no class worse)"))
     verdict = None
     if "slip" in plan.steps and qa_gate:
         # gate = the frozen V1.6 contact_refine QA on the STOCK refinement of this dance (same code / params the history judged: diy PASS, ythn / kun FAIL).  The combined output is judged too (informational):
@@ -118,9 +125,9 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
         Rs = PL.refine(M0, p, log=lambda *a: None); cs, _, _ = CRA.candidate_metrics(M0, A0, Rs["root_p"], Rs["q"], p, src); cs.pop("_series")
         verdict = QA.evaluate(cs, dict(source=str(src), note="frozen contact_refine QA gate on the stock contact_refine of this dance (= `./pm contact-refine` + `contact-qa`); blocks installing a `slip` profile"))
         verdict["combined_output_verdict"] = QA.evaluate(cm, dict(note="same gates on the actual combined output (informational)"))["verdict"]; verdict["combined_output_failed"] = QA.evaluate(cm)["failed"]
-    rows = table(mb, ma, cm, ag, air, rh)
+    rows = table(mb, ma, cm, ag, air, rh) + selfcol_rows(sc)
     ph0, ph1 = CT.phase_array(A0, wins0), CT.phase_array(A1c, wins1c)
-    return dict(ref_before=mb, ref_after=ma, contact_refine_metrics=cm, agreement=ag, airborne=air, rhythm=rh, invariants=inv, qa_gate=verdict, rows=rows, windows_before=wins0, windows_after=wins1c,
+    return dict(ref_before=mb, ref_after=ma, contact_refine_metrics=cm, agreement=ag, airborne=air, rhythm=rh, invariants=inv, qa_gate=verdict, rows=rows, self_collision=sc, windows_before=wins0, windows_after=wins1c,
                 contact_summary=dict(before=CT.summary(A0, wins0, M0["fps"]), after=CT.summary(A1c, wins1c, M1["fps"])), _arrays=dict(A0=A0, A1=A1, A1c=A1c, A1z=A1z, series=series, ph0=ph0, ph1=ph1, M0=M0, M1=M1))
 
 
@@ -176,6 +183,29 @@ def table(mb, ma, cm, ag, air, rh) -> list[dict]:
     dy = cm["dynamics"]
     r("dynamics", "leg joint acceleration p99.9 ratio / root acceleration p99.5 ratio", "x", "1 / 1", f"{dy['joint_acc_p999_ratio']:.3f} / {cm['dynamics']['root_acc_p995_ratio']:.3f}")
     r("dynamics", "kinematic-ZMP margin median change", "mm", 0.0, dy["zmp_margin_median_delta_mm"], "context: ZMP is mostly outside the support polygon in these dances (motion difficulty unchanged)")
+    return rows
+
+
+def selfcol_compare(M0: dict, M1: dict) -> dict:
+    """V2.10: G1 capsule self-collision summary of the source and of the output (same pair set / thresholds)."""
+    from . import selfcol as SC
+    out = {}
+    for k, M in (("before", M0), ("after", M1)):
+        s = SC.analyze(M["root_p"], M["root_q"], M["q"], M["fps"])["summary"]
+        for c in s["classes"].values():
+            c.pop("events", None)
+        out[k] = s
+    return out
+
+
+def selfcol_rows(sc: dict) -> list[dict]:
+    b, a = sc["before"], sc["after"]; rows = []
+    rows.append(dict(group="self-collision (G1 capsules)", metric="frames in self-collision (any monitored pair)", unit="%", before=_f(b["collision_frac"] * 100, 2), after=_f(a["collision_frac"] * 100, 2), note=f"{b['n_pairs']} pairs"))
+    rows.append(dict(group="self-collision (G1 capsules)", metric=f"frames with clearance < {b['near_m'] * 1000:.0f} mm (near-collision)", unit="%", before=_f(b["near_frac"] * 100, 2), after=_f(a["near_frac"] * 100, 2), note=""))
+    rows.append(dict(group="self-collision (G1 capsules)", metric="minimum clearance (negative = penetration)", unit="mm", before=_f(b["min_dist_mm"], 1), after=_f(a["min_dist_mm"], 1), note=" / ".join(b["min_dist_pair"])))
+    for k in b["classes"]:
+        cb, ca = b["classes"][k], a["classes"][k]
+        rows.append(dict(group="self-collision (G1 capsules)", metric=f"{k}: collision frames % / min clearance mm", unit="% / mm", before=f"{cb['collision_frac'] * 100:.2f} / {cb['min_dist_mm']:.1f}", after=f"{ca['collision_frac'] * 100:.2f} / {ca['min_dist_mm']:.1f}", note=""))
     return rows
 
 

@@ -164,6 +164,9 @@ def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
             L.append(f"- 末道无穿透抬升最大 {v['max_lift_mm']:.2f} mm")
         elif k == "ground":
             L.append(f"- ground：地面曲线 {v['ground_range_mm'][0]:.1f}…{v['ground_range_mm'][1]:.1f} mm（只平移根 Z；受保护窗口内为刚性线性位移）")
+        elif k.startswith("selfcol"):
+            L.append(f"- {k}：{v['n_windows']} 个窗口，最小间距 {v['before']['min_dist_mm']:.1f} → {v['after']['min_dist_mm']:.1f} mm，自碰撞帧 {v['before']['collision_frac'] * 100:.2f} → {v['after']['collision_frac'] * 100:.2f} %，"
+                     f"最大关节改动 {np.degrees(v['max_change_rad']):.1f}°，改动帧 {v['changed_frames']}，腿部{'有' if v['legs_changed'] else '未'}改动（根轨迹不变）")
     if png:
         L += ["", f"![before/after]({png.name})"]
     L += ["", "## 局限", "- 只做参考数据层的几何/运动学对比；没有用后处理动作训练过。", "- 接触识别是启发式（见 contact_refine 报告），kun 的跳跃因拟合残差>12 mm 被严格验证器拒为非 FLIGHT，这里只做“保护”而非放宽验证。",

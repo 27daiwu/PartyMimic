@@ -51,6 +51,28 @@ def rigid_in_windows(delta, wins, pad=3):
     return d
 
 
+# ----------------------------------------------------------------------------------------------------------------------------- selfcol (new in V2.10)
+def selfcol_params(plan: Plan):
+    from .feasible import FeasParams
+    p = FeasParams()
+    if plan.selfcol_clearance_mm is not None:
+        p.clearance = {k: plan.selfcol_clearance_mm / 1000.0 for k in p.clearance}
+    return p
+
+
+def run_selfcol(M: dict, A0: dict, fps: float, log=print, params=None):
+    """self-collision reconstruction (postprocess.feasible) on the current joints; planted feet = the ORIGINAL stance mask.  Returns (M', info)."""
+    from . import feasible as FE, selfcol as SC
+    R = FE.reconstruct(M["root_p"], M["root_q"], M["q"], fps, stance=A0["ident"]["stance"], p=params, log=log)
+    s0 = SC.analyze(None, None, None, fps, D=R["D0"])["summary"]; s1 = SC.analyze(None, None, None, fps, D=R["D1"])["summary"]
+    dq = R["q"] - M["q"]
+    info = dict(R["info"], before=s0, after=s1, max_change_rad=float(np.abs(dq).max()), changed_frames=int((np.abs(dq) > 1e-9).any(1).sum()),
+                legs_changed=bool(np.abs(dq[:, :12]).max() > 1e-6))
+    log(f"[postprocess] selfcol: {info['n_windows']} windows, min clearance {s0['min_dist_mm']:.1f} -> {s1['min_dist_mm']:.1f} mm, collision frames {s0['collision_frac'] * 100:.1f} -> {s1['collision_frac'] * 100:.1f} %, "
+        f"max change {np.degrees(info['max_change_rad']):.1f} deg ({info['seconds']} s)")
+    return with_joints(M, q=R["q"]), info
+
+
 # ----------------------------------------------------------------------------------------------------------------------------- pipeline
 def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
     """M0: refprep.common.load / contact_refine.geometry.load_motion result.  Returns dict(root_p, q, steps=info, A0, wins0)."""
@@ -70,6 +92,8 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
     if "ankle" in S:
         q, i = AN.compress(M["q"], names, lo, hi, plan.ankle_margin, plan.ankle_knee); M = with_joints(M, q=q); info["ankle"] = i; touched = True
         log("[postprocess] ankle roll soft limit: " + "; ".join(f"{k.split('_')[0]} margin {v['min_margin_before']:.3f}->{v['min_margin_after']:.3f}" for k, v in i.items()))
+    if "selfcol" in S:
+        M, info["selfcol"] = run_selfcol(M, A0, fps, log, params=selfcol_params(plan)); touched = touched or info["selfcol"]["legs_changed"]
     # ---- contact-based
     z_set = False; leg_changed = False
     if "slip" in S or "root" in S:
@@ -86,6 +110,8 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
             q, i = AN.compress(M["q"], names, lo, hi, plan.ankle_margin, plan.ankle_knee); M = with_joints(M, q=q); info["ankle_reenforce_after_ik"] = i
         if leg_changed and "velocity" in S:
             q, i = VE.limit(M["q"], fps, vlim, plan.vel_ratio, names); M = with_joints(M, q=q); info["velocity_reenforce_after_ik"] = i
+        if leg_changed and "selfcol" in S:
+            M, info["selfcol_reenforce_after_ik"] = run_selfcol(M, A0, fps, log, params=selfcol_params(plan))
         log(f"[postprocess] {'slip (contact_refine)' if 'slip' in S else 'root-fix ' + plan.root_mode}: root net travel {np.linalg.norm(M['root_p'][-1, :2] - M['root_p'][0, :2]):.2f} m, max |dq| {np.degrees(np.abs(M['q'] - M0['q']).max()):.2f} deg")
     if "ground" in S and not z_set:
         dz, i = GR.calibrate(M, plan.ground_mode); root_b = M["root_p"].copy(); root = root_b.copy(); root[:, 2] += rigid_in_windows(dz[:, None], wins0)[:, 0]

@@ -44,6 +44,12 @@ def _build():
 
 
 @unittest.skipUnless(MOT.exists(), "shuo_ai_ni padded motion missing")
+
+def setUpModule():
+    # pmpipe.motionproc.recon sets torch's GLOBAL default dtype to float64 at import (V2.8); another test module importing it earlier in the same
+    # unittest process must not change the float32 training-side tensors these tests build.
+    torch.set_default_dtype(torch.float32)
+
 class TestV19(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
