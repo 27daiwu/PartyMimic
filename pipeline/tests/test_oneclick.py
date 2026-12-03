@@ -53,6 +53,14 @@ class TestNative(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 N.discover(str(Path(t) / "nothing_here"))
 
+    def test_source_change_is_refused_when_old_runs_exist(self):
+        from pmpipe import native as N
+        d = SimpleNamespace(name="kun_v2", index=lambda: {"runs": {"robust_d_v1": {}}})
+        prev = dict(input_npz_sha256="raw", input_padded_sha256="raw_pad", variant="raw")
+        N.refuse_motion_source_change(d, prev, dict(variant="raw"), "raw", "raw_pad")
+        with self.assertRaises(SystemExit):
+            N.refuse_motion_source_change(d, prev, dict(variant="crop"), "crop", None)
+
     def test_non_50hz_refused_not_resampled(self):
         from pmpipe.core import Dance
         N = self.N
@@ -94,6 +102,23 @@ class TestOneclickRules(unittest.TestCase):
         self.assertFalse(long_training_override(dict(report, clip=dict(duration_s=59.0)), True))
         bad = dict(report, checks=dict(report["checks"], finite=False))
         self.assertFalse(long_training_override(bad, True))
+
+    def test_run_motion_binding_blocks_raw_to_crop_reuse(self):
+        from pmpipe import cli
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "motion.npz"; p.write_bytes(b"crop")
+            d = SimpleNamespace(name="kun_v2")
+            run = SimpleNamespace(id="robust_d_v1", motion_npz=p, motion_padded_npz=p, ckpts=lambda: ["old.pt"],
+                                  manifest=lambda: {"motion_npz_sha256": "0" * 64})
+            with self.assertRaises(SystemExit):
+                cli.verify_run_motion_binding(run, d, {})
+            legacy = SimpleNamespace(id="robust_d_v1", motion_npz=p, motion_padded_npz=p, ckpts=lambda: ["old.pt"],
+                                     manifest=lambda: {"updated": "2026-12-03 10:46:09"})
+            with self.assertRaises(SystemExit):
+                cli.verify_run_motion_binding(legacy, d, {"time": "2026-12-03 12:01:22"})
+            cli.verify_run_motion_binding(legacy, d, {"time": "2026-12-03 10:34:05"})
+            fresh = SimpleNamespace(manifest=lambda: {"created": "2026-12-03 12:00:00"}, ckpts=lambda: [], motion_npz=p, motion_padded_npz=p)
+            cli.verify_run_motion_binding(fresh, d, {"time": "2026-12-03 12:01:22"})
 
     def test_stage_selection(self):
         from pmpipe import oneclick as O

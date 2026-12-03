@@ -128,6 +128,17 @@ def unpad(z: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- import
+def refuse_motion_source_change(dance: Dance, prev: dict, sel: dict, sha_in: str | None, sha_pad_in: str | None):
+    """A dance's existing runs keep their old reference; never silently retrain a new crop on old checkpoints/evaluations."""
+    if not prev or prev.get("input_npz_sha256") is None:
+        return
+    changed = (prev.get("input_npz_sha256") != sha_in or prev.get("input_padded_sha256") != sha_pad_in or prev.get("variant") != sel.get("variant"))
+    runs = sorted((dance.index().get("runs") or {}).keys())
+    if changed and runs:
+        die(f"motion input of '{dance.name}' changed while existing run(s) {runs} are bound to the previous reference. Refusing to overwrite the shared motion or reuse old checkpoints/evaluations. "
+            f"Use a NEW --name (for example '{dance.name}_crop') for the corrected motion; keep the old run as evidence.", 6)
+
+
 def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = False, log=None, allow_long: bool = False) -> dict:
     """Adopt the native NPZ(s) of `spec` as the dance's motion files + kinematic QA. Idempotent: unchanged inputs (sha256) are not touched again.
     allow_long only permits a >60 s, otherwise-valid reference to continue to training; the FAIL QA verdict and experimental grade remain.  V2.9 deployment needs separate duration configuration/admission."""
@@ -160,6 +171,7 @@ def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = Fals
     sha_in = sha256(npz) if npz is not None else None
     sha_pad_in = sha256(padded) if (padded is not None and not problems) else None
     prev = read_json(dance.metrics / "prepare.json")
+    refuse_motion_source_change(dance, prev, sel, sha_in, sha_pad_in)
     if (prev and not force and prev.get("origin") == "native" and prev.get("input_npz_sha256") == sha_in and prev.get("input_padded_sha256") == sha_pad_in
             and prev.get("variant") == sel["variant"] and dance.npz.exists() and dance.padded_npz.exists() and sha256(dance.npz) == prev.get("npz_sha256")):
         if allow_long:

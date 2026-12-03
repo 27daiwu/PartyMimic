@@ -425,6 +425,7 @@ def build_parser():
                                        "  ./partymimic.sh run /path/to/project --iters 6000  # 偏离正式配方 → 实验 run/包\n"
                                        "  ./partymimic.sh run kun --eval-cfg staged_40k_v1   # 可选长程阶梯；随 run 冻结\n"
                                        "  ./partymimic.sh run kun --from sim2sim             # 从已有结果继续，不重训\n"
+                                       "  ./partymimic.sh run /path/kun_v2_crop.npz --name kun_v2_crop --use crop  # 修正动作用独立名，严禁复用 raw 旧 run\n"
                                        "  ./partymimic.sh status kun                         # gate: PASS / FAIL / PENDING\n"
                                        "  ./partymimic.sh pack --dances shuo_ai_ni,diy,kun,ssb,diy_full\n"
                                        "  ./partymimic.sh stop kun                           # 停训；重跑原命令幂等恢复\n"
@@ -436,7 +437,7 @@ def build_parser():
         s.add_argument("input", help="舞蹈名（数据集根目录下）| Video2Robot 项目目录 | partymimic/ 目录 | .npz 文件")
         s.add_argument("--name", default=None, help="舞蹈名（默认=项目目录名）")
         s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="有裁剪版时：auto=用裁剪版；raw=强制原始版")
-        s.add_argument("--force-import", action="store_true", help="重新导入原生 NPZ（默认：输入未变则跳过）")
+        s.add_argument("--force-import", action="store_true", help="重新导入同一原生 NPZ；已有 run 时仍禁止换成不同动作源（修正动作请用新 --name）")
         s.add_argument("--train-cfg", default=FORMAL_TRAIN_CFG, help=f"训练配置（默认已验证的 {FORMAL_TRAIN_CFG}；其它 → 实验包）")
         s.add_argument("--eval-cfg", default=None, help="评价/阶梯闸门配置（默认 balance_first_v1；随 run 冻结）")
         s.add_argument("--iters", type=int, default=None, help="总训练轮数（默认取配置 40000；其它值 → 实验包）")

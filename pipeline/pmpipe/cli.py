@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import core
-from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, read_csv, read_json, say, sh, shell_quote, snapshot_cfgs,
+from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, read_csv, read_json, say, sh, sha256, shell_quote, snapshot_cfgs,
                    tmux, tmux_has, tmux_kill_window, tmux_window, tmux_windows, train_procs, write_json)
 
 PM_ENV = f"export PYTHONPATH={REPO / 'pipeline'}:{REPO / 'src'}" + "".join(f" {k}={shell_quote(os.environ[k])}" for k in ("PM_RESULTS", "PM_DATASETS") if k in os.environ)
@@ -120,6 +120,24 @@ def cmd_preview(a):
 
 
 # ============================================================================================================================= train / status / resume / stop
+def verify_run_motion_binding(run: Run, d: Dance, prepare_meta: dict):
+    """Never reuse checkpoints/evals after the reference changed. New manifests store hashes; legacy runs use import-vs-manifest time as a conservative guard."""
+    m = run.manifest()
+    if not m or not run.ckpts():
+        return
+    for key, path in (("motion_npz_sha256", run.motion_npz), ("padded_npz_sha256", run.motion_padded_npz)):
+        expected = m.get(key)
+        if expected and Path(path).is_file() and sha256(Path(path)) != expected:
+            die(f"run '{d.name}/{run.id}' is bound to a different reference motion ({key} mismatch). Refusing to reuse its checkpoints/evaluations; start the corrected motion under a NEW dance name.", 6)
+    if not m.get("motion_npz_sha256") and prepare_meta.get("time") and (m.get("updated") or m.get("created")):
+        from datetime import datetime
+        imported = datetime.fromisoformat(str(prepare_meta["time"]))
+        bound = datetime.fromisoformat(str(m.get("updated") or m.get("created")))
+        if imported > bound:
+            die(f"run '{d.name}/{run.id}' predates the current motion import ({prepare_meta['time']} > {m.get('updated') or m.get('created')}) and has no stored motion hash. "
+                "Refusing to treat old checkpoints/evaluations as results of the new reference; use a NEW --name for the corrected crop.", 6)
+
+
 def start_training(a, iters: int | None, resume: bool = False) -> Run:
     from .supervisor import ensure_init
     d = _dance(a)
@@ -140,6 +158,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     from .prepare import long_training_override, prepare
     allow_qa = bool(getattr(a, "allow_qa_fail", False) or run.manifest().get("allow_qa_fail"))
     meta = prepare(d, allow_long=allow_qa)
+    verify_run_motion_binding(run, d, meta)
     if meta.get("qa_verdict") == "FAIL":
         report = read_json(d.metrics / "qa_kinematic.json", {})
         if not long_training_override(report, allow_qa):
@@ -156,7 +175,8 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
             snap = snapshot_cfgs(run, {"train": tcfg, "eval": ecfg, "deploy": dcfg})
             run.update_manifest(config_snapshot=snap, train_cfg_frozen=snap["train"]["frozen_copy"], eval_cfg_frozen=snap["eval"]["frozen_copy"], adopted_finished=adopted)
         run.update_manifest(dance=d.name, run=run.id, train_cfg=tcfg["name"], eval_cfg=ecfg["name"], deploy_cfg=dcfg["name"], iterations=target, recipe_verified=True, repo_head=_git_head(),
-                            source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz))
+                            source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz),
+                            motion_npz_sha256=sha256(run.motion_npz), padded_npz_sha256=sha256(run.motion_padded_npz))
         return run
     live = [w for w in live_windows(run)]
     procs = train_procs(run.train)
@@ -730,6 +750,9 @@ def cmd_run(a):
     from .prepare import prepare
     meta = prepare(d, a.source, allow_long=getattr(a, "allow_qa_fail", False))
     log("prepare done", qa=meta.get("qa_verdict"))
+    pre = _find_run(a)
+    if pp is None and pre is not None:
+        verify_run_motion_binding(pre, d, meta)  # also guards the existing-checkpoint gate-recompute path (no start_training call)
     if pp is not None:  # V2.4: opt-in post-processed reference -> run bound to the new motion dir (EXPERIMENTAL); the original motion files are untouched
         from .postprocess import runhook
         runhook.attach(d, a.run_id, getattr(a, "train_cfg", None) or "robust_d_v1", pp, log=log)
