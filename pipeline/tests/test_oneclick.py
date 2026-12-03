@@ -1,9 +1,12 @@
 """V2.1 tests: native NPZ detection (raw / crop / padded, no re-pad), run naming, package grading, stage selection. CPU only, no GPU / no robot."""
 import argparse
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -118,9 +121,48 @@ class TestOneclickRules(unittest.TestCase):
         self.assertEqual(P.grade_package(run(), dcfg, force_experimental=True)[0], "experimental")
         self.assertEqual(P.grade_package(run(), dict(dcfg, name="cpp_g1_other"))[0], "experimental")
 
+    def test_gate_failure_records_train_state_without_training(self):
+        from pmpipe import oneclick as O
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); markers = set()
+            run = SimpleNamespace(iteration=lambda: 6000, done=lambda n: n in markers, reports=root)
+            d = SimpleNamespace(name="kun_v2", dir=root, pm=root, npz=SimpleNamespace(exists=lambda: True), padded_npz=SimpleNamespace(exists=lambda: True),
+                                index=lambda: {"runs": {"robust_d_v1": {}}}, run=lambda rid: run)
+            a = SimpleNamespace(name="kun_v2", train_cfg="robust_d_v1", stages="train", init_from=None, resume=False, allow_qa_fail=False,
+                                iters=None, gpu="auto", num_envs=None, smoke=False, allow_concurrent=False, no_gate=False, eval_cfg=None)
+            def stopped(*args, **kw):
+                markers.add("gate_fail")
+                return 9
+            with mock.patch.object(O, "Dance", return_value=d), mock.patch.object(O, "load_cfg", return_value={"name": "robust_d_v1", "iterations": 40000}), \
+                 mock.patch.object(O, "resolve_run_id", return_value=("robust_d_v1", False)), mock.patch.object(O, "stage_list", return_value=["train"]), \
+                 mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=stopped):
+                with self.assertRaises(SystemExit) as cm:
+                    O.run_stages(a)
+            self.assertEqual(cm.exception.code, 9)
+            state = json.loads((root / "oneclick_robust_d_v1.json").read_text())["train"]
+            self.assertEqual((state["status"], state["gate"], state["iterations"]), ("STOPPED_GATE_FAIL", "FAIL", 6000))
+
+    def test_status_distinguishes_gate_fail_from_interrupted_pending(self):
+        from pmpipe import oneclick as O
+        with tempfile.TemporaryDirectory() as td:
+            def summary_for(markers):
+                run = SimpleNamespace(iteration=lambda: 6000, done=lambda n: n in markers, manifest=lambda: {"train_cfg": "robust_d_v1"},
+                                      reports=Path(td), deploy=Path(td) / "missing", meta={}, admission=lambda: {})
+                d = SimpleNamespace(name="kun_v2", metrics=Path(td), index=lambda: {"runs": {"robust_d_v1": {}}}, run=lambda rid: run)
+                return O.summary(d, "robust_d_v1")
+            failed = summary_for({"gate_fail", "gate_stage_done"})
+            self.assertIn("gate FAIL", failed); self.assertIn("normal adaptive-gate elimination", failed)
+            pending = summary_for({"gate_stage_done"})
+            self.assertIn("gate PENDING", pending); self.assertIn("without retraining", pending)
+
     def test_launcher_and_cli_wiring(self):
         from pmpipe import cli, oneclick as O
         p = O.build_parser()
+        help_text = p.format_help()
+        self.assertIn("PartyMimic V2.9", help_text)
+        self.assertIn("模板 V2.6.2", help_text)
+        self.assertIn("PASS / FAIL / PENDING", help_text)
+        self.assertIn("partymimic.sh pack --dances", help_text)
         a = p.parse_args(["run", "kun", "--iters", "100", "--from", "select", "--experimental"])
         self.assertEqual((a.iters, a.from_stage, a.experimental), (100, "select", True))
         cli.build_parser().parse_args(["run", "d", "--stop-after", "eval", "--experimental"])

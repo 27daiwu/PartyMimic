@@ -293,9 +293,17 @@ def status_text(run: Run, tcfg_iters=None) -> str:
     L.append(f"checkpoints: {len(run.ckpts())} (latest {run.ckpts()[-1] if run.ckpts() else '-'})   markers: {' '.join(sorted(p.name for p in run.state.glob('*') if p.suffix == '')) if run.state.exists() else '-'}")
     ev = read_csv(run.eval / "summary.csv")
     if ev:
-        L.append("eval (it balance fidelity combined surv mpjpe):")
+        L.append("eval (it balance fidelity combined surv full_mpjpe; failed clips also show alive MPJPE / reached fraction):")
         for r in ev[-5:]:
-            L.append(f"   {int(r['iteration']):6d}  bal {float(r['balance']):5.1f}  fid {float(r['fidelity']):5.1f}  comb {float(r['combined']):5.1f}  surv {float(r['survival_robust']):.2f}  mpjpe {float(r['mpjpe_nominal_mm']):.1f}mm")
+            it = int(r['iteration'])
+            suffix = ""
+            ej = read_json(run.eval / f"ckpt_{it:06d}.json", {})
+            nom = (ej.get("conditions") or {}).get("nominal") or {}
+            if nom and float(nom.get("survival", 0.0)) < 1.0:
+                g = ((ej.get("graded") or {}).get("per_cond") or {}).get("nominal") or {}
+                alive = g.get("mpjpe_alive_mm")
+                suffix = f"  NO FULL SURVIVAL (200 mm is a sentinel)" + (f"; alive {alive:.1f} mm, reached {float(g.get('frac_mean', 0.0)):.3f}" if alive is not None else "")
+            L.append(f"   {it:6d}  bal {float(r['balance']):5.1f}  fid {float(r['fidelity']):5.1f}  comb {float(r['combined']):5.1f}  surv {float(r['survival_robust']):.2f}  mpjpe {float(r['mpjpe_nominal_mm']):.1f}mm{suffix}")
     b = read_json(run.best / "best_index.json", {})
     if b:
         L.append("selected (balance-first rule): " + (f"it{b['selected']}" if "selected" in b else "-") + "   | raw maxima (diagnostic only): " + ", ".join(f"{k} it{v}" for k, v in b.items() if k != "selected"))
@@ -771,6 +779,7 @@ def cmd_run(a):
             s1 = live_session(run)
             if s1 and "train" in tmux_windows(s1):
                 tmux_kill_window(s1, "train")
+            log(f"gate it{it}: deciding from checkpoint evaluation (existing files are reused; no training in this step)")
             verdict, why, m, ev = _gate_on_checkpoint(run, d, it, cap_it, prev, log, phase_aware=pa_gate)
             verdict, why = gate_ladder_verdict(verdict, why, it, points, ecfg0)
             table.append((it, verdict, why, m))

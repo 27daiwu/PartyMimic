@@ -148,6 +148,8 @@ def run_stages(a):
     if getattr(a, "eval_cfg", None):
         tr += ["--eval-cfg", a.eval_cfg]
     if "train" in stages:
+        pre_run = d.run(rid) if rid in d.index().get("runs", {}) else None
+        st.set("train", status="RUNNING", iterations=pre_run.iteration() if pre_run is not None else 0, gate="PENDING")
         args = ["run", d.name, *tr, "--foreground", "--stop-after", "eval", "--no-package"]
         if getattr(a, "allow_qa_fail", False):
             args.append("--allow-qa-fail")
@@ -156,12 +158,17 @@ def run_stages(a):
                 args += [flag, v]
         args += (["--smoke"] if a.smoke else []) + (["--allow-concurrent"] if a.allow_concurrent else []) + (["--no-gate"] if a.no_gate else [])
         rc = call_pm(log, *args)
-        if rc == 9:
-            die(f"the adaptive short-run gate FAILED (see {d.run(rid).reports / 'SHORT_RUN_GATE.md'}): training was stopped on purpose. Hard / long motions may need more than 2000 iterations to survive the nominal case;"
-                f" to train anyway re-run with --no-gate (the package is then EXPERIMENTAL: gate not passed)", 9)
-        need(log, rc, "train")
         run = d.run(rid)
-        st.set("train", iterations=run.iteration(), gate_pass=run.done("gate_pass"), train_done=run.done("train_done"))
+        if rc == 9:
+            st.set("train", status="STOPPED_GATE_FAIL", iterations=run.iteration(), gate="FAIL", gate_pass=False, train_done=run.done("train_done"), returncode=rc)
+            die(f"the adaptive short-run gate FAILED (see {run.reports / 'SHORT_RUN_GATE.md'}): training was stopped on purpose. Hard / long motions may need more than 2000 iterations to survive the nominal case;"
+                f" to train anyway re-run with --no-gate (the package is then EXPERIMENTAL: gate not passed)", 9)
+        if rc:
+            gate = "PASS" if run.done("gate_pass") else ("FAIL" if run.done("gate_fail") else "PENDING")
+            st.set("train", status="FAILED", iterations=run.iteration(), gate=gate, gate_pass=run.done("gate_pass"), train_done=run.done("train_done"), returncode=rc)
+        need(log, rc, "train")
+        gate = "PASS" if run.done("gate_pass") else ("FAIL" if run.done("gate_fail") else "PENDING")
+        st.set("train", status="COMPLETED", iterations=run.iteration(), gate=gate, gate_pass=run.done("gate_pass"), train_done=run.done("train_done"), returncode=0)
         from .core import tmux_kill_window
         for w in ("eval", "tensorboard", "monitor", "train", "pipeline"):  # training + periodic evaluation are finished: free the idle tmux windows
             if run.session and w in tmux_windows(run.session):
@@ -221,10 +228,15 @@ def summary(d: Dance, rid: str) -> str:
     m = read_json(d.metrics / "prepare.json", {})
     dep = read_json(run.deploy / "latest.json", {})
     info = dep.get("info") or {}
+    gate = "PASS" if run.done("gate_pass") else ("FAIL" if run.done("gate_fail") else ("PENDING" if run.manifest() else "-"))
     L = [f"==== partymimic: {d.name} / {rid} ====",
          f"input     : {m.get('source')}  [{m.get('variant', m.get('origin', 'pkl'))}{', cropped' if m.get('cropped') else ''}]  QA {m.get('qa_verdict')}",
          f"            {'; '.join(m.get('steps') or [])}",
-         f"training  : it {run.iteration()}  gate {'PASS' if run.done('gate_pass') else ('-' if not run.manifest() else 'n/a')}  train_cfg {run.manifest().get('train_cfg')}"]
+         f"training  : it {run.iteration()}  gate {gate}  train_cfg {run.manifest().get('train_cfg')}"]
+    if gate == "PENDING" and run.done("gate_stage_done"):
+        L.append("pipeline  : gate verdict not recorded after the stage checkpoint (interrupted); re-run the SAME command to decide from existing checkpoints, without retraining them")
+    elif gate == "FAIL":
+        L.append(f"pipeline  : normal adaptive-gate elimination; select/export/Sim2Sim/package are intentionally skipped (see {run.reports / 'SHORT_RUN_GATE.md'})")
     if adm:
         L.append(f"selection : final it{(adm.get('final') or {}).get('iteration')}   admission(offline): {adm.get('real_robot_admission')}   Sim2Sim {'PASS' if (adm.get('sim2sim') or {}).get('passed') else 'FAIL/none'}")
     if run.meta.get("postprocess"):
@@ -389,7 +401,13 @@ def cmd_status(a):
         return
     st = read_json(d.pm / f"oneclick_{rid}.json", {}) or {}
     print(summary(d, rid))
-    print("stages    : " + "  ".join(f"{s}{'✓' if s in st else '·'}" for s in STAGES))
+    parts = []
+    for s in STAGES:
+        v = st.get(s) or {}
+        status = v.get("status")
+        mark = "✗" if status in ("FAILED", "STOPPED_GATE_FAIL") else ("…" if status == "RUNNING" else ("✓" if s in st else "·"))
+        parts.append(f"{s}{mark}")
+    print("stages    : " + "  ".join(parts))
     from .cli import status_text
     print(status_text(d.run(rid)))
     if len(idx["runs"]) > 1:
@@ -402,10 +420,16 @@ def cmd_stages(a):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="partymimic.sh", formatter_class=argparse.RawDescriptionHelpFormatter,
-                                description="PartyMimic V2.4 一键流水线：Video2Robot 原生 NPZ → QA → 训练 → 选模 → ONNX → Sim2Sim → C++ 部署包（离线，不连接真机）",
-                                epilog="例:\n  ./partymimic.sh kun                              # 正式流程（robust_d_v1, 40000 轮），tmux 后台\n"
-                                       "  ./partymimic.sh /path/to/project --iters 6000     # 自定义轮数 → 实验包\n"
-                                       "  ./partymimic.sh kun --from sim2sim                # 分阶段（已有训练结果）\n  ./partymimic.sh status kun\n阶段: " + " → ".join(STAGES))
+                                description="PartyMimic V2.9 一键流水线：Video2Robot 原生 NPZ → QA → 训练/自适应闸门 → 选模 → ONNX → Sim2Sim → C++ AV 包（模板 V2.6.2；全程离线，不连接真机）",
+                                epilog="例:\n  ./partymimic.sh run kun                              # 正式配方 robust_d_v1 / 40000 轮，默认 tmux 后台\n"
+                                       "  ./partymimic.sh run /path/to/project --iters 6000  # 偏离正式配方 → 实验 run/包\n"
+                                       "  ./partymimic.sh run kun --eval-cfg staged_40k_v1   # 可选长程阶梯；随 run 冻结\n"
+                                       "  ./partymimic.sh run kun --from sim2sim             # 从已有结果继续，不重训\n"
+                                       "  ./partymimic.sh status kun                         # gate: PASS / FAIL / PENDING\n"
+                                       "  ./partymimic.sh pack --dances shuo_ai_ni,diy,kun,ssb,diy_full\n"
+                                       "  ./partymimic.sh stop kun                           # 停训；重跑原命令幂等恢复\n"
+                                       "说明: 默认动作精修/V2.8 phase-aware 均关闭；仅在明确传参时启用。V2.9 部署按动作时长写超时，不改变按键/退出保护。\n"
+                                       "阶段: " + " → ".join(STAGES))
     sub = p.add_subparsers(dest="cmd")
 
     def add_run_opts(s):
@@ -429,7 +453,7 @@ def build_parser():
         s.add_argument("--smoke", action="store_true", help="冒烟（100 轮，只验流程；实验包）")
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None); s.add_argument("--procs", type=int, default=16)
         s.add_argument("--allow-concurrent", action="store_true"); s.add_argument("--foreground", action="store_true", help="前台运行（默认 tmux 后台）")
-        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 的输入用于实验训练（记录 manifest；不改变准入/打包上限）")
+        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 输入用于实验训练；记录 manifest，部署仍受独立准入约束")
         PPC.add_flags(s)  # V2.4: --postprocess [PROFILE] / --pp-steps / --pp-root-mode (opt-in, default OFF; EXPERIMENTAL run)
         s.add_argument("--no-validate", action="store_true", help="report 阶段跳过统一独立验证（./pm validate，CPU，约数分钟）"); s.add_argument("--quality", action="store_true", help="report 阶段另外生成动作质量/四宫格回放报告（./pm quality；与 validate 的闭环有重叠，默认不做）"); s.add_argument("--no-quality", action="store_true", help=argparse.SUPPRESS); s.add_argument("--no-video", action="store_true", help="质量报告不渲染视频")
         s.set_defaults(fn=cmd_run)
@@ -437,11 +461,11 @@ def build_parser():
     s = sub.add_parser("inspect", help="只识别输入（原始/裁剪/padded），不导入"); s.add_argument("input"); s.add_argument("--name", default=None); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto"); s.set_defaults(fn=cmd_inspect)
     s = sub.add_parser("status", help="状态与摘要"); s.add_argument("name"); s.add_argument("--run-id", default=None); s.set_defaults(fn=cmd_status)
     sub.add_parser("stages", help="列出阶段").set_defaults(fn=cmd_stages)
-    s = sub.add_parser("register", help="登记已准入 run 的最终模型（results/_registry/<名>/）：<舞蹈>[/<run>]"); s.add_argument("spec"); s.add_argument("--name", default=None); s.add_argument("--experimental", action="store_true")
+    s = sub.add_parser("register", help="登记已准入 run 的最终模型（library/<名>）：<舞蹈>[/<run>]"); s.add_argument("spec"); s.add_argument("--name", default=None); s.add_argument("--experimental", action="store_true")
     s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_register)
-    s = sub.add_parser("bundle", help="已登记模型 -> 一个多舞蹈部署包（name 或 name:F1+X；第一个=默认 F1+F3）；加舞蹈无需重编译"); s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None)
+    s = sub.add_parser("bundle", aliases=["pack"], help="已登记模型 -> 一个多舞蹈部署包（name 或 name:F1+X；第一个=默认 F1+F3）；加舞蹈无需重编译"); s.add_argument("names", nargs="+"); s.add_argument("--out", default=None); s.add_argument("--pkg-name", default=None)
     s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.set_defaults(fn=cmd_bundle)
-    sub.add_parser("models", help="列出模型注册表").set_defaults(fn=cmd_models)
+    sub.add_parser("models", aliases=["list"], help="列出模型注册表").set_defaults(fn=cmd_models)
     s = sub.add_parser("dance-entry", help="已登记模型 -> 机载 config.yaml 的 YAML 块（含 sha256）+ 拷贝命令；--apply <解压的包目录> 直接改包目录，不重新编译"); s.add_argument("name"); s.add_argument("--load", default=None)
     s.add_argument("--config", default=None); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)
     s = sub.add_parser("pack-info", help="不解压查看部署包 zip：等级 / 舞蹈 / 按键 / sha256 校验 / 精确体积表"); s.add_argument("zip"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_pack_info)
