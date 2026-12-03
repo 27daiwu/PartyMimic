@@ -57,6 +57,7 @@ def selfcol_params(plan: Plan):
     p = FeasParams()
     if plan.selfcol_clearance_mm is not None:
         p.clearance = {k: plan.selfcol_clearance_mm / 1000.0 for k in p.clearance}
+    p.adaptive = bool(plan.selfcol_adaptive)
     return p
 
 
@@ -68,7 +69,9 @@ def run_selfcol(M: dict, A0: dict, fps: float, log=print, params=None):
     dq = R["q"] - M["q"]
     info = dict(R["info"], before=s0, after=s1, max_change_rad=float(np.abs(dq).max()), changed_frames=int((np.abs(dq) > 1e-9).any(1).sum()),
                 legs_changed=bool(np.abs(dq[:, :12]).max() > 1e-6))
+    v = info["verification"]
     log(f"[postprocess] selfcol: {info['n_windows']} windows, min clearance {s0['min_dist_mm']:.1f} -> {s1['min_dist_mm']:.1f} mm, collision frames {s0['collision_frac'] * 100:.1f} -> {s1['collision_frac'] * 100:.1f} %, "
+        f"target met on {v['frames_target_met_frac'] * 100:.2f} % of frames (tol {v['tol_mm']} mm; relaxed {v['relaxed_frames']}, worst shortfall {v['worst_shortfall_mm']:.2f} mm, floor {v['floor_mm']:.0f} mm violations {v['floor_violations']}), "
         f"max change {np.degrees(info['max_change_rad']):.1f} deg ({info['seconds']} s)")
     return with_joints(M, q=R["q"]), info
 
@@ -94,6 +97,16 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
         log("[postprocess] ankle roll soft limit: " + "; ".join(f"{k.split('_')[0]} margin {v['min_margin_before']:.3f}->{v['min_margin_after']:.3f}" for k, v in i.items()))
     if "selfcol" in S:
         M, info["selfcol"] = run_selfcol(M, A0, fps, log, params=selfcol_params(plan)); touched = touched or info["selfcol"]["legs_changed"]
+    if "balance" in S:
+        from . import feasible as FE
+        fl = np.zeros(len(M["q"]), bool)
+        for w in wins0:
+            fl[w["start"]:w["end"]] = True
+        pb = selfcol_params(plan); pb.balance = True
+        B = FE.balance_reconstruct(M["root_p"], M["root_q"], M["q"], fps, A0["g"], A0["ident"]["stance"], fl, p=pb, log=log)
+        M = with_joints(M, q=B["q"], root_p=B["root_p"]); info["balance"] = B["info"]; touched = True
+        log(f"[postprocess] balance: ZMP outside support >5 cm {B['info']['zmp_before']['frac_out_5cm'] * 100:.1f} -> {B['info']['zmp_after']['frac_out_5cm'] * 100:.1f} % of support frames, "
+            f"p95 {B['info']['zmp_before']['p95_cm']:.1f} -> {B['info']['zmp_after']['p95_cm']:.1f} cm, root shift <= {B['info']['root_shift_max_mm']:.0f} mm")
     # ---- contact-based
     z_set = False; leg_changed = False
     if "slip" in S or "root" in S:

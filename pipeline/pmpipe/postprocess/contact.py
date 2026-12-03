@@ -61,7 +61,7 @@ def _edges(mask):
 def agreement(A0: dict, A1: dict, w0: list[dict], w1: list[dict], max_match: int = 10) -> dict:
     """phase agreement between the identification of the ORIGINAL and of the processed motion (both with their own ground calibration)."""
     s0, s1 = A0["ident"]["stance"], A1["ident"]["stance"]; c0, c1 = A0["ident"]["state"], A1["ident"]["state"]
-    shifts, unmatched, n0, n1, un0, un1 = [], 0, 0, 0, 0, 0
+    shifts, unmatched, n0, n1, un0, un1 = [], 0, 0, 0, 0, 0; big = []
     for f in (0, 1):
         for e0, e1 in zip(_edges(s0[:, f]), _edges(s1[:, f])):  # touch-down edges, then lift-off edges
             n0 += len(e0); n1 += len(e1); used = set()
@@ -71,6 +71,8 @@ def agreement(A0: dict, A1: dict, w0: list[dict], w1: list[dict], max_match: int
                 j = int(np.argmin(np.abs(e1 - x)))
                 if abs(int(e1[j] - x)) <= max_match and int(np.argmin(np.abs(e0 - e1[j]))) == i and j not in used:
                     shifts.append(int(e1[j] - x)); used.add(j)
+                    if abs(int(e1[j] - x)) > 2:
+                        big.append(dict(foot=f, frame=int(x), shift=int(e1[j] - x)))
             unmatched += (len(e0) - len(used)) + (len(e1) - len(used)); un0 += len(e0) - len(used); un1 += len(e1) - len(used)
     sh = np.abs(np.array(shifts)) if shifts else np.zeros(1)
     key = lambda w: [(x["start"], x["end"], x["kind"]) for x in w]
@@ -83,7 +85,7 @@ def agreement(A0: dict, A1: dict, w0: list[dict], w1: list[dict], max_match: int
     return dict(support_frame_agreement=[float((s0[:, f] == s1[:, f]).mean()) for f in (0, 1)], support_recall=rec, support_precision=prec, edges_unpaired_before=int(un0), edges_unpaired_after=int(un1), state_frame_agreement=[float((c0[:, f] == c1[:, f]).mean()) for f in (0, 1)],
                 edges_before=int(n0), edges_after=int(n1), edges_unmatched=int(unmatched), edge_shift_frames=dict(median_abs=float(np.median(sh)), p95_abs=float(np.percentile(sh, 95)), max_abs=int(sh.max())),
                 flight_frames=[int(A0["ident"]["flight"]["mask"].sum()), int(A1["ident"]["flight"]["mask"].sum())], windows_before=key(w0), windows_after=key(w1), windows_matched=wm,
-                windows_all_matched=bool(all(x["matched"] for x in wm)))
+                windows_all_matched=bool(all(x["matched"] for x in wm)), shifted_edges=big)
 
 
 def sidecar(padded_npz, unpadded_npz, label_set, out_dir, p=None, log=lambda *a: None):

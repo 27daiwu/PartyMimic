@@ -14,6 +14,7 @@ from ..refprep.metrics import ref_metrics
 from . import contact as CT
 
 EDGE_SHIFT_MAX = 6  # frames (0.12 s): hard limit on the worst PAIRED touch-down / lift-off edge.  A foot that hovers at the 12 mm stance threshold with ~1 mm change flips an edge by up to 4 frames (shuo_ai_ni, 0.8 mm), so the bound is 6 frames.
+FLICKER_DH_MM = 2.0  # V2.10: a paired edge shifted by more than EDGE_SHIFT_MAX is threshold flicker (excused) when that foot's lowest-sole height changed by <= this over the shifted span
 EDGE_SHIFT_P95_MAX = 2  # frames: the bulk of the edges must not move at all (median is 0 in every validation clip)
 FLICKER_FRAC = 0.04  # unpaired edges (a stance run appears / vanishes because a foot sits at the 12 mm threshold) tolerated as a fraction of all edges
 SUPPORT_AGREE_MIN = 0.95  # share of the ORIGINAL support frames that must still be support (lztq `slip` loses a whole 13-frame run: 92 %)
@@ -86,13 +87,16 @@ def invariants(src, out, out_padded, src_sha_before, src_sha_after, agreement, a
         zp = np.load(out_padded, allow_pickle=True)
         add("padded_twin", len(zp["joint_pos"]) == len(z1["joint_pos"]) + 100 and np.array_equal(zp["joint_pos"][50:-50], z1["joint_pos"]) and np.array_equal(zp["fps"], z1["fps"]), f"{len(zp['joint_pos'])} = {len(z1['joint_pos'])} + 2x50 lead-in/out, body identical")
     add("rhythm_unchanged", rhythm["lag_frames"] == 0, f"joint-speed profile cross-correlation lag {rhythm['lag_frames']} frames (corr {rhythm['corr_at_0']:.4f})")
-    moves_feet = any(s in plan.steps for s in ("slip", "root", "ground"))
+    moves_feet = any(s in plan.steps for s in ("slip", "root", "ground", "balance"))  # balance moves the root XY and re-solves the legs (V2.10)
     ed = agreement["edge_shift_frames"]; rec, prec = min(agreement["support_recall"]), min(agreement["support_precision"])
-    ok = (ed["max_abs"] <= EDGE_SHIFT_MAX and ed["p95_abs"] <= EDGE_SHIFT_P95_MAX and rec >= SUPPORT_AGREE_MIN
+    big = [e for e in agreement.get("shifted_edges", []) if abs(e["shift"]) > EDGE_SHIFT_MAX]
+    real = [e for e in big if not (e.get("dh_mm") is not None and e["dh_mm"] <= FLICKER_DH_MM)]
+    ok = ((ed["max_abs"] <= EDGE_SHIFT_MAX or not real) and ed["p95_abs"] <= EDGE_SHIFT_P95_MAX and rec >= SUPPORT_AGREE_MIN
           and (moves_feet or (prec >= SUPPORT_AGREE_MIN and agreement["edges_unpaired_before"] <= max(4, FLICKER_FRAC * agreement["edges_before"]) and agreement["edges_unpaired_after"] <= max(4, FLICKER_FRAC * agreement["edges_after"]))))
     add("contact_timing_unchanged", ok,
         f"original contacts survive: {rec * 100:.1f} % of the original support frames are still support (min L/R), paired touch-down / lift-off shift median {ed['median_abs']:.0f} p95 {ed['p95_abs']:.0f} max {ed['max_abs']} frames, original edges without partner {agreement['edges_unpaired_before']}/{agreement['edges_before']}; "
-        f"support precision {prec * 100:.1f} %, new edges without partner {agreement['edges_unpaired_after']}/{agreement['edges_after']}" + ("" if not moves_feet else " (feet are planted on purpose by this profile: new support frames are tolerated, vanished / shifted original ones are not)"))
+        f"support precision {prec * 100:.1f} %, new edges without partner {agreement['edges_unpaired_after']}/{agreement['edges_after']}"
+        + (f"; edges shifted > {EDGE_SHIFT_MAX} frames: " + ", ".join(f"foot {e['foot']} f{e['frame']} {e['shift']:+d} (sole height change {e.get('dh_mm', float('nan')):.2f} mm{' = flicker, excused' if e not in real else ''})" for e in big) if big else "") + ("" if not moves_feet else " (feet are planted on purpose by this profile: new support frames are tolerated, vanished / shifted original ones are not)"))
     add("flight_airborne_preserved", agreement["windows_all_matched"] and all(a["preserved"] for a in air), "; ".join(f"{a['start']}-{a['end']} {a['kind']}: apex d{a['apex_change_mm']:.1f} mm, shape d{a['root_z_shape_change_mm']:.1f} mm" for a in air) or "no flight / airborne window in this clip (vacuous)")
     return rows
 
@@ -107,7 +111,11 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
     # contact TIMING is judged against the floor the ORIGINAL defined, carried along with the root-height change (g1 = g0 + dz): a re-estimated floor (A1) differs from it by millimetres
     # and a foot that grazes the 12 mm stance threshold then flips by several frames, which says something about the estimator, not about the dance.  The re-estimated variant is reported too.
     A1c = CT.analyze(M1, p, g=A0["g"] + (M1["root_p"][:, 2] - M0["root_p"][:, 2])); wins1c = CT.windows(A1c, p)
-    ag = CT.agreement(A0, A1c, wins0, wins1c); ag["reestimated_floor"] = {k: v for k, v in CT.agreement(A0, A1, wins0, wins1).items() if k in ("support_frame_agreement", "edge_shift_frames", "edges_unmatched", "edges_after")}
+    ag = CT.agreement(A0, A1c, wins0, wins1c)
+    h0 = (A0["F"]["sole"][..., 2] - A0["F"]["radius"]).min(2); h1 = (A1c["F"]["sole"][..., 2] - A1c["F"]["radius"]).min(2)
+    for e in ag["shifted_edges"]:   # V2.10: geometric change of that foot over the shifted span (distinguishes threshold flicker from a real contact change)
+        a_, b_ = sorted((e["frame"], e["frame"] + e["shift"])); e["dh_mm"] = float(np.abs(h1[a_:b_ + 1, e["foot"]] - h0[a_:b_ + 1, e["foot"]]).max() * 1000)
+    ag["reestimated_floor"] = {k: v for k, v in CT.agreement(A0, A1, wins0, wins1).items() if k in ("support_frame_agreement", "edge_shift_frames", "edges_unmatched", "edges_after")}
     air = airborne_check(M0, A0, M1, A1c, wins0); rh = rhythm_lag(M0["q"], M1["q"])
     sc = selfcol_compare(M0, M1)
     inv = invariants(src, out, out_padded, sha_before, sha_after, ag, air, rh, plan)
@@ -117,6 +125,14 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
             a["classes"][k]["collision_frac"] <= b["classes"][k]["collision_frac"] + 1e-9 for k in b["classes"])
         inv.append(dict(name="self_collision_not_worse", passed=bool(ok), hard=True,
                         detail=f"G1 capsule self-collision frames {b['collision_frac'] * 100:.2f} -> {a['collision_frac'] * 100:.2f} %, min clearance {b['min_dist_mm']:.1f} -> {a['min_dist_mm']:.1f} mm (no class worse)"))
+        for key in ("selfcol", "selfcol_reenforce_after_ik"):
+            v = (R["steps"].get(key) or {}).get("verification")
+            if v:
+                # the final file is re-measured (float32 states, recomputed by the converter): the floor is checked on THAT, with the same tolerance
+                okf = v["floor_violations"] == 0 and a["min_dist_mm"] >= v["floor_mm"] - v["tol_mm"] - 0.05
+                inv.append(dict(name=f"{key}_clearance_floor", passed=bool(okf), hard=True,
+                                detail=f"every monitored pair >= floor {v['floor_mm']:.0f} mm - tol {v['tol_mm']} mm (output min {a['min_dist_mm']:.2f} mm); target (base {sorted(set(v['target_base_mm'].values()))} mm, "
+                                       f"adaptive {v['adaptive']}, max {v['target_max_mm']:.1f} mm) met on {v['frames_target_met_frac'] * 100:.2f} % of frames, relaxed {v['relaxed_frames']} frames, worst shortfall {v['worst_shortfall_mm']:.2f} mm"))
     verdict = None
     if "slip" in plan.steps and qa_gate:
         # gate = the frozen V1.6 contact_refine QA on the STOCK refinement of this dance (same code / params the history judged: diy PASS, ythn / kun FAIL).  The combined output is judged too (informational):

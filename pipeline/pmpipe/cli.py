@@ -617,7 +617,7 @@ def cmd_postprocess(a):
     if not src.exists():
         die(f"{src} not found: run `./pm prepare {name}` first (or give an .npz path)")
     try:
-        plan = PC.resolve(a.profile, a.pp_steps, root_mode=a.pp_root_mode, tag=a.tag or "", selfcol_clearance_mm=a.pp_selfcol_clearance)
+        plan = PC.resolve(a.profile, a.pp_steps, root_mode=a.pp_root_mode, tag=a.tag or "", selfcol_clearance_mm=a.pp_selfcol_clearance, selfcol_adaptive=not a.pp_selfcol_fixed)
     except ValueError as e:
         die(str(e))
     r = PA.run(src, name, plan, force=a.force, video=a.video, allow_qa_fail=a.allow_qa_fail, labels=not a.no_labels, params=a.params)
@@ -1277,7 +1277,8 @@ def build_parser():
     s = sub.add_parser("postprocess", help="V2.4/V2.10：参考动作后处理（可选，默认不启用；步骤 smooth/velocity/ankle/selfcol/contact/slip/root/ground，profile 见 README；只写新文件 motions/<舞蹈>_pp<tag>{,_padded}/ 与 postprocess/<tag>/，含前后对比报告）")
     s.set_defaults(fn=cmd_postprocess); s.add_argument("target", help="舞蹈名（读 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）或未 padding 的原生 50Hz .npz 路径"); s.add_argument("--name", default=None, help="npz 路径输入时的舞蹈名（默认=文件名）")
     s.add_argument("--profile", default=None, help=f"profile：{' | '.join(PPC.PROFILES)}（默认 conservative；只有 conservative 标记为已验证，其余 EXPERIMENTAL）"); s.add_argument("--pp-steps", default=None, help="显式步骤（覆盖 profile）：逗号分隔 smooth,velocity,ankle,selfcol,contact,slip,root,ground")
-    s.add_argument("--pp-selfcol-clearance", type=float, default=None, metavar="MM", help="V2.10 selfcol 目标间距 mm（默认 臂-臂 15，其余 10）")
+    s.add_argument("--pp-selfcol-clearance", type=float, default=None, metavar="MM", help="V2.10 selfcol 基础目标间距 mm（默认 30；profile feasible_safe 为 45）")
+    s.add_argument("--pp-selfcol-fixed", action="store_true", help="V2.10 selfcol 固定目标间距（关闭按接近速度自适应上调，上限 45 mm）")
     s.add_argument("--pp-root-mode", default="xyz", choices=["xy", "xyz", "repair", "pin-ik"]); s.add_argument("--tag", default=None, help="输出名后缀（默认=profile 名或步骤列表）"); s.add_argument("--src", default=None); s.add_argument("--force", action="store_true")
     s.add_argument("--video", action="store_true", help="另渲染 原始 vs 后处理 并排对照 mp4（MuJoCo EGL，CPU）"); s.add_argument("--allow-qa-fail", action="store_true", help="slip 步骤的 contact_refine 冻结 QA 门未通过时仍落盘（EXPERIMENTAL）"); s.add_argument("--no-labels", action="store_true"); s.add_argument("--params", default=None)
     s = add("motionproc", cmd_motionproc, "V2.8：统一动作处理（阶段标签 phase / 动力学诊断 diag / 精修 refine / 重构 recon；只读源 NPZ，写新目录 motions/<舞蹈>_mp/ 或 --out，含 report.md/json、*.phase.npz）")

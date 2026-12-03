@@ -61,21 +61,39 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
             return dict(reused=True, paths=P, report_dir=od, plan=plan, info=info)
         die(f"{P['npz']} exists but belongs to another source / plan: choose another --tag or use --force (the source is never touched, only this tag's files are replaced)")
     t0 = time.time(); od.mkdir(parents=True, exist_ok=True)
+    src_orig, rootdyn = src, None
+    if "rootdyn" in plan.steps:
+        # V2.10: root-level repair (glitch / teleport interpolation, lead / tail tracking-failure crop) -> an intermediate repaired source; every later step and
+        # invariant is relative to it (frame count may differ from the ORIGINAL only by the reported crop)
+        from . import rootdyn as RD
+        Mr = Gm.load_motion(src); RR = RD.repair(Mr["root_p"], Mr["root_q"], Mr["q"], Mr["fps"], log=log)
+        rootdyn = dict(RR["info"], crop=RR["crop"], original_source=str(src_orig), original_frames=int(len(Mr["q"])))
+        if RR["info"]["actions"]:
+            src = Path(RD.write_repaired(src_orig, od / "_rootdyn" / f"{name}_rootdyn.npz", RR)).resolve()
+            rootdyn["repaired_source"] = str(src); rootdyn["repaired_sha256"] = sha256(src)
+            log(f"[postprocess] rootdyn: {len(RR['info']['actions'])} repair(s); later steps use {src}")
+        else:
+            log("[postprocess] rootdyn: no root-level defect found")
     M0 = Gm.load_motion(src)
     if set(plan.steps) <= {"contact"}:
         return analysis_only(src, name, plan, M0, od, sha0, labels, log)
     R = ST.process(M0, plan, params=params, log=log)
-    info = dict(version=C.VERSION, time=time.strftime("%F %T"), plan=plan.as_dict(), experimental=plan.status != "validated", source=str(src), source_sha256=sha0, steps=R["steps"],
+    if rootdyn is not None:
+        R["steps"] = dict(rootdyn=rootdyn, **R["steps"])
+    info = dict(version=C.VERSION, time=time.strftime("%F %T"), plan=plan.as_dict(), experimental=plan.status != "validated", source=str(src_orig), source_sha256=sha0, steps=R["steps"],
+                effective_source=str(src),
                 note="reference post-processed by PartyMimic V2.4 `postprocess`; no claim that it improves training")
     cand = od / "_candidate" / P["npz"].name; cand_p = od / "_candidate" / P["padded_npz"].name; cand.parent.mkdir(parents=True, exist_ok=True)
     write_motion(src, cand, R["root_p"], R["q"], info)
     if cand_p.exists():
         cand_p.unlink()
     make_padded(str(cand), str(cand_p))
-    doc_cmp = CMP.build(src, cand, cand_p, R, plan, sha0, sha256(src), params=params, log=log)
+    sha_eff = sha256(src)
+    doc_cmp = CMP.build(src, cand, cand_p, R, plan, sha_eff, sha256(src), params=params, log=log)
+    doc_cmp["invariants"].insert(0, dict(name="original_source_not_modified", passed=bool(sha256(src_orig) == sha0), hard=True, detail=f"{src_orig} sha256 {sha0[:12]} unchanged"))
     arr = doc_cmp.pop("_arrays")
     bad = [i for i in doc_cmp["invariants"] if not i["passed"]]; qa = doc_cmp["qa_gate"]
-    doc = dict(version=C.VERSION, dance=name, tag=plan.tag, plan=plan.as_dict(), status=plan.status, source=str(src), source_sha256=sha0, output=str(P["npz"]), padded=str(P["padded_npz"]),
+    doc = dict(version=C.VERSION, dance=name, tag=plan.tag, plan=plan.as_dict(), status=plan.status, source=str(src_orig), effective_source=str(src), source_sha256=sha0, output=str(P["npz"]), padded=str(P["padded_npz"]),
                output_sha256=sha256(cand), steps=R["steps"], seconds=time.time() - t0, **{k: v for k, v in doc_cmp.items() if k not in ("steps",)})
     gate_block = bool(qa and qa["verdict"] != "PASS" and not allow_qa_fail)
     doc["installed"] = not bad and not gate_block
@@ -164,6 +182,10 @@ def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
             L.append(f"- 末道无穿透抬升最大 {v['max_lift_mm']:.2f} mm")
         elif k == "ground":
             L.append(f"- ground：地面曲线 {v['ground_range_mm'][0]:.1f}…{v['ground_range_mm'][1]:.1f} mm（只平移根 Z；受保护窗口内为刚性线性位移）")
+        elif k == "balance":
+            L.append(f"- balance：ZMP 出支撑多边形 >5 cm 的支撑帧 {v['zmp_before']['frac_out_5cm'] * 100:.1f} → {v['zmp_after']['frac_out_5cm'] * 100:.1f} %，p95 {v['zmp_before']['p95_cm']:.1f} → {v['zmp_after']['p95_cm']:.1f} cm，根水平平移 ≤ {v['root_shift_max_mm']:.0f} mm（cart-table 模型，忽略角动量）")
+        elif k == "rootdyn":
+            L.append(f"- rootdyn：{len(v['actions'])} 处修复 " + "；".join(f"{x['action']} {x.get('frames', x.get('keep'))}" for x in v["actions"][:12]) + (f"；**裁剪** 保留原始帧 {v['crop']}（原 {v['original_frames']} 帧）" if v.get("crop") else "；帧数不变"))
         elif k.startswith("selfcol"):
             L.append(f"- {k}：{v['n_windows']} 个窗口，最小间距 {v['before']['min_dist_mm']:.1f} → {v['after']['min_dist_mm']:.1f} mm，自碰撞帧 {v['before']['collision_frac'] * 100:.2f} → {v['after']['collision_frac'] * 100:.2f} %，"
                      f"最大关节改动 {np.degrees(v['max_change_rad']):.1f}°，改动帧 {v['changed_frames']}，腿部{'有' if v['legs_changed'] else '未'}改动（根轨迹不变）")
