@@ -383,6 +383,21 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 
 硬约束（每次运行都断言，任一失败则不落盘）：帧数 / 50 Hz / 时长 / 键与 dtype / 根朝向不变、关节限位不比源差、舞蹈节奏（关节速度谱互相关滞后 = 0）与接触时序不变（原支撑帧保留率 ≥ 95 %，成对触地/离地边 p95 ≤ 2 帧、最大 ≤ 6 帧）、受保护腾空窗口（弹道验证的 FLIGHT，以及类弹道但拟合残差 > 12 mm 的 *airborne*：不标 FLIGHT 但任何步骤不得改形，如 kun 的两次大跳）顶点/根形状改变 ≤ 20 mm。前后对比表（悬浮/穿透、脚滑、根-足一致性、关节速度峰值/硬件限速、踝余量、关节/根最大改动、接触相位一致率、腾空保留、节奏）见每次生成的 `POSTPROCESS_<tag>.md`。局限：只验证参考数据层面；接触识别是启发式；对比表在同一估计器下评估前后。
 
+#### V2.10 物理可行重构：`rootdyn` / `selfcol` / `balance`（EXPERIMENTAL，默认关闭）
+```bash
+./pm postprocess diy_full --profile feasible        # rootdyn + velocity + ankle + selfcol(30 mm 自适应) + contact 识别
+./pm postprocess diy_full --profile feasible_safe   # 同上，间距 45 mm（高安全候选）
+./pm postprocess diy_full --profile feasible_dyn    # feasible + balance（实验）
+./pm run diy_full --postprocess feasible            # 先重构再训练（实验 run：exp_ppfeasible，原始参考与正式 run 不受影响）
+#   --pp-selfcol-clearance MM（基础间距）  --pp-selfcol-fixed（关闭按接近速度自适应）
+```
+- **selfcol**（`postprocess/selfcol.py` 检测 + `feasible.py` 重构）：训练/Sim2Sim 同一套 G1 碰撞胶囊，401 对、5 类（臂-臂、腿-腿、手-腿、臂-躯干、腿-躯干），精确有符号距离。在碰撞/近碰撞窗口内对连续帧联合求关节修正：全部监控对的距离铰链 + 关节先验（臂<腰<腿）+ 手/肘在机器人躯干系的位移 + 修正平滑（窗口边界为 0）+ 限位/0.9×限速（不比源差）+ 支撑脚固定 + 质心。根轨迹、帧数、节奏、腾空不变，窗口外逐位不变。
+  - **间距**：默认 30 mm（所有类别），按接近速度局部上调至 45 mm；不可达处放宽，但不低于硬下限 10 mm。
+  - **数值容差**：每个窗口用精确 FK 复核，目标视为满足的条件为 `间距 ≥ 目标 − 0.5 mm`；未满足则加大过冲重解（≤3 次），仍未满足的帧记为 relaxed 并报告。落盘文件（float32 重算状态）再测，硬不变量 `selfcol_clearance_floor`（≥ 10 mm − 0.5 mm）与 `self_collision_not_worse` 任一失败则不落盘。实测落盘最小间距 30.2–31.4 mm（目标 30 mm）、45.1–45.7 mm（目标 45 mm）。
+- **rootdyn**（`postprocess/rootdyn.py`）：首/末帧及孤立姿态毛刺 → 保持/插值；短根部瞬移 → 插值；首尾跟踪失败段（密集瞬移/异常根高，且触及片段边界）→ **裁剪**（唯一改变帧数的操作，报告原始帧范围）。shuo_ai_ni_full：帧 0–2 初始化毛刺（初始倾角 0.77 rad），帧 ~7801 起跟踪丢失（根高至 6 m）→ 保留 [0, 7801)；diy_full：帧 0–1 关节跳变。其余舞蹈无动作。
+- **balance**（实验，仅 `feasible_dyn`）：cart-table ZMP 落在支撑足凸包外的窗口，用根水平平移 + 腿 IK 拉回（忽略角动量，根高/朝向不变，腾空帧近刚性）。参考层 CoP 出支撑 >3 cm 帧比例：kun 0.64→0.51，TYT 0.87→0.65，WBST 0.63→0.38；代价为更大偏差（14-link 5.5–8.6 mm）。**无闭环与训练验证。**
+- 离线证据（`research/v210/`，不入库）：参考层 5 支舞自碰撞帧 13.6–34.2 % → 0 %；DIY 前 10 s 用现有 diy_full 专属策略做 Sim2Sim，闭环自碰撞控制步占比 32.7 %（原始）→ 0.4 %（30 mm），跟踪误差（对原始参考）+2.6 mm，成功率均为 1.00。V2.4 conservative 对自碰撞无作用。**未用重构动作完成训练对比**，用其训练的 run 一律按实验包分级；未进入默认流水线（V2.11 待定）。
+
 ## Pipeline 细节（`./pm`，V2.0 起）
 
 ### 命令
