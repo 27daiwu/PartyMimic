@@ -26,7 +26,7 @@ audio:                         # 灯光：跳舞期间粉红 RGB(255,105,180)，
 dances:                        # 第一项 = 默认舞蹈（服务启动即预热其 runner）；模型默认在 assets/<name>/，哈希在 assets/manifest.sha256
   - name: shuo_ai_ni
     trigger: L1+A              # 该舞蹈的启动键（先 F1+F3）
-    run_s: 18.2                # 舞蹈窗口（动作时长向上取 0.1 s；<= runtime.max_run_s <= 60）
+    run_s: 18.2                # 舞蹈窗口（动作时长向上取 0.1 s；有限正数且 <= runtime.max_run_s；V2.9 无固定 60 s 截断）
     audio:                     # 每个舞蹈独立；没有这块 = 不放音乐
       music: true              # 音乐开关
       pcm: shuo_ai_ni.pcm      # audio/ 内的文件名（16 kHz 单声道 16-bit 小端 .pcm，或同格式 .wav）

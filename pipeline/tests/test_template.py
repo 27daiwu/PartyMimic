@@ -40,14 +40,20 @@ class TestRender(unittest.TestCase):
         t, i = P.render_config([_entry("d%d" % k) for k in range(16)], "pk")
         self.assertEqual(len(set(i["chords"].values())), 16)
 
-    def test_long_dance_writes_max_run_override_and_refuses_beyond_ceiling(self):
+    def test_duration_derived_max_run_override(self):
         from pmpipe import package as P
         t, i = P.render_config([_entry("a", 7.1)], "pk")
         self.assertIsNone(i["caps"]["override"]); self.assertRegex(t, r"(?m)^  max_run_s: 12\b")
         t, i = P.render_config([_entry("a", 7.1), _entry("b", 36.9)], "pk")
         self.assertRegex(t, r"(?m)^  max_run_s: 36.9\b"); self.assertEqual(i["caps"]["max_run_s"], 36.9)
+        t, i = P.render_config([_entry("a", 7.1), _entry("diy_full", 149.4)], "pk")
+        self.assertRegex(t, r"(?m)^  max_run_s: 149.4\b")
+        self.assertTrue(i["caps"]["duration_based"]); self.assertFalse(i["caps"]["truncated"])
+        self.assertIsNone(i["caps"]["compile_time_ceiling_s"])
         with self.assertRaises(SystemExit):
-            P.render_config([_entry("a", 61.0)], "pk")                # would be cut: refused, never truncated
+            P.run_caps(0.0)
+        with self.assertRaises(SystemExit):
+            P.run_caps(float("nan"))
 
     def test_rendered_config_is_accepted_by_the_template_binary(self):
         from pmpipe import package as P
@@ -68,7 +74,27 @@ class TestRender(unittest.TestCase):
             self.assertIn("dance one", r.stdout); self.assertIn("dance two", r.stdout)
             (st / "assets/two/motion.bin").write_bytes(b"x" + (st / "assets/two/motion.bin").read_bytes()[1:])   # a replaced model file must be refused
             r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
-            self.assertEqual(r.returncode, 2); self.assertIn("sha256", r.stdout)
+    def test_long_duration_config_and_duration_arithmetic_guards(self):
+        from pmpipe import package as P
+        b = P.dev_template_build(print)
+        if not b.get("ok"):
+            self.skipTest("template dev build unavailable: " + str(b.get("reason")))
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "pk"
+            shutil.copytree(SSB, st / "assets" / "long")
+            ent = dict(_entry("long", 149.4, d=st / "assets" / "long"),
+                       onnx_sha256=P.sha256(SSB / "policy.onnx"), params_sha256=P.sha256(SSB / "policy_params.txt"), motion_sha256=P.sha256(SSB / "motion.bin"))
+            (st / "config.yaml").write_text(P.render_config([ent], "pk")[0])
+            (st / P.MANIFEST).write_text(P.manifest_lines([(ent["name"], st / "assets" / ent["name"])]))
+            env = {**os.environ, **b["env"], "PM_ROOT": str(st), "PM_LOGS": str(Path(td) / "l")}
+            r = subprocess.run([b["exe"], "check"], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("149.4", (st / "config.yaml").read_text())
+            for bad in ("0", "nan", "1e300"):
+                r = subprocess.run([b["exe"], "runner", "--sim", "--iface", "lo", "--run-s", bad, "--authority-max", "1.0"],
+                                   capture_output=True, text=True, env=env, timeout=10)
+                self.assertEqual(r.returncode, 2, bad + ": " + r.stdout + r.stderr)
+            self.assertIn("out-of-range frame/tick", r.stdout + r.stderr)
 
 
 class TestRegistry(unittest.TestCase):

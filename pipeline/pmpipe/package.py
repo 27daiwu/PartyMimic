@@ -68,14 +68,23 @@ def base_runtime_default(key: str) -> float:
 
 
 def run_caps(dur_s: float, site_overrides: dict | None = None) -> dict:
-    """Run-window caps for a dance of `dur_s` seconds (see config.yaml runtime.max_run_s): the `dance` mode window is the WHOLE dance rounded up to 0.1 s (the runner's own 1 s lead-in
-    is on top and not counted). A dance longer than the default cap (12 s) makes the package write an explicit, recorded runtime.max_run_s; longer than the compile-time ceiling (60 s) cannot be packaged."""
+    """V2.9 duration-derived timeout: the configured window covers the whole clip.
+
+    There is no fixed 60 s ceiling.  runtime.max_run_s is the longest configured
+    dance window; the C++ runner additionally validates finite/int-safe timeline
+    arithmetic against the actual motion fps before taking control.
+    """
+    if not (math.isfinite(dur_s) and dur_s > 0):
+        die(f"dance duration must be finite and > 0 (got {dur_s})", 6)
     need = ceil1(dur_s)
-    ceiling, default = _cpp_const("ABS_MAX_RUN_S"), base_runtime_default("max_run_s")
+    default = base_runtime_default("max_run_s")
     have = float((site_overrides or {}).get("max_run_s", default))
-    out = dict(dance_seconds=dur_s, dance_window_s=need, site_default_max_run_s=default, compile_time_ceiling_s=ceiling, fits_default=need <= default + 1e-9, truncated=need > ceiling + 1e-9)
+    if not (math.isfinite(need) and need > 0 and math.isfinite(have) and have > 0):
+        die(f"dance duration/runtime.max_run_s must be finite and > 0 (got duration={dur_s}, max_run_s={have})", 6)
+    out = dict(dance_seconds=dur_s, dance_window_s=need, site_default_max_run_s=default,
+               compile_time_ceiling_s=None, duration_based=True, fits_default=need <= default + 1e-9, truncated=False)
     out["max_run_s"] = have if have >= need - 1e-9 else need
-    out["override"] = None if out["max_run_s"] <= default + 1e-9 else dict(max_run_s=out["max_run_s"], reason=f"dance window {need:g} s > framework default max_run_s {default:g} s; compile-time ceiling {ceiling:g} s")
+    out["override"] = None if out["max_run_s"] <= default + 1e-9 else dict(max_run_s=out["max_run_s"], reason=f"duration-derived window {need:g} s > framework default max_run_s {default:g} s")
     return out
 
 
@@ -158,9 +167,7 @@ def render_config(entries: list[dict], package: str, site_overrides: dict | None
     if not (n1 and n2 and n3):
         die("deploy/partymimic_cpp/config.yaml: cannot find the `framework:` / `package:` lines or the `dances:` block followed by `# 测试模式` / `modes:` (the packager replaces exactly these)", 6)
     caps = run_caps(max(e["dance_s"] for e in entries), site_overrides)
-    if caps["truncated"]:
-        die(f"the longest dance is {caps['dance_seconds']:.1f} s: its window {caps['dance_window_s']:g} s exceeds the framework's compile-time ceiling ABS_MAX_RUN_S={caps['compile_time_ceiling_s']:g} s, so it would be cut. "
-            "Refusing to package a truncated dance (raise ABS_MAX_RUN_S in deploy/partymimic_cpp/include/pm/app.hpp after review).", 6)
+    # V2.9: duration-derived cap; C++ checks motion/fps arithmetic before control.
     ov = dict(site_overrides or {})
     if caps["override"]:
         ov["max_run_s"] = f"{caps['max_run_s']:g}"
@@ -577,9 +584,7 @@ def dance_entry(name: str, load: str | None = None, config: Path | None = None, 
     need = max([float(m["window_s"])] + [float(d.get("run_s", 0)) for d in cfg.get("dances", [])])   # runtime.max_run_s must cover EVERY dance of the config
     notes = []
     if need > mx + 1e-9:
-        if need > _cpp_const("ABS_MAX_RUN_S") + 1e-9:
-            die(f"dance window {need:g} s exceeds the compile-time ceiling {_cpp_const('ABS_MAX_RUN_S'):g} s: it would be truncated (refused)", 6)
-        notes.append(f"runtime.max_run_s {mx:g} < window {need:g}: set `max_run_s: {need:g}` in the runtime section of config.yaml (<= 60)")
+        notes.append(f"runtime.max_run_s {mx:g} < window {need:g}: set `max_run_s: {need:g}` in the runtime section of config.yaml (duration-derived timeout)")
     if cfg and cfg.get("dances"):  # robot-level parameters must be shared by every dance of one config.yaml (one guardian parameter set)
         d0 = cfg["dances"][0].get("params") or f"assets/{cfg['dances'][0]['name']}/policy_params.txt"   # V2.6.2: the model paths default to assets/<name>/
         base = (cfgp.parent / d0)

@@ -190,7 +190,7 @@ service.log 在 RPC **之后**、按 `run_report.json` 的真实结果记录（V
 ## 11. 设计取舍与已知限制（均偏保守且可配置）
 
 1. **（P4 已改）姿态/状态不可信不再直接 PASSIVE**：60 ms 级通信抖动若直接阻尼会让正在站立的机器人倒地；现在先请求 WalkRun（用户真机经验：原厂 WalkRun 恢复力强），由 FSM 确认兜底，失败才 PASSIVE。已知倒地（有效姿态 tilt>fallen_tilt_rad）仍直接 PASSIVE。
-2. **确认窗口 1.1 s 不影响交还时刻**：RPC 已发出、OEM 已接手，窗口只用于上报；服务的 run 超时是 `run_s+60 s`（runner 自身兜底 `lead_in+run_s+end_hold+1 s`；P6 起 `run_s` 可到 `ABS_MAX_RUN_S`=60 s，两个超时都随 run_s 线性放大，退出/恢复逻辑与时长无关，不受影响）。
+2. **确认窗口 1.1 s 不影响交还时刻**：RPC 已发出、OEM 已接手，窗口只用于上报；服务的 run 超时是 `run_s+60 s`（runner 自身兜底 `lead_in+run_s+end_hold+1 s`；V2.9 的 `run_s` 由动作时长和 `runtime.max_run_s` 配置，不再受固定 60 s 截断；两个超时都随 run_s 线性放大，退出/恢复逻辑与时长无关，不受影响）。
 3. **失稳阈值（P4 已用 Sim2Sim 标定，见第 10 节）**：0.40 / 0.30&(陀螺8.0 或 倾角率3.0)；**V1.6：固定 0.40 与 DIY 舞蹈本身的 0.40–0.50 倾角冲突（真机 3 次 7.4 s 误退出），参考运行时改用第 3b 节的参考感知判定**；仍需真机 `trace.csv` 复核；陀螺判据受 IMU 噪声影响，已用 2 样本去抖。
 4. **WALKRUN 路径在 FSM 离开用户 FSM 后停止写帧**；若真机固件在切换窗口内仍需要持续帧，可把 `exit_hold_gain_scale` 与停写条件调整（目前未验证）。
 5. 单个 WalkRun 请求若 `rpc_code != 0` 且 FSM 仍为用户 FSM → 一次验证重试；显式拒绝（3203/3204/3102）→ 立即一次重试（间隔 50 ms）。

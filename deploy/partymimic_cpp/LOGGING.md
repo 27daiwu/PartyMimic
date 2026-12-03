@@ -61,7 +61,7 @@ guardian 接管时另写 `logs/guardian/takeover_<时间>/`（events、每个 HO
 ## 6. 说明与局限
 - “DDS 延迟”：`dds_loop_ms` = 本机发布 → 自己的订阅者收到的时间（DDS 栈 + 调度），`send_us` = Write 调用耗时，`state_age_*` = 状态样本到达到被使用的年龄，lowstate 传输抖动由「到达时间 − 机器人 tick」去漂移得到。**机器人侧收到指令的真实单向延迟无法由机载程序测得**，只能用 `command_to_response_lag`（指令变化到实测变化的相关滞后）间接估计。
 - `tau_est` 是驱动器估计力矩（含摩擦/负载），不等于 `tau_pd`；分析时用 `pd` 子命令的回归与滞后。
-- 每次 12 s 运行约 10 MB（≈0.9 MB/s，线性增长：60 s 约 55 MB；runner 的 `log_disk_space` 准入项会按本次 run_s 显示估算）（trace 3 MB + obs 3.5 MB + state_stream 4 MB）；`config.yaml runtime` 的 `log_obs 0` / `log_state_stream 0` 可关闭二进制流，**不建议**。
+- 每次 12 s 运行约 10 MB（≈0.9 MB/s，线性增长：60 s 约 55 MB；149.4 s 的 full 实测 run 目录约 121.9 MB）；runner 的 `log_disk_space` 会按本次 run_s 估算，并要求可用空间 ≥ **估算日志 + 配置的 `log_min_free_mb` 运行后余量**（trace 3 MB + obs 3.5 MB + state_stream 4 MB）；`config.yaml runtime` 的 `log_obs 0` / `log_state_stream 0` 可关闭二进制流，**不建议**。
 
 ## 7. P5.3 新增
 - `trace.csv`：新增 `tau_ff:*`（实际发出的前馈力矩，默认 0）、`tau_train:*`（训练执行器对**未裁剪** `q_policy` 会给的力矩，力矩上限内饱和）。

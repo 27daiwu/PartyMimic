@@ -161,7 +161,7 @@ int run_selfcheck(int argc, char** argv, const Paths& P0) {
         const bool running = m.ref_mode == "running";
         const double run_s = m.dance_window ? d.run_s : (running ? std::min(m.run_s, d.run_s) : m.run_s);
         RunTimeline t = plan_timeline(motion, running, run_s, site.lead_in_s, site.end_hold_s);
-        ok = ok && t.margin_s >= 0.5 && t.seg_frames <= t.clip_frames - 1 && t.window_over_tick >= 0 && run_s <= site.max_run_s + 1e-9;
+        ok = ok && t.arithmetic_ok && t.margin_s >= 0.5 && t.seg_frames <= t.clip_frames - 1 && t.window_over_tick >= 0 && run_s <= site.max_run_s + 1e-9;
         if (running && m.dance_window) {
           ok = ok && t.covers_whole_dance && t.last_frame_held && run_s * motion.fps >= (motion.T - 1) - 1e-6;
           det += fmt("mode %s: lead-in %.2f s + %.2f s dance, last frame at tick %d, hold %.2f s, fail-safe margin %.2f s; ", m.name.c_str(), t.lead_in_s, t.dance_s, t.window_over_tick, site.end_hold_s, t.margin_s);

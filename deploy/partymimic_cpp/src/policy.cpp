@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace pm {
@@ -83,6 +84,19 @@ Motion Motion::with_lead_in(int n) const {
 RunTimeline plan_timeline(const Motion& motion, bool running, double run_s, double lead_in_s, double end_hold_s, double dt) {
   RunTimeline t;
   t.running = running; t.fps = motion.fps; t.dt = dt; t.run_s = run_s; t.end_hold_s = end_hold_s;
+  // V2.9: the timeout is configuration-driven, but never let a huge/corrupt
+  // duration overflow lround/ceil -> int.  This is a representability check,
+  // not another fixed seconds ceiling; normal motion length decides the run.
+  const long double imax = (long double)std::numeric_limits<int>::max();
+  const long double lead_frames = (long double)lead_in_s * motion.fps;
+  const long double run_frames = (long double)run_s * motion.fps;
+  const long double run_ticks = (long double)run_s / dt;
+  const bool ok = motion.T > 1 && std::isfinite(motion.fps) && motion.fps > 0 &&
+                  std::isfinite(run_s) && run_s > 0 && std::isfinite(lead_in_s) && lead_in_s >= 0 &&
+                  std::isfinite(end_hold_s) && end_hold_s >= 0 && std::isfinite(dt) && dt > 0 &&
+                  lead_frames >= 0 && lead_frames <= imax - motion.T && run_frames >= 0 && run_frames <= imax &&
+                  run_ticks >= 0 && run_ticks <= imax && std::isfinite(lead_in_s + run_s + end_hold_s + 1.0);
+  if (!ok) return t;
   t.dance_frames = motion.T;
   t.dance_s = motion.fps > 0 ? motion.T / (double)motion.fps : 0;
   t.lead_in_frames = running ? (int)std::lround(lead_in_s * motion.fps) : 0;
@@ -101,6 +115,7 @@ RunTimeline plan_timeline(const Motion& motion, bool running, double run_s, doub
   }
   t.failsafe_s = t.lead_in_s + run_s + end_hold_s + 1.0;
   t.margin_s = t.failsafe_s - t.planned_total_s;
+  t.arithmetic_ok = std::isfinite(t.failsafe_s) && std::isfinite(t.planned_total_s) && std::isfinite(t.margin_s);
   return t;
 }
 

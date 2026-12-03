@@ -180,18 +180,19 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   if (a.kv.count("--entry-fsm")) allowed = {(int)a.num("--entry-fsm", 500)};
 
   // ---- hard refusals before ANY DDS object exists
-  // V1.6.1: no manual authorisation / confirmation gate. What remains are the NUMERIC caps (site.conf max_run_s / max_authority, compile-time ceilings). check-only can never take control: no caps apply to it.
+  // V2.9: duration is configuration-driven (finite run_s > 0, real runs also require run_s <= runtime.max_run_s).
+  // The authority ceiling, check-only rule and all exit protections are unchanged.  No fixed 60 s truncation.
   if (!sim) {
     if (iface.empty() || iface == "lo") return refuse("a real run needs the robot network interface (not lo)");
     if (!check_only) {
       std::string bad;
-      if (!(run_s > 0 && run_s <= site.max_run_s)) bad += "run_s " + std::to_string(run_s) + " not in (0, max_run_s=" + std::to_string(site.max_run_s) + "] (site.conf max_run_s, compile-time limit " + std::to_string(ABS_MAX_RUN_S) + "); ";
+      if (!(std::isfinite(run_s) && run_s > 0 && run_s <= site.max_run_s)) bad += "run_s " + std::to_string(run_s) + " not in (0, max_run_s=" + std::to_string(site.max_run_s) + "] (config.yaml runtime.max_run_s must cover the selected dance); ";
       if (!(amax > 0 && amax <= site.max_authority)) bad += "authority " + std::to_string(amax) + " not in (0, max_authority=" + std::to_string(site.max_authority) + "] (site.conf max_authority, compile-time limit " + std::to_string(ABS_MAX_AUTHORITY) + "); ";
       if (!bad.empty()) return refuse(bad);
     }
   } else if (iface != "lo") return refuse("--sim must use --iface lo");
-  if (sim && !check_only && !(run_s > 0 && run_s <= ABS_MAX_RUN_S && amax > 0 && amax <= ABS_MAX_AUTHORITY)) return refuse("run_s/authority above the compile-time limits (" + std::to_string((int)ABS_MAX_RUN_S) + " s / " + std::to_string(ABS_MAX_AUTHORITY) + ")");
-  if (!check_only && exceeds_legacy) logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f): allowed by site.conf max_run_s=%.2f max_authority=%.2f (compile-time limits %.0f s / %.1f)", run_s, amax, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site.max_run_s, site.max_authority, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY);
+  if (sim && !check_only && !(std::isfinite(run_s) && run_s > 0 && amax > 0 && amax <= ABS_MAX_AUTHORITY)) return refuse("run_s must be finite and > 0; authority must be in (0, 1]");
+  if (!check_only && exceeds_legacy) logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f): allowed by config.yaml max_run_s=%.2f max_authority=%.2f (duration-based timeout)", run_s, amax, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site.max_run_s, site.max_authority);
   if (ref_mode != "running" && ref_mode != "paused") return refuse("bad --ref-mode");
   if (!(ramp_s >= 0 && ramp_s <= 2.0) || !(end_hold_s >= 0 && end_hold_s <= 5.0)) return refuse("--ramp-s must be in [0,2] and --end-hold-s in [0,5]");
   if (!check_only && amax > 0.05 && amax < 0.9 && !allow_partial)
@@ -241,6 +242,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   gcfg.torque_ff = a.has("--no-torque-ff") ? false : (gcfg.torque_ff || a.has("--torque-ff"));  // P5.3 option (default off): training-equivalent torque as LowCmd.tau
   // P5.3: the clip robust_d was trained on starts with 1 s of frozen first frame (ssb_padded); running modes replay that in memory. motion.bin (frozen hash) is untouched.
   const RunTimeline tl = plan_timeline(motion, ref_mode == "running", run_s, site.lead_in_s, end_hold_s);  // V1.5.1: ONE function plans the window (also checked by selfcheck): lead-in + whole clip + last-frame hold
+  if (!tl.arithmetic_ok) return refuse("configured duration/fps lead to a non-finite or out-of-range frame/tick conversion; no control was taken");
   const int lead_in_frames = tl.lead_in_frames;
   const Motion motion_run = motion.with_lead_in(lead_in_frames);
   SafetyGuard guard(params, gcfg);
@@ -444,9 +446,11 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       struct statvfs vf;  // the run must be recordable: free space in the log directory
       if (statvfs(run_dir.c_str(), &vf) == 0) {
         double mb = (double)vf.f_bavail * (double)vf.f_frsize / 1048576.0;
-        char b[160];
-        snprintf(b, sizeof b, "%.0f MB free in %s (min %.0f MB; this run ~%.0f MB at ~0.9 MB/s)", mb, run_dir.c_str(), site.log_min_free_mb, 0.9 * (run_s + lead_in_frames / motion.fps + end_hold_s));
-        items.push_back({"log_disk_space", mb >= site.log_min_free_mb ? L_PASS : L_FAIL, b});
+        const double estimate_mb = 0.9 * (run_s + lead_in_frames / motion.fps + end_hold_s);
+        const double required_mb = site.log_min_free_mb + estimate_mb;  // keep the configured free margin AFTER this run
+        char b[256];
+        snprintf(b, sizeof b, "%.0f MB free in %s (estimated log %.0f MB + required post-run margin %.0f MB = %.0f MB required)", mb, run_dir.c_str(), estimate_mb, site.log_min_free_mb, required_mb);
+        items.push_back({"log_disk_space", mb >= required_mb ? L_PASS : L_FAIL, b});
       }
       items.push_back({"run_log_open", rlog.is_open() ? L_PASS : L_FAIL, rlog.is_open() ? "events / trace / obs / state_stream / frames / clips files open (async writer)" : "run log could not be opened: the run could not be recorded"});
       // manifest.json: program / policy / config identity + everything an offline tool needs without the assets
@@ -481,8 +485,8 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     }
     {
       char b[400];
-      snprintf(b, sizeof b, "run %.2f s (cap %.2f), authority %.2f (cap %.2f); legacy caps %.1f s / %.1f; compile-time limits %.0f s / %.1f%s", run_s, site.max_run_s, amax, site.max_authority, LEGACY_MAX_RUN_S,
-               LEGACY_MAX_AUTHORITY, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY, exceeds_legacy ? "  *** EXCEEDS THE LEGACY CAPS (1.0 s / 0.3): offline validation required ***" : "");
+      snprintf(b, sizeof b, "run %.2f s (configured cap %.2f), authority %.2f (cap %.2f); legacy caps %.1f s / %.1f; timeout derives from the selected dance%s", run_s, site.max_run_s, amax, site.max_authority, LEGACY_MAX_RUN_S,
+               LEGACY_MAX_AUTHORITY, exceeds_legacy ? "  *** EXCEEDS THE LEGACY CAPS (1.0 s / 0.3): offline validation required ***" : "");
       items.push_back({"run_caps", exceeds_legacy ? L_WARN : L_PASS, sim ? std::string("sim target; ") + b : std::string(b)});
     }
     items.push_back(guardian_item());

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <set>
 
@@ -10,7 +11,6 @@
 #include "pm/yamlmini.hpp"
 
 namespace pm {
-constexpr double CFG_ABS_MAX_RUN_S = 60.0;   // == ABS_MAX_RUN_S (app.hpp); duplicated here to keep this header-light, checked by Site::load as well
 
 bool parse_chord(const std::string& text, uint16_t& bits, std::string& err) {
   static const char* n[16] = {"R1", "L1", "START", "SELECT", "R2", "L2", "F1", "F3", "A", "B", "X", "Y", "UP", "RIGHT", "DOWN", "LEFT"};
@@ -147,7 +147,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
     s.check_only = s.ref_mode == "check";
     if (s.check_only) s.ref_mode = "paused";
     if (rs == "dance") s.dance_window = true;
-    else { char* en = nullptr; s.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(s.run_s > 0 && s.run_s <= CFG_ABS_MAX_RUN_S)) bad("mode " + s.name + ": run_s must be `dance` or a number in (0, 60]" + at(m)); }
+    else { char* en = nullptr; s.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(std::isfinite(s.run_s) && s.run_s > 0)) bad("mode " + s.name + ": run_s must be `dance` or a finite positive number of seconds" + at(m)); }
     if (const Yaml* v = m.get("validated")) { bool b = false; if (v->as_bool(b)) s.validated = b; else bad("mode " + s.name + ": validated must be true|false" + at(*v)); }
     if (c.err.empty()) c.modes.push_back(s);
   }
@@ -172,7 +172,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
     if (!c.err.empty()) continue;
     if (d.get("trigger")) { scalar(d, "trigger", x.trigger_text, true); if (!c.err.empty()) continue; if (!parse_chord(x.trigger_text, x.trigger_keys, e)) { bad("dance " + x.name + ": trigger: " + e + at(d)); continue; } }
     else if (x.enabled) { bad("dance " + x.name + ": an enabled dance needs a `trigger` chord (L1+A, L1+B, L1+X, L1+Y, R1+A, R1+B, R1+X or R1+Y)" + at(d)); continue; }
-    { char* en = nullptr; x.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(x.run_s > 0 && x.run_s <= CFG_ABS_MAX_RUN_S)) { bad("dance " + x.name + ": run_s must be a number in (0, 60]" + at(d)); continue; } }
+    { char* en = nullptr; x.run_s = strtod(rs.c_str(), &en); if (en == rs.c_str() || *en || !(std::isfinite(x.run_s) && x.run_s > 0)) { bad("dance " + x.name + ": run_s must be a finite positive number of seconds" + at(d)); continue; } }
     for (const std::string* p : {&x.onnx, &x.params, &x.motion}) if (!valid_asset_path(*p)) { bad("dance " + x.name + ": path '" + *p + "' must be a relative path under assets/ (no '..')" + at(d)); break; }
     if (!c.err.empty()) continue;
     if (const Yaml* sh = d.get("sha256")) {   // optional explicit override; normally the hashes come from assets/manifest.sha256 (Config::load)
@@ -204,7 +204,7 @@ Config Config::parse(const std::string& text, const std::string& label) {
   // ---- cross-field checks that need the runtime section
   double max_run = 12.0;
   if (c.runtime.has("max_run_s")) max_run = c.runtime.num("max_run_s", 12.0);
-  for (auto& d : c.dances) if (d.run_s > max_run + 1e-9) bad("dance " + d.name + ": run_s " + std::to_string(d.run_s) + " > runtime.max_run_s " + std::to_string(max_run) + " (raise runtime.max_run_s, ceiling 60)");
+  for (auto& d : c.dances) if (d.run_s > max_run + 1e-9) bad("dance " + d.name + ": run_s " + std::to_string(d.run_s) + " > runtime.max_run_s " + std::to_string(max_run) + " (raise runtime.max_run_s to cover the configured dance windows)");
   return c;
 }
 

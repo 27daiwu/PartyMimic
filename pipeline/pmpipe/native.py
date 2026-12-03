@@ -130,7 +130,7 @@ def unpad(z: dict) -> dict:
 # ----------------------------------------------------------------------------------------------------------------------------- import
 def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = False, log=None, allow_long: bool = False) -> dict:
     """Adopt the native NPZ(s) of `spec` as the dance's motion files + kinematic QA. Idempotent: unchanged inputs (sha256) are not touched again.
-    allow_long only permits a >60 s, otherwise-valid reference to continue to training; the FAIL QA verdict and deployment refusal remain."""
+    allow_long only permits a >60 s, otherwise-valid reference to continue to training; the FAIL QA verdict and experimental grade remain.  V2.9 deployment needs separate duration configuration/admission."""
     from .prepare import make_padded, qa, long_training_override
     log = log or Logger(dance.dir / "logs" / "prepare.log")
     sel = discover(spec, dance.name, use)
@@ -165,7 +165,7 @@ def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = Fals
         if allow_long:
             current_qa = read_json(dance.metrics / "qa_kinematic.json", {})
             if long_training_override(current_qa, True):
-                current_qa["training_override"] = "duration_only: training only; frozen AV packaging still refused above 60 s"
+                current_qa["training_override"] = "duration_only: training only; V2.9 deployment requires separate duration config and admission"
                 write_json(dance.metrics / "qa_kinematic.json", current_qa)
                 prev = dict(prev, long_reference=True, training_override=current_qa["training_override"])
                 write_json(dance.metrics / "prepare.json", prev)
@@ -191,7 +191,7 @@ def import_native(dance: Dance, spec: str, use: str = "auto", force: bool = Fals
                         padded_twin_adopted=not problems, padded_problems=problems)
     long_override = long_training_override(rep, allow_long)
     if long_override:
-        rep["training_override"] = "duration_only: training only; frozen AV packaging still refused above 60 s"
+        rep["training_override"] = "duration_only: training only; V2.9 deployment requires separate duration config and admission"
     write_json(dance.metrics / "qa_kinematic.json", rep)
     meta = dict(time=now(), origin="native", source=str(npz or padded), variant=sel["variant"], source_sha256=sha_src, input_npz_sha256=sha_in, input_padded_sha256=sha_pad_in,
                 trim="native", trimmed=trimmed, npz=str(dance.npz), padded=str(dance.padded_npz), npz_sha256=sha_src, padded_sha256=sha256(dance.padded_npz),

@@ -1241,7 +1241,7 @@ int Service::run() {
   if (!site_.err.empty()) logf("CONFIG ERROR in config.yaml: %s  (every runner will REFUSE until it is fixed)", site_.err.c_str());
   for (auto& w : site_.warnings) logf("WARNING: %s", w.c_str());
   if (run_s_ > LEGACY_MAX_RUN_S + 1e-9 || authority_ > LEGACY_MAX_AUTHORITY + 1e-9)
-    logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f); allowed only if config.yaml runtime max_run_s=%.2f / max_authority=%.2f permit it (compile-time limits %.0f s / %.1f)", run_s_, authority_, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site_.max_run_s, site_.max_authority, ABS_MAX_RUN_S, ABS_MAX_AUTHORITY);
+    logf("WARNING: run_s=%.2f / authority=%.2f EXCEED the legacy real-robot caps (%.1f s / %.1f); allowed only if config.yaml runtime max_run_s=%.2f / max_authority=%.2f permit it (duration-based timeout)", run_s_, authority_, LEGACY_MAX_RUN_S, LEGACY_MAX_AUTHORITY, site_.max_run_s, site_.max_authority);
   if (!armed_) logf("CHECK MODE (not armed): F1+F3 runs the read-only load + checks and reports READY/BLOCKED (control is never taken); L1+A does nothing.");
 
   chord_prep_.reset(new ChordDetector(P_.cfg.prepare_keys));

@@ -47,6 +47,7 @@ struct RunTimeline {
   double margin_s = 0;          // failsafe_s - planned_total_s
   bool covers_whole_dance = false;   // running: the window reaches the last frame (nothing cut)
   bool last_frame_held = false;      // the last frame is held for end_hold_s after the window
+  bool arithmetic_ok = false;        // V2.9: finite, positive, and all frame/tick conversions fit int; otherwise the runner refuses before control
 };
 RunTimeline plan_timeline(const Motion& motion, bool running, double run_s, double lead_in_s, double end_hold_s, double dt = 0.02);
 

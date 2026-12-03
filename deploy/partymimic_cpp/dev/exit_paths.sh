@@ -353,7 +353,7 @@ scn_arm_fail() {
   stop_env
 }
 scn_caps() {
-  echo "== S20 caps (P4 defaults max_run_s 12 / max_authority 1.0), compile-time limits (60 s / 1.0), partial-authority refusal, ramp/end-hold plumbing, legacy values flagged"
+  echo "== S20 config-driven duration caps (max_run_s), authority, partial-authority refusal, ramp/end-hold plumbing, finite/int-safe timeline guards"
   start_env caps -- --run-s 2.0 --authority-max 1.0 --ref-mode paused
   trig 0.5
   check "READY with run_s 2.0 / authority 1.0 (sim)" 'waitfor "$LG/service.log" "READY: model loaded" 30'
@@ -370,12 +370,14 @@ scn_caps() {
   check "sustained partial authority 0.3 REFUSED (unstable regime) unless --allow-partial-authority" '[ $rc -eq 2 ] && echo "$out" | grep -q "partial-authority regime"'
   out=$("$EXE" runner --iface nonexistent_pm0 --run-s 1.0 --authority-max 1.0 --ramp-s 3 2>&1); rc=$?
   check "ramp_s 3 > 2 s refused" '[ $rc -eq 2 ] && echo "$out" | grep -q "ramp-s"'
-  out=$("$EXE" runner --iface lo --sim --run-s 61 --authority-max 1.0 2>&1); rc=$?
-  check "above the compile-time limit (60 s) refused even in --sim" '[ $rc -eq 2 ] && echo "$out" | grep -q "compile-time limits (60 s"'
+  out=$("$EXE" runner --iface lo --sim --run-s nan --authority-max 1.0 2>&1); rc=$?
+  check "NaN duration refused before control (finite duration required)" '[ $rc -eq 2 ] && echo "$out" | grep -q "run_s must be finite"'
+  out=$("$EXE" runner --iface lo --sim --run-s 1e300 --authority-max 1.0 2>&1); rc=$?
+  check "huge finite duration refused by frame/tick representability guard (no int overflow)" '[ $rc -eq 2 ] && echo "$out" | grep -q "out-of-range frame/tick"'
   out=$("$EXE" runner --iface nonexistent_pm0 --run-s 61 --authority-max 1.0 2>&1); rc=$?
-  check "real run_s 61: refused by the site cap (default 12) AND above the 60 s compile-time ceiling, with (rc 2)" '[ $rc -eq 2 ] && echo "$out" | grep -q "not in (0, max_run_s=12"'
+  check "real run_s 61 > configured cap 12 is still refused (no implicit long timeout)" '[ $rc -eq 2 ] && echo "$out" | grep -q "not in (0, max_run_s=12"'
   out=$("$EXE" runner --iface nonexistent_pm0 --run-s 20 --authority-max 1.0 --ref-mode running 2>&1); rc=$?
-  check "real run_s 20 <= 60 but > site max_run_s 12 (default site.conf) refused: the compile-time ceiling does not grant it" '[ $rc -eq 2 ] && echo "$out" | grep -q "not in (0, max_run_s=12"'
+  check "real run_s 20 > configured cap 12 refused: duration must be configured explicitly" '[ $rc -eq 2 ] && echo "$out" | grep -q "not in (0, max_run_s=12"'
   unset PM_LOGS
 }
 
@@ -723,7 +725,9 @@ scn_timeline() {
   echo "== S37 (V1.5.1) full-clip timeline on the loopback robot: lead-in frozen first frame + the WHOLE clip + last frame held; nothing cut by the runner fail-safe (TL_RUN_S / PM_ROOT_OVERRIDE select another package)"
   RS="${TL_RUN_S:-7.1}"
   start_env timeline -- --run-s "$RS" --ref-mode running
-  trig; waitfor "$LG/service.log" "READY: model loaded" 30
+  press $KEY_PREP ${1:-0.5}
+  if [ -n "${TL_TRIGGER_BITS:-}" ]; then press "$TL_TRIGGER_BITS" 0.5; else press $KEY_GO 0.5; fi   # default first dance; V2.9 may select R1+A for diy_full
+  waitfor "$LG/service.log" "READY: model loaded" 30
   check "run finished COMPLETED (window $RS s)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" $(( ${TL_WAIT:-90} ))'
   sleep 3.5; R=$(latest_report); R=${R%/}
   LI=$(jq -r .lead_in_frames "$R/manifest.json"); MF=$(jq -r .motion_frames "$R/manifest.json"); PL=$(jq -r .planned_total_s "$R/manifest.json"); FS=$(jq -r .failsafe_s "$R/manifest.json")
@@ -736,7 +740,7 @@ scn_timeline() {
   check "last frame held ~0.5 s (end_hold_s) before the hand-back: 25 +- 2 ticks at 50 Hz" '[ "$HOLDN" -ge 23 ] && [ "$HOLDN" -le 28 ]'
   check "first frame frozen for the lead-in (>= $LI ticks on frame 0/1)" '[ "$FIRSTN" -ge $((LI - 1)) ]'
   check "total control ticks match the plan (planned $PL s +- 0.3 s) and stay below the fail-safe $FS s" 'awk -v t=$TICKS -v p=$PL -v f=$FS "BEGIN{d=t*0.02; exit !(d > p-0.3 && d < p+0.3 && d < f)}"'
-  check "manifest records covers_whole_dance (running full window) and the runner logged the timeline line" '[ "$(jq -r .covers_whole_dance "$R/manifest.json")" = true ] && grep -q "timeline: lead-in" "$R/console.log" || grep -q "timeline: lead-in" "$LG/standby.out"'
+  check "manifest records covers_whole_dance (running full window) and the runner logged the timeline line" '[ "$(jq -r .covers_whole_dance "$R/manifest.json")" = true ] && (grep -q "timeline: lead-in" "$R/console.log" || grep -q "timeline: lead-in" "$LG/standby.out")'
   stop_env
 }
 # ---------------------------------------------------------------- V1.6 announce_wait: the robot is taken over only after "开始舞蹈，请保持安全距离" finished + announce_wait_s, and the wait can be cancelled
@@ -892,8 +896,8 @@ scn_term_wait() {
 #      Use PM_ROOT_OVERRIDE=<DIY package root> (the DIY dance, 45.5 s): the default package only has the generic clip.
 # ---- V2.3 config scenario helpers: a private copy of the package tree (symlinks except config.yaml), so that config.yaml / assets can be changed freely
 cfg_case() {   # cfg_case <name> -> directory with config.yaml (copy) and assets/ (symlinked per dance dir)
-  local d=/tmp/pm_cfg_$1; rm -rf "$d"; mkdir -p "$d/assets"; for f in "$HERE"/*; do case "$(basename "$f")" in config.yaml|assets|build|logs) ;; *) ln -s "$f" "$d/$(basename "$f")";; esac; done
-  cp "$HERE/config.yaml" "$d/config.yaml"; for a in "$HERE"/assets/*; do ln -s "$a" "$d/assets/$(basename "$a")"; done; rm -f "$d/assets/manifest.sha256"; cp "$HERE/assets/manifest.sha256" "$d/assets/manifest.sha256"; mkdir -p "$d/audio"; echo "$d"   # the model list is COPIED: the binary completes it (new dances) and tests edit it
+  local SRC="${PM_ROOT_OVERRIDE:-$HERE}"; local d=/tmp/pm_cfg_$1; rm -rf "$d"; mkdir -p "$d/assets"; for f in "$SRC"/*; do case "$(basename "$f")" in config.yaml|assets|build|logs) ;; *) ln -s "$f" "$d/$(basename "$f")";; esac; done
+  cp "$SRC/config.yaml" "$d/config.yaml"; for a in "$SRC"/assets/*; do ln -s "$a" "$d/assets/$(basename "$a")"; done; rm -f "$d/assets/manifest.sha256"; cp "$SRC/assets/manifest.sha256" "$d/assets/manifest.sha256"; mkdir -p "$d/audio"; echo "$d"   # the model list is COPIED: the binary completes it (new dances) and tests edit it
 }
 scn_admission_fail() {
   echo "== S47 (V1.8) admission failure (hash / identity / foreign status) never reaches READY, never takes over, and never plays 准备就绪"

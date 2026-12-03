@@ -19,17 +19,16 @@ constexpr const char* GUARDIAN_ALIVE = "/tmp/partymimic_cpp_guardian.alive";
 // V1.8: ONE service and ONE guardian per machine (real target) / per sim universe: flock files in /tmp (NOT in logs/: a replaced logs directory used to make the lock useless, ROOT_CAUSE.md (a)(b))
 inline std::string service_lock_path(bool sim) { return sim ? "/tmp/partymimic_cpp_service_sim.lock" : "/tmp/partymimic_cpp_service.lock"; }
 inline std::string guardian_lock_path(bool sim) { return sim ? "/tmp/partymimic_cpp_guardian_sim.lock" : "/tmp/partymimic_cpp_guardian.lock"; }
-// Real-robot caps. LEGACY_* = the old hard-coded limits = the DEFAULT of the site.conf caps (max_run_s / max_authority). The site.conf caps can be raised, but never
-// above the compile-time ABS_* limits; a run above the legacy values is flagged in the log, ready.json and the admission list.
+// Real-robot caps. LEGACY_* = the old hard-coded limits = the DEFAULT of the site.conf caps (max_run_s / max_authority). V2.9:
+// duration is configuration-driven: every dance has run_s and runtime.max_run_s must cover the longest configured window.  No fixed
+// 60 s compile-time ceiling; non-positive/non-finite durations and run_s > max_run_s remain hard refusals.  All exit/fail-safe
+// timeouts still derive from the selected dance's configured window.  A run above the legacy values is flagged in logs/reports.
 constexpr double LEGACY_MAX_RUN_S = 1.0;
 constexpr double LEGACY_MAX_AUTHORITY = 0.3;
-// ABS_MAX_RUN_S: compile-time ceiling for ONE run window (seconds of dance). It was 12 s (the length of the first SSB test clips); a dance longer than that was cut.
-// 60 s = a generous bound for a single full dance (~55 MB of run log, all timeouts derive from run_s). It is a CEILING only: the DEFAULT of site.conf max_run_s stays 12 s,
-// a longer window needs an explicit site.conf max_run_s (<= ABS_MAX_RUN_S) (V1.6.1: no manual authorisation exists any more).
-constexpr double ABS_MAX_RUN_S = 60.0;
 constexpr double ABS_MAX_AUTHORITY = 1.0;
 constexpr double GUARDIAN_MAX_AGE_S = 1.0;
-// V1.6.1: the manual-authorisation gate (validated envelope / --accept-unvalidated / authz.conf) is GONE. The only motion limits left are the numeric caps (site.conf max_run_s / max_authority, compile-time ceilings above).
+// V1.6.1: the manual-authorisation gate (validated envelope / --accept-unvalidated / authz.conf) is GONE. The remaining limits are
+// config.yaml runtime.max_run_s (duration-derived), runtime.max_authority and the fixed authority ceiling above.
 constexpr int SIM_DOMAIN = 77;                // --sim: loopback test robot only
 
 // The model files of the dance this process works with (config.yaml `dances[]`, selected with --dance; default = the first dance).
@@ -72,7 +71,7 @@ struct Site {
   std::vector<int> entry_allowed{500, 505, 801};
   GuardConfig guard;          // site.conf overrides (ranges enforced by validate())
   ExitConfig exit;
-  double max_run_s = LEGACY_MAX_RUN_S, max_authority = LEGACY_MAX_AUTHORITY;  // caps for run_s / authority (<= ABS_*)
+  double max_run_s = LEGACY_MAX_RUN_S, max_authority = LEGACY_MAX_AUTHORITY;  // finite positive caps; every selected run_s must be <= max_run_s
   double watchdog_s = 0.10, max_entry_tilt_rad = 0.5, quiescent_dq = 0.5, min_state_hz = 30.0;
   std::string err;                  // non-empty = site.conf rejected (runner refuses, service logs)
   std::vector<std::string> warnings;  // unknown keys etc.

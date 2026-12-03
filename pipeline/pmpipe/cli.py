@@ -1166,7 +1166,7 @@ def build_parser():
         s.set_defaults(fn=fn)
         return s
     s = add("prepare", cmd_prepare, "pkl -> 50Hz npz/csv + QA + padded 训练片段")
-    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）；V2.1：也可给原生 .npz 或 Video2Robot 项目目录（不再重采样/裁剪/padding）"); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="原生输入：auto=有裁剪版用裁剪版"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true"); s.add_argument("--allow-qa-fail", action="store_true", help="仅允许其它硬 QA 全过、仅时长 >60 s 的实验训练输入；QA FAIL 与部署拒绝仍保留")
+    s.add_argument("--source", default=None, help="换用其它源文件（默认 <舞蹈>/robot_motion.pkl）；V2.1：也可给原生 .npz 或 Video2Robot 项目目录（不再重采样/裁剪/padding）"); s.add_argument("--use", choices=["auto", "raw", "crop"], default="auto", help="原生输入：auto=有裁剪版用裁剪版"); s.add_argument("--trim", default="auto", help="auto | 0 | N: 丢弃首部 N 帧(跟踪器初始化毛刺)"); s.add_argument("--force", action="store_true"); s.add_argument("--allow-qa-fail", action="store_true", help="仅允许其它硬 QA 全过、仅时长 >60 s 的实验训练输入；QA FAIL 与实验等级保留，部署由 V2.9 时长配置和准入独立校验")
     s = add("preview", cmd_preview, "动作 QA 摘要 + 预览图（--video 额外渲染 mp4）"); s.add_argument("--video", action="store_true")
 
     def train_opts(s, train=True):
@@ -1174,7 +1174,7 @@ def build_parser():
         s.add_argument("--gpu", default="auto"); s.add_argument("--num-envs", type=int, default=None)
         s.add_argument("--foreground", action="store_true", help="前台运行(不用 tmux)"); s.add_argument("--no-eval", action="store_true"); s.add_argument("--no-tb", action="store_true"); s.add_argument("--tb-port", type=int, default=None)
         s.add_argument("--allow-concurrent", action="store_true", help="允许与已有训练共用同一块忙碌的 GPU")
-        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 的动作用于实验训练；记录到 manifest，打包仍受独立准入与 60 s 模板上限约束")
+        s.add_argument("--allow-qa-fail", action="store_true", help="显式允许 QA FAIL 的动作用于实验训练；记录 manifest，部署由 V2.9 时长配置和独立准入校验")
     s = add("train", cmd_train, "启动训练（tmux + 监督器自动续训 + 评估守护 + TensorBoard）；已在跑的同配方任务会被接管而不是重复启动")
     train_opts(s); s.add_argument("--train-cfg", default="robust_d_v1"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None); s.add_argument("--smoke", action="store_true")
     s = add("resume", cmd_resume, "断点续训 / 增加总轮次（--iters）"); train_opts(s)

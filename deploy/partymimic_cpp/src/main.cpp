@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <climits>
+#include <cmath>
 #include <sys/utsname.h>
 
 #include "pm/identity.hpp"
@@ -194,7 +195,7 @@ Site Site::from_config(const Config& cfg) {
   std::string er;
   if (!validate(s.guard, er)) bad("config.yaml runtime: " + er);
   if (!validate(s.exit, er)) bad("config.yaml runtime: " + er);
-  if (!(s.max_run_s > 0 && s.max_run_s <= ABS_MAX_RUN_S)) bad("config.yaml runtime: max_run_s must be in (0, " + std::to_string(ABS_MAX_RUN_S) + "]");
+  if (!(std::isfinite(s.max_run_s) && s.max_run_s > 0)) bad("config.yaml runtime: max_run_s must be finite and > 0; set it to the longest configured dance window");
   if (!(s.ramp_s >= 0 && s.ramp_s <= 2.0)) bad("config.yaml runtime: ramp_s must be in [0, 2] s");
   if (!(s.end_hold_s >= 0 && s.end_hold_s <= 5.0)) bad("config.yaml runtime: end_hold_s must be in [0, 5] s");
   if (!(s.max_authority > 0 && s.max_authority <= ABS_MAX_AUTHORITY)) bad("config.yaml runtime: max_authority must be in (0, " + std::to_string(ABS_MAX_AUTHORITY) + "]");

@@ -36,8 +36,8 @@ def make_padded(src: str, dst: str, n: int = PAD):
 def long_training_override(report: dict, allow_long: bool = False) -> bool:
     """True only for an explicitly requested >60 s training reference whose sole QA failure is duration.
 
-    The QA verdict remains FAIL and packaging still enforces the frozen 60 s template ceiling.  This is a
-    training-only admission, never a claim that the long sequence is inside the validated deployment envelope.
+    The QA verdict remains FAIL for the old validated training envelope.  Deployment is a separate decision:
+    V2.9 can configure duration-derived timeouts, but the run still needs admission and experimental review.
     """
     checks = report.get("checks") or {}
     return bool(allow_long and report.get("verdict") == "FAIL" and float((report.get("clip") or {}).get("duration_s", 0)) > 60.0
@@ -78,7 +78,7 @@ def qa(dance: Dance, src, src_sha: str, trimmed: int, glitch_ev: list) -> dict:
     if over > 1.0:
         warns.append(f"joint velocity reaches {over:.2f}x the hardware limit (feasibility risk)")
     if T / fps > 12.0:
-        warns.append(f"dance is {T / fps:.1f}s > 12 s (default site.conf max_run_s): `pm package` writes an explicit per-package max_run_s override (recorded in ADMISSION.json run_caps); dances > 60 s (compile-time ABS_MAX_RUN_S) are refused. Long dances are outside the validated envelope")
+        warns.append(f"dance is {T / fps:.1f}s > 12 s (default max_run_s): V2.9 packaging writes a duration-derived timeout (ADMISSION.json run_caps); >60 s remains outside the old validated training envelope and requires experimental review")
     if root_lin.max() > 5.0:
         warns.append(f"root linear speed up to {root_lin.max():.1f} m/s")
     if flips:
@@ -100,7 +100,7 @@ def qa(dance: Dance, src, src_sha: str, trimmed: int, glitch_ev: list) -> dict:
 def prepare(dance: Dance, source: str | None = None, trim: str = "auto", force: bool = False, log=None, use: str = "auto", allow_long: bool = False) -> dict:
     """Adopt the native NPZ of `dance` (see native.import_native). `source` = .npz file / Video2Robot project dir; default = <dataset root>/<dance>/partymimic, or the
     already imported files of the dance (re-import only with --force). `trim` is accepted for CLI compatibility and ignored (Video2Robot already trims).
-    allow_long is a training-only override for a >60 s reference with no other QA failure; it never relaxes packaging."""
+    allow_long is a training-only override for a >60 s reference with no other QA failure; deployment needs separate V2.9 duration configuration and admission."""
     log = log or Logger(dance.dir / "logs" / "prepare.log")
     from .native import import_native
     if source:
