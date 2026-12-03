@@ -412,6 +412,17 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
   - 每窗口 L-BFGS（float64 可微 G1）：支撑脚钉住、摆动腿目标、骨盆高度 / 倾角目标、根 XY 先验、平滑、关节限位 / 0.9× 限速（不比源差）、足底不穿地、自碰撞（硬下限 10 mm；同选 `selfcol` 时用其 30 mm 自适应目标）；窗口边界修正为 0。硬不变量：`dynfeas_tilt_cap`、`dynfeas_no_jump_left`（ground：输出中不得残留 ≥12 帧的腾空段）；`root_orientation_unchanged` / `contact_timing_unchanged` / `flight_airborne_preserved` 对本步骤为信息项（不再阻断）。
 - **闭环筛选（已有策略、失败片段、配对同种子；`research/v211/`，不入库）**：KUN 片段 [900,1100)——原参考下 6k 轮专属策略与通才策略存活 0.00（到达 0.395 = 帧 979）；ground 参考下专属策略 **1.00（鲁棒 0.96）**、通才 **1.00**；lowjump vz1.0 1.00 / 1.00，vz1.3 0.00 / 0.06。TYT 片段 [50,180)——原参考 0.00 / 0.00；ground（yaw 4、swing 0.3、tilt 25）通才 **0.94（鲁棒 0.60）**，但原参考训练的 6k 轮专属策略仍 0.06（它已学会"尽力跳"，不会改跟低跳参考）；lowjump 全部 0.00。据此启动配对对照训练（robust_d_v1、seed 0、6000 轮、`--no-gate`，tmux 队列，n=1）：**TYT 与 KUN 的 dynfeas 臂从第 1000 轮起 nominal / 鲁棒存活均为 1.00**，而所有原始参考对照臂到 6000 轮仍为 0.00（到达 0.529 / 0.597，即继承的失败帧）；对修改后参考的全段 MPJPE 40.8 mm（TYT，yaw 6）/ 45.2 mm（KUN），与原参考策略阵亡前的存活段误差（41.7 / 50.2 mm）相当；足底穿透高 3–5 mm，力矩饱和 0。**代价是明确的**：dynfeas 训练的策略不再能跟原始参考（TYT 到达 0.511）——舞蹈从此是"落地版"，原重定向的旋风脚 / 抱膝跳本身对 G1 仍不可达。用其训练的 run 一律按实验包分级；未进入默认流水线。
 
+#### V2.11 关节映射异常检测与修复：`mapcheck`（EXPERIMENTAL，默认关闭）
+```bash
+./pm postprocess kun_v2 --profile refined            # feasible + mapcheck（自碰撞 30 mm 自适应 + 关节映射修复）
+./pm postprocess kun_v2 --profile refined_dyn        # dynfeas（ground）+ mapcheck
+./pm postprocess tyt --pp-steps mapcheck --pp-map-detect-only   # 只检测 / 报告，不改动作
+./pm run kun_v2 --postprocess refined_dyn             # 先修映射与腾空再训练（实验 run）
+```
+- **检测（无人工标注）**。模型内检查（所有片段）：肘反折（G1 肘零位为前臂朝前，>95° 即前臂指向后下方）、手臂关节贴限位（≤2° 且 ≥3 帧）、单帧跳变（>45°）。源一致性检查（npz 的 `source` 同目录有 `smplx_track_1.npz` 且 `PM_SMPLX_MODELS` 下有 SMPL-X 身体模型时）：用 SMPL-X 前向运动学把真人关节放进机器人骨盆系（按肩宽缩放，时间偏移按起跳/下蹲的踝高相关自动对齐，只允许"裁掉开头"的偏移），与机器人 FK 比较——左右手跟随关系（左右映射错误）、肢体方向一致性（前后坐标失真 / 足尖朝后）、上臂/前臂方向余弦 <0.6 或手位超距 >25 cm 的窗口。
+- **修复**：手臂窗口做两点 IK（肩 pitch/roll/yaw + 肘 + 腕，朝真人的缩放肘/腕位置，加上臂/前臂方向项；窗口边界修正为 0；限位 / 平滑 / 自碰撞下限保持）；肘反折平滑压缩到 ≤90°；左右互换为结构性修复（交换左右臂关节列）；前后失真只报告。窗口外逐位不变。**所有 profile 的报告新增"综合复检"表**：自碰撞、关节映射、关节限位、速度/加加速度、单帧跳变、脚滑、悬浮/穿透、重心失衡（ZMP）、根节点异常、非物理腾空、落地冲击（触地时 CoM 竖直速度）、奇异构型（支撑膝伸直）各类缺陷前 → 后。
+- 实测（`research/v211/`，不入库）：KUN 第二版裁剪——重定向与真人整体一致（手腕位置相关 0.95–0.99，无左右/前后错误），肘反折 6 帧、右肩 roll 贴限位 62 帧、上臂方向不一致 51 帧 → 修复后反折 0、上臂不一致 9 帧、窗口 11 → 1；TYT / tym_1 干净（无需修复）；shuo_ai_ni_full 前 156 s 上臂方向不一致约 20 % 帧、肩贴限位 656 帧（该片段的重定向手臂质量最差）。**对闭环的作用未单独验证**（KUN/TYT 的存活收益来自 dynfeas）。
+
 ## Pipeline 细节（`./pm`，V2.0 起）
 
 ### 命令

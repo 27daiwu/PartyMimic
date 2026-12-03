@@ -78,9 +78,9 @@ def run_selfcol(M: dict, A0: dict, fps: float, log=print, params=None):
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- pipeline
-def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
+def process(M0: dict, plan: Plan, params: str | None = None, log=print, src_path=None) -> dict:
     """M0: refprep.common.load / contact_refine.geometry.load_motion result.  Returns dict(root_p, q, steps=info, A0, wins0)."""
-    names = M0["joint_names"]; lo, hi = joint_limits(); vlim = load_vel_lim(params); fps = M0["fps"]; S = set(plan.steps); info = {}
+    names = M0["joint_names"]; lo, hi = joint_limits(); vlim = load_vel_lim(params); fps = M0["fps"]; S = set(plan.steps); info = {}; M0 = dict(M0, path=src_path or M0.get("path"))
     p = Params(); A0 = CT.analyze(M0, p); wins0 = CT.windows(A0, p)
     info["contact"] = CT.summary(A0, wins0, fps) if "contact" in S else dict(note="identification still runs internally to protect airborne windows", windows=wins0)
     if wins0:
@@ -90,6 +90,16 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print) -> dict:
     if "smooth" in S:
         q, i = smooth_spikes(M["q"], fps, plan); M = with_joints(M, q=q); info["smooth"] = i
         log(f"[postprocess] smooth: {i['joints_touched']} joints with spikes, max change {i['max_change_rad']:.3f} rad")
+    if "mapcheck" in S:
+        from . import mapcheck as MC
+        mp = MC.MapParams(repair=plan.map_repair, dir_cos_min=plan.map_dir_cos)
+        det = MC.detect(M, M0.get("path"), mp, log=log)
+        info["mapcheck"] = {k: v for k, v in det.items() if not k.startswith("_") and k != "masks"}
+        if plan.map_repair and (det["flags"].get("elbow_backfold") or det["windows"]):
+            Rm = MC.repair(M, det, mp, log=log); M = with_joints(M, q=Rm["q"]); info["mapcheck"]["repair"] = Rm["info"]; touched = touched or True
+            log(f"[postprocess] mapcheck: repaired {len(Rm['info']['windows'])} arm window(s), backfold frames {Rm['info']['backfold'].get('changed_frames', 0)}, changed frames {Rm['info']['changed_frames']}")
+        else:
+            log("[postprocess] mapcheck: nothing to repair" if plan.map_repair else "[postprocess] mapcheck: detection only")
     if "velocity" in S:
         q, i = VE.limit(M["q"], fps, vlim, plan.vel_ratio, names); M = with_joints(M, q=q); info["velocity"] = i
         log(f"[postprocess] velocity: frames over {plan.vel_ratio}x limit {i['frames_over_before']} -> {i['frames_over_after']} (new {i['new_exceed_frames']}), max change {i['max_change_rad']:.3f} rad")

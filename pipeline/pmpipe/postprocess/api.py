@@ -78,7 +78,7 @@ def run(src, name: str, plan: C.Plan, results_root: Path | None = None, force=Fa
     M0 = Gm.load_motion(src)
     if set(plan.steps) <= {"contact"}:
         return analysis_only(src, name, plan, M0, od, sha0, labels, log)
-    R = ST.process(M0, plan, params=params, log=log)
+    R = ST.process(M0, plan, params=params, log=log, src_path=str(src))
     if rootdyn is not None:
         R["steps"] = dict(rootdyn=rootdyn, **R["steps"])
     info = dict(version=C.VERSION, time=time.strftime("%F %T"), plan=plan.as_dict(), experimental=plan.status != "validated", source=str(src_orig), source_sha256=sha0, steps=R["steps"],
@@ -169,6 +169,8 @@ def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
         q = doc["qa_gate"]; L += [f"## contact_refine 冻结 QA 门（`slip` 步骤，对该舞蹈的原版 contact_refine 判决）：**{q['verdict']}**（{q['n_pass']}/{q['n_gates']}）", "未通过：" + (", ".join(q["failed"]) or "无") + f"；实际组合输出按同一门判：{q.get('combined_output_verdict')}（未过 {q.get('combined_output_failed')}，仅供参考：速度/踝步骤改上肢必然触发 upper_body_delta）", ""]
     L += ["## 不变量（硬断言）", "", "| 检查 | 结果 | 细节 |", "|---|---|---|"] + [f"| {i['name']} | {'PASS' if i['passed'] else '**FAIL**'} | {i['detail']} |" for i in doc["invariants"]]
     L += ["", "## 前后对比（量化）", "", CMP.markdown_table(doc["rows"]), ""]
+    if doc.get("defects"):
+        L += ["## 综合复检（V2.11：每类缺陷 前 → 后）", "", "| 缺陷 | 处理前 | 处理后 | 对应步骤 |", "|---|---|---|---|"] + [f"| {r['defect']} | {r['before']} | {r['after']} | {r['step']} |" for r in doc["defects"]["rows"]] + [""]
     cs = doc["contact_summary"]
     L += ["## 接触相位（原始 → 处理后，各自用自己的地面标定识别）", "",
           f"- 支撑占比 L/R：{cs['before']['support_frac'][0]:.2f}/{cs['before']['support_frac'][1]:.2f} → {cs['after']['support_frac'][0]:.2f}/{cs['after']['support_frac'][1]:.2f}；摆动占比 {cs['before']['swing_frac'][0]:.2f}/{cs['before']['swing_frac'][1]:.2f} → {cs['after']['swing_frac'][0]:.2f}/{cs['after']['swing_frac'][1]:.2f}；"
@@ -187,6 +189,11 @@ def write_markdown(od: Path, doc: dict, png: Path | None) -> Path:
             L.append(f"- balance：ZMP 出支撑多边形 >5 cm 的支撑帧 {v['zmp_before']['frac_out_5cm'] * 100:.1f} → {v['zmp_after']['frac_out_5cm'] * 100:.1f} %，p95 {v['zmp_before']['p95_cm']:.1f} → {v['zmp_after']['p95_cm']:.1f} cm，根水平平移 ≤ {v['root_shift_max_mm']:.0f} mm（cart-table 模型，忽略角动量）")
         elif k == "rootdyn":
             L.append(f"- rootdyn：{len(v['actions'])} 处修复 " + "；".join(f"{x['action']} {x.get('frames', x.get('keep'))}" for x in v["actions"][:12]) + (f"；**裁剪** 保留原始帧 {v['crop']}（原 {v['original_frames']} 帧）" if v.get("crop") else "；帧数不变"))
+        elif k == "mapcheck":
+            fl = v.get("flags", {}); m_ = v.get("metrics", {}); rp_ = v.get("repair", {})
+            L.append(f"- mapcheck：标志 {', '.join(k2 for k2, on in fl.items() if on is True) or '无'}；肘反折 {m_.get('elbow_backfold_frames', 0)} 帧、贴限位 {m_.get('joint_at_limit_frames', 0)} 帧 {m_.get('joints_near_limit', [])}、单帧跳变 {m_.get('temporal_jump_frames', 0)} 帧"
+                     + (f"；SMPL-X 源一致：时间偏移 {m_.get('time_offset_s', 0):+.2f} s（相关 {m_.get('offset_corr', 0):.2f}），上臂/前臂方向不一致 {m_.get('upper_arm_mismatch_frames', 0)}/{m_.get('forearm_mismatch_frames', 0)} 帧，手位超距 {m_.get('reach_excess_frames', 0)} 帧，手腕 RMS {m_.get('wrist_rms_m', 0) * 1000:.0f} mm，肢体方向平均一致性 {np.mean(list(m_.get('direction_agreement', {0: 0}).values())) if m_.get('direction_agreement') else 0:.2f}" if m_.get("source_available") else "；无 SMPL-X 源（仅模型内检查）")
+                     + (f"；修复：{len(rp_.get('windows', []))} 个手臂 IK 窗口，反折压缩 {rp_.get('backfold', {}).get('changed_frames', 0)} 帧，改动 {rp_.get('changed_frames', 0)} 帧" if rp_ else "；未修复（只检测）"))
         elif k.startswith("selfcol"):
             L.append(f"- {k}：{v['n_windows']} 个窗口，最小间距 {v['before']['min_dist_mm']:.1f} → {v['after']['min_dist_mm']:.1f} mm，自碰撞帧 {v['before']['collision_frac'] * 100:.2f} → {v['after']['collision_frac'] * 100:.2f} %，"
                      f"最大关节改动 {np.degrees(v['max_change_rad']):.1f}°，改动帧 {v['changed_frames']}，腿部{'有' if v['legs_changed'] else '未'}改动（根轨迹不变）")

@@ -182,8 +182,70 @@ def build(src, out, out_padded, R: dict, plan, sha_before, sha_after, params=Non
         verdict["combined_output_verdict"] = QA.evaluate(cm, dict(note="same gates on the actual combined output (informational)"))["verdict"]; verdict["combined_output_failed"] = QA.evaluate(cm)["failed"]
     rows = table(mb, ma, cm, ag, air, rh) + selfcol_rows(sc)
     ph0, ph1 = CT.phase_array(A0, wins0), CT.phase_array(A1c, wins1c)
+    defects = defect_summary(src, out, M0, M1, A0, A1c, sc, mb, ma, R, plan, log)   # V2.11: comprehensive re-check of every defect class, before -> after
     return dict(ref_before=mb, ref_after=ma, contact_refine_metrics=cm, agreement=ag, airborne=air, rhythm=rh, invariants=inv, qa_gate=verdict, rows=rows, self_collision=sc, windows_before=wins0, windows_after=wins1c,
-                contact_summary=dict(before=CT.summary(A0, wins0, M0["fps"]), after=CT.summary(A1c, wins1c, M1["fps"])), _arrays=dict(A0=A0, A1=A1, A1c=A1c, A1z=A1z, series=series, ph0=ph0, ph1=ph1, M0=M0, M1=M1))
+                contact_summary=dict(before=CT.summary(A0, wins0, M0["fps"]), after=CT.summary(A1c, wins1c, M1["fps"])), defects=defects, _arrays=dict(A0=A0, A1=A1, A1c=A1c, A1z=A1z, series=series, ph0=ph0, ph1=ph1, M0=M0, M1=M1))
+
+
+def _landing_impact(root_p, root_q, q, stance, fps):
+    """max |CoM vertical speed| within +-3 frames of a touch-down (first stance frame after >= 3 airborne / swing frames): m/s (a cheap landing-impact proxy)."""
+    from scipy.signal import savgol_filter
+    import torch
+    from ..motionproc.recon import G1Torch, quat_wxyz_to_mat
+    g = G1Torch()
+    with torch.no_grad():
+        x, R = g.fk(torch.as_tensor(np.asarray(root_p, float)), quat_wxyz_to_mat(torch.as_tensor(np.asarray(root_q, float))), torch.as_tensor(np.asarray(q, float))); c, _ = g.com(x, R)
+    c = np.asarray(c); vz = savgol_filter(c[:, 2], 9, 3, deriv=1, delta=1.0 / fps) if len(c) >= 9 else np.gradient(c[:, 2], 1.0 / fps)
+    st = np.asarray(stance).any(1); d = np.diff(np.r_[False, st, False].astype(int)); td = np.where(d == 1)[0]
+    vals = [np.abs(vz[max(0, t - 3):t + 4]).max() for t in td if (t > 0 and not st[max(0, t - 3)])]
+    return float(np.max(vals)) if vals else 0.0, len(td)
+
+
+def defect_summary(src, out, M0, M1, A0, A1, sc, mb, ma, R, plan, log=print):
+    """V2.11 comprehensive defect re-check: every defect class with a before -> after value (the post-process steps each target one class; this table shows what moved and what did not).
+    Classes: self-collision, joint limits (incl. mapcheck at-limit), speed / acceleration spikes, foot slip, floating / penetration, CoM balance (ZMP outside the support), root anomalies, non-physical flights,
+    landing impact, singular configurations (straight stance knee)."""
+    from . import dynfeas as DF
+    fps = M0["fps"]; q0, q1 = np.asarray(M0["q"]), np.asarray(M1["q"]); jn = {str(n): i for i, n in enumerate(M0["joint_names"])}; knee = [jn["left_knee_joint"], jn["right_knee_joint"]]
+    st0, st1 = A0["ident"]["stance"], A1["ident"]["stance"]
+    def zmp(M, A):
+        try:
+            from .feasible import support_halfplanes, zmp_outside, FeasParams
+            H, supp, _ = support_halfplanes(M["root_p"], M["root_q"], M["q"], A["g"], A["ident"]["stance"], FeasParams()); _, out_, _ = zmp_outside(M["root_p"], M["root_q"], M["q"], fps, A["g"], H)
+            return float((out_[supp] > 0.05).mean())
+        except Exception as ex:
+            return None
+    def accel(q):
+        a = np.abs(np.diff(q, 2, axis=0)) * fps * fps; return float(np.percentile(a, 99.9))
+    imp0, ntd0 = _landing_impact(M0["root_p"], M0["root_q"], q0, st0, fps); imp1, ntd1 = _landing_impact(M1["root_p"], M1["root_q"], q1, st1, fps)
+    gc0, gc1 = mb["ground_contact"], ma["ground_contact"]; sb, sa = sc["before"], sc["after"]
+    mc0 = (R["steps"].get("mapcheck") or {}); mc1 = None
+    if "mapcheck" in plan.steps and mc0:
+        try:
+            from . import mapcheck as MC
+            d1 = MC.detect(M1, str(src), MC.MapParams(), log=lambda *a: None); mc1 = {k: d1["metrics"].get(k) for k in ("elbow_backfold_frames", "joint_at_limit_frames", "temporal_jump_frames", "upper_arm_mismatch_frames", "forearm_mismatch_frames", "reach_excess_frames")}
+        except Exception:
+            mc1 = None
+    wins0 = R["wins0"]; n_air0 = sum(w["end"] - w["start"] for w in wins0)
+    rows = [
+        dict(defect="自碰撞 self-collision", before=f"{sb['collision_frac'] * 100:.2f} % frames, min {sb['min_dist_mm']:.1f} mm", after=f"{sa['collision_frac'] * 100:.2f} % frames, min {sa['min_dist_mm']:.1f} mm", step="selfcol"),
+        dict(defect="关节限位 joint limits (mapcheck at-limit frames)", before=str(mc0.get("metrics", {}).get("joint_at_limit_frames", "-")) if mc0 else "-", after=str(mc1["joint_at_limit_frames"]) if mc1 else "-", step="mapcheck / velocity / ankle"),
+        dict(defect="速度 speed (max hw ratio) / 加加速度 p99.9", before=f"{mb['velocity']['max_ratio_conservative']:.2f} / {accel(q0):.0f} rad/s²", after=f"{ma['velocity']['max_ratio_conservative']:.2f} / {accel(q1):.0f} rad/s²", step="velocity / smooth / mapcheck"),
+        dict(defect="单帧跳变 temporal jumps (arm joints)", before=str(mc0.get("metrics", {}).get("temporal_jump_frames", "-")) if mc0 else "-", after=str(mc1["temporal_jump_frames"]) if mc1 else "-", step="mapcheck / smooth"),
+        dict(defect="脚滑 foot slip (contact point mean / p95 m/s)", before=f"{gc0['contact_point_slip_mean_mps']:.2f} / {gc0['contact_point_slip_p95_mps']:.2f}", after=f"{gc1['contact_point_slip_mean_mps']:.2f} / {gc1['contact_point_slip_p95_mps']:.2f}", step="slip / root / balance"),
+        dict(defect="足底悬浮 floating (static stance clearance mm) / 穿透 penetration (min clearance mm)", before=f"{gc0['static_stance_clearance_mm']:.1f} / {gc0['min_clearance_mm']:.1f}", after=f"{gc1['static_stance_clearance_mm']:.1f} / {gc1['min_clearance_mm']:.1f}", step="ground / slip"),
+        dict(defect="重心失衡 ZMP outside support > 5 cm (support frames)", before=f"{zmp(M0, A0) * 100:.1f} %" if zmp(M0, A0) is not None else "-", after=f"{zmp(M1, A1) * 100:.1f} %" if zmp(M1, A1) is not None else "-", step="balance / dynfeas"),
+        dict(defect="根节点异常 root anomalies (rootdyn repairs)", before=str(len((R["steps"].get("rootdyn") or {}).get("actions", []))) if R["steps"].get("rootdyn") else "0", after="0", step="rootdyn"),
+        dict(defect="非物理腾空 non-physical flights (airborne frames in the protected windows)", before=str(sum(w.get("airborne_frames", [0, 0])[0] for w in (R["steps"].get("dynfeas") or {}).get("per_window", [])) if R["steps"].get("dynfeas") else n_air0),
+             after=str(sum(w.get("airborne_frames", [0, 0])[1] for w in (R["steps"].get("dynfeas") or {}).get("per_window", [])) if R["steps"].get("dynfeas") else "unchanged"), step="dynfeas / contact"),
+        dict(defect="落地冲击 landing impact (max |CoM vz| at touch-down, m/s; touch-downs)", before=f"{imp0:.2f} ({ntd0})", after=f"{imp1:.2f} ({ntd1})", step="dynfeas"),
+        dict(defect="奇异构型 singular (stance frames with knee < 2 deg)", before=f"{int(((st0.any(1)) & (np.radians(2) > np.abs(q0[:, knee].min(1)))).sum())}", after=f"{int(((st1.any(1)) & (np.radians(2) > np.abs(q1[:, knee].min(1)))).sum())}", step="ankle / slip"),
+    ]
+    if mc0:
+        rows.insert(1, dict(defect="关节映射 joint mapping (elbow backfold / upper-arm mismatch / forearm mismatch / reach excess frames)", before=f"{mc0.get('metrics', {}).get('elbow_backfold_frames', '-')} / {mc0.get('metrics', {}).get('upper_arm_mismatch_frames', '-')} / {mc0.get('metrics', {}).get('forearm_mismatch_frames', '-')} / {mc0.get('metrics', {}).get('reach_excess_frames', '-')}",
+                          after=(f"{mc1['elbow_backfold_frames']} / {mc1['upper_arm_mismatch_frames']} / {mc1['forearm_mismatch_frames']} / {mc1['reach_excess_frames']}" if mc1 else "-"), step="mapcheck"))
+    log("[postprocess] defect re-check: " + "; ".join(f"{r['defect'].split(' ')[0]} {r['before']} -> {r['after']}" for r in rows[:3]))
+    return dict(rows=rows, mapcheck_after=mc1)
 
 
 def table(mb, ma, cm, ag, air, rh) -> list[dict]:

@@ -618,9 +618,11 @@ def cmd_postprocess(a):
         die(f"{src} not found: run `./pm prepare {name}` first (or give an .npz path)")
     try:
         over = dict(root_mode=a.pp_root_mode, tag=a.tag or "", selfcol_clearance_mm=a.pp_selfcol_clearance, selfcol_adaptive=not a.pp_selfcol_fixed)
-        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw")):
+        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw"), ("map_dir_cos", "pp_map_dir_cos")):
             if getattr(a, arg, None) is not None:
                 over[k] = getattr(a, arg)
+        if getattr(a, "pp_map_detect_only", False):
+            over["map_repair"] = False
         plan = PC.resolve(a.profile, a.pp_steps, **over)
     except ValueError as e:
         die(str(e))
@@ -1278,11 +1280,12 @@ def build_parser():
     s.add_argument("--ground", choices=["none", "curve", "static"], default="none", help="地面标定只平移根 Z：curve=ALS 下包络(静立锚定)；static=静立常数")
     s.add_argument("--fix-root", choices=["none", "xy", "xyz", "repair", "pin-ik"], default="none", help="根-落脚一致：xy/xyz=contact_refine 阶段1(只改根)；repair=V1.2；pin-ik=探索性(改腿关节、根锚定原位)")
     s.add_argument("--params", default=None, help="部署 policy_params.txt（读 vel_lim；默认内置表）"); s.add_argument("--src", default=None, help="源 50Hz npz（默认 prepare 产物）"); s.add_argument("--force", action="store_true")
-    s = sub.add_parser("postprocess", help="V2.4/V2.10/V2.11：参考动作后处理（可选，默认不启用；步骤 smooth/velocity/ankle/selfcol/balance/dynfeas/contact/slip/root/ground，profile 见 README；只写新文件 motions/<舞蹈>_pp<tag>{,_padded}/ 与 postprocess/<tag>/，含前后对比报告）")
+    s = sub.add_parser("postprocess", help="V2.4/V2.10/V2.11：参考动作后处理（可选，默认不启用；步骤 smooth/mapcheck/velocity/ankle/selfcol/balance/dynfeas/contact/slip/root/ground，profile 见 README；只写新文件 motions/<舞蹈>_pp<tag>{,_padded}/ 与 postprocess/<tag>/，含前后对比报告）")
     s.set_defaults(fn=cmd_postprocess); s.add_argument("target", help="舞蹈名（读 results/<舞蹈>/motions/<舞蹈>/<舞蹈>.npz）或未 padding 的原生 50Hz .npz 路径"); s.add_argument("--name", default=None, help="npz 路径输入时的舞蹈名（默认=文件名）")
     s.add_argument("--profile", default=None, help=f"profile：{' | '.join(PPC.PROFILES)}（默认 conservative；只有 conservative 标记为已验证，其余 EXPERIMENTAL）"); s.add_argument("--pp-steps", default=None, help="显式步骤（覆盖 profile）：逗号分隔 smooth,velocity,ankle,selfcol,contact,slip,root,ground")
     s.add_argument("--pp-selfcol-clearance", type=float, default=None, metavar="MM", help="V2.10 selfcol 基础目标间距 mm（默认 30；profile feasible_safe 为 45）")
     s.add_argument("--pp-selfcol-fixed", action="store_true", help="V2.10 selfcol 固定目标间距（关闭按接近速度自适应上调，上限 45 mm）")
+    s.add_argument("--pp-map-detect-only", action="store_true", help="V2.11 mapcheck：只检测 / 报告，不修复"); s.add_argument("--pp-map-dir-cos", type=float, default=None, metavar="COS", help="V2.11 mapcheck：手臂窗口阈值（与真人上臂/前臂方向一致性余弦，默认 0.6）")
     s.add_argument("--pp-dyn-mode", default=None, choices=["ground", "lowjump"], help="V2.11 dynfeas：ground（不腾空）| lowjump（弹道小跳 + 提前落地）"); s.add_argument("--pp-dyn-vz", type=float, default=None, metavar="M/S", help="V2.11 dynfeas lowjump：起跳 CoM 竖直速度上限（默认 1.3）")
     s.add_argument("--pp-dyn-tilt", type=float, default=None, metavar="DEG", help="V2.11 dynfeas：骨盆倾角上限（默认 30）"); s.add_argument("--pp-dyn-swing", type=float, default=None, metavar="A", help="V2.11 dynfeas ground：摆动腿向其支撑姿态收缩的比例（默认 0.5）")
     s.add_argument("--pp-dyn-yaw", type=float, default=None, metavar="RAD/S", help="V2.11 dynfeas：骨盆偏航角速度上限，0=关闭（默认 0）")
