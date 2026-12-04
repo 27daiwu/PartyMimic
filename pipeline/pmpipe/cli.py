@@ -1289,6 +1289,7 @@ def build_parser():
     s.add_argument("--pp-dyn-mode", default=None, choices=["ground", "lowjump"], help="V2.11 dynfeas：ground（不腾空）| lowjump（弹道小跳 + 提前落地）"); s.add_argument("--pp-dyn-vz", type=float, default=None, metavar="M/S", help="V2.11 dynfeas lowjump：起跳 CoM 竖直速度上限（默认 1.3）")
     s.add_argument("--pp-dyn-tilt", type=float, default=None, metavar="DEG", help="V2.11 dynfeas：骨盆倾角上限（默认 30）"); s.add_argument("--pp-dyn-swing", type=float, default=None, metavar="A", help="V2.11 dynfeas ground：摆动腿向其支撑姿态收缩的比例（默认 0.5）")
     s.add_argument("--pp-dyn-yaw", type=float, default=None, metavar="RAD/S", help="V2.11 dynfeas：骨盆偏航角速度上限，0=关闭（默认 0）")
+    s.add_argument("--pp-cr-mode", default=None, choices=["feet", "reference"], help="V2.12 contactret：feet = 骨盆跟随人脚（去掉 SMPL-X 世界根漂移，默认）| reference = 保留参考根路径")
     s.add_argument("--pp-root-mode", default="xyz", choices=["xy", "xyz", "repair", "pin-ik"]); s.add_argument("--tag", default=None, help="输出名后缀（默认=profile 名或步骤列表）"); s.add_argument("--src", default=None); s.add_argument("--force", action="store_true")
     s.add_argument("--video", action="store_true", help="另渲染 原始 vs 后处理 并排对照 mp4（MuJoCo EGL，CPU）"); s.add_argument("--allow-qa-fail", action="store_true", help="slip 步骤的 contact_refine 冻结 QA 门未通过时仍落盘（EXPERIMENTAL）"); s.add_argument("--no-labels", action="store_true"); s.add_argument("--params", default=None)
     s = add("motionproc", cmd_motionproc, "V2.8：统一动作处理（阶段标签 phase / 动力学诊断 diag / 精修 refine / 重构 recon；只读源 NPZ，写新目录 motions/<舞蹈>_mp/ 或 --out，含 report.md/json、*.phase.npz）")

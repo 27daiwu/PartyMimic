@@ -15,7 +15,7 @@ DEFAULT_PROFILE = "conservative"
 AVAILABLE_DANCES = ("kun", "diy", "shuo_ai_ni", "lztq")  # the references available for validation in V2.4
 
 # canonical execution order (the individual flags never change the order)
-STEPS = ("rootdyn", "smooth", "mapcheck", "velocity", "ankle", "selfcol", "balance", "dynfeas", "contact", "slip", "root", "ground")
+STEPS = ("rootdyn", "smooth", "mapcheck", "velocity", "ankle", "selfcol", "balance", "dynfeas", "contactret", "contact", "slip", "root", "ground")
 
 STEP_DOC = {
     "rootdyn": "V2.10 root plausibility: isolated pose glitches (incl. first / last frames) -> interpolation / hold; short root teleports -> interpolation; a lead / tail tracking-failure segment (dense teleports / abnormal pelvis height reaching the clip boundary) -> CROP (the only step that changes the frame count; reported)",
@@ -25,6 +25,7 @@ STEP_DOC = {
     "selfcol": "V2.10 self-collision / near-collision reconstruction: G1 capsule distance field + FK, windowed joint-space optimisation (smooth corrections, joint / speed limits, planted feet, CoM) -> clearance >= 30 mm (adaptive up to 45 mm for fast approaches; 45 mm in feasible_safe; verified with tol 0.5 mm, hard floor 10 mm) on every monitored pair (arm-arm, leg-leg, hand-leg, arm-torso, leg-torso); root untouched",
     "balance": "V2.10 CoM / support consistency: where the cart-table ZMP leaves the supporting feet's hull, joint + root-XY optimisation (planted feet -> leg IK, smooth root shift, ~rigid in airborne frames) moves it inside (margin 10 mm); self-collision targets kept; root height / orientation untouched",
     "mapcheck": "V2.11 joint-mapping anomaly detection + repair: elbows folded beyond straight (compressed), shoulders wound to a limit, temporal jumps, and - with the video SMPL-X track next to the source - left/right swap, front/back flip, feet pointing backwards, arm windows whose upper arm / forearm direction disagrees with the human's (two-point IK of the arm towards the scaled human elbow / wrist), reach excess; every frame outside the windows unchanged, report lists every flag",
+    "contactret": "V2.12 CONTACT-CONSISTENT retarget: contact phases per foot (FLAT / TOE / SWING / FLIGHT) from the video SMPL-X track (fallback: the reference FK), stance feet pinned at touchdown with the sole on the floor (toe stands pivot about the toe points), swing feet follow the human's scaled ankle path, pelvis where the human's feet are (root_mode feet: the SMPL-X world-root glide is removed; reference: keep the reference root path), yaw from the reference; legs + pelvis height re-solved per stance phase (L-BFGS, joint limits, 0.9x speed, self-collision 12 mm, floor), flight windows untouched",
     "dynfeas": "V2.11 dynamics-FEASIBLE reconstruction of the airborne / high-tilt windows (purposeful fidelity loss, frame count kept): ground = no airborne phase (stance-height pelvis, pre-window support foot planted and pivoting, other leg scaled towards its stance pose) | lowjump = ballistic hop with CoM take-off <= vz cap, early landing + hold; tilt cap (root rotated upright, legs follow), optional yaw-rate cap (rest of the clip rotated about the pivot); joint limits / 0.9x speed (never worse than source) / floor / self-collision (10 mm floor, 30 mm targets with selfcol) kept",
     "contact": "contact identification (support / swing / FLIGHT; flight only if the CoM is ballistic) + contact label sidecar; does not move anything by itself",
     "slip": "foot-slip optimisation = contact_refine stage 1+2 (planted-foot pins, root XYZ + bounded leg IK, hard lift); judged by the frozen contact_refine QA gate",
@@ -41,6 +42,7 @@ VALIDATION = {
     "ankle":    dict(history_closed_loop=("shuo_ai_ni",), reference_checked_on=AVAILABLE_DANCES, evidence="V1.9 B1 shuo_ai_ni: ankle-roll margin 0 -> 0.085; closed-loop margin 0.024 -> 0.065 (significant), MPJPE/survival unchanged"),
     "rootdyn":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10: repairs retargeting / tracking defects (shuo_ai_ni_full frame-0 tilt + 63 s tracking-failure tail; diy_full frame-0 joint jump)"),
     "balance":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10: reference-level (ZMP inside support) only"),
+    "contactret": dict(history_closed_loop=(), reference_checked_on=("tym_1", "ssb", "kun_v2", "tyt"), evidence="new in V2.12: reference-level checks on tym_1 / ssb / kun_v2 / tyt (slip 0.66->0.07, 0.19->0.05, 0.75->0.18, 0.67->0.37 m/s; soles on the floor; no closed-loop history yet)"),
     "dynfeas":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.11: changes flight geometry, root orientation and contacts ON PURPOSE (KUN / TYT jump windows); closed-loop value is measured per dance in research/v211"),
     "mapcheck": dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.11: joint-mapping checks against the video SMPL-X track (KUN / TYT / tym_1 / shuo_ai_ni_full reference-level only); the IK repair of arm windows is EXPERIMENTAL"),
     "selfcol":  dict(history_closed_loop=(), reference_checked_on=(), evidence="new in V2.10 (research/v210): reference-level + fixed-policy closed-loop probes only, never trained on"),
@@ -61,6 +63,7 @@ PROFILES = {
     "refined": dict(steps=("rootdyn", "mapcheck", "velocity", "ankle", "selfcol", "contact"), doc="V2.11: feasible + joint-mapping anomaly repair (mapcheck: backfold / limit / temporal checks, SMPL-X consistency, arm-window IK). EXPERIMENTAL"),
     "refined_dyn": dict(steps=("rootdyn", "mapcheck", "velocity", "ankle", "selfcol", "dynfeas", "contact"), doc="V2.11: dynfeas (ground) + mapcheck joint-mapping repair. EXPERIMENTAL"),
     "dynfeas": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "dynfeas", "contact"), doc="V2.11 `feasible` + dynamics-feasible jumps: airborne / high-tilt windows rewritten in ground mode (no flight, tilt <= 30 deg, swing leg at 50 %), support foot planted. EXPERIMENTAL"),
+    "contactret": dict(steps=("rootdyn", "mapcheck", "velocity", "ankle", "selfcol", "dynfeas", "contactret", "contact"), doc="V2.12: feasible + dynfeas (ground) + contact-consistent retarget (feet planted, soles on the floor, steps from the video track, pelvis where the feet are). EXPERIMENTAL"),
     "dynfeas_jump": dict(steps=("rootdyn", "velocity", "ankle", "selfcol", "dynfeas", "contact"), dyn_mode="lowjump", doc="V2.11 `feasible` + dynamics-feasible jumps: ballistic hop with CoM take-off <= 1.3 m/s, early landing, tilt <= 30 deg. EXPERIMENTAL"),
 }
 
@@ -89,6 +92,9 @@ class Plan:
     dyn_tilt: float = 30.0                      # deg, pelvis tilt cap
     dyn_swing: float = 0.5                      # ground: swing-leg excursion towards its stance pose
     dyn_yaw: float = 0.0                        # rad/s, pelvis yaw-rate cap (0 = off)
+    # ---- V2.12 contactret (step `contactret`)
+    cr_mode: str = "feet"                       # feet: pelvis where the human's feet are (glide removed) | reference: keep the reference root path
+    cr_reach: float = 0.26                      # m, ankle targets clipped to this horizontal distance from the pelvis
     tag: str = ""
     notes: list = field(default_factory=list)
 
@@ -109,7 +115,7 @@ class Plan:
         return dict(steps=list(self.steps), profile=self.profile, status=self.status, experimental_reasons=self.experimental_reasons, ankle_margin=self.ankle_margin, ankle_knee=self.ankle_knee,
                     vel_ratio=self.vel_ratio, root_mode=self.root_mode, ground_mode=self.ground_mode, smooth=dict(sigma=self.smooth_sigma, k=self.smooth_k, floor_rad=self.smooth_floor_rad, joints=self.smooth_joints),
                     selfcol_clearance_mm=self.selfcol_clearance_mm, selfcol_adaptive=self.selfcol_adaptive,
-                    dyn=dict(mode=self.dyn_mode, vz=self.dyn_vz, tilt_deg=self.dyn_tilt, swing=self.dyn_swing, yaw_rate_cap=self.dyn_yaw), mapcheck=dict(repair=self.map_repair, dir_cos_min=self.map_dir_cos),
+                    contactret=dict(mode=self.cr_mode, reach_m=self.cr_reach), dyn=dict(mode=self.dyn_mode, vz=self.dyn_vz, tilt_deg=self.dyn_tilt, swing=self.dyn_swing, yaw_rate_cap=self.dyn_yaw), mapcheck=dict(repair=self.map_repair, dir_cos_min=self.map_dir_cos),
                     tag=self.tag, notes=self.notes)
 
 
@@ -157,6 +163,8 @@ def default_tag(plan: Plan) -> str:
         base += f"-c{plan.selfcol_clearance_mm:g}"
     if "selfcol" in plan.steps and not plan.selfcol_adaptive:
         base += "-fixed"
+    if "contactret" in plan.steps and plan.cr_mode != "feet":
+        plan.tag += "-crref"
     if "dynfeas" in plan.steps:   # V2.11: non-default dynfeas parameters get their own tag (profile `dynfeas` with --pp-dyn-* overrides must not collide with the default output)
         if plan.profile == "custom":
             base += f"-{plan.dyn_mode}"
@@ -199,6 +207,7 @@ def add_flags(p, default_profile_note=True):
     p.add_argument("--pp-dyn-tilt", type=float, default=None, metavar="DEG", help="V2.11 `dynfeas`: pelvis tilt cap (default 30)")
     p.add_argument("--pp-dyn-swing", type=float, default=None, metavar="A", help="V2.11 `dynfeas` ground: swing-leg excursion towards its stance pose (default 0.5)")
     p.add_argument("--pp-dyn-yaw", type=float, default=None, metavar="RAD/S", help="V2.11 `dynfeas`: pelvis yaw-rate cap, 0 = off (default 0)")
+    p.add_argument("--pp-cr-mode", default=None, choices=["feet", "reference"], help="V2.12 `contactret`: feet = pelvis where the human's feet are (SMPL-X world-root glide removed, default) | reference = keep the reference root path")
 
 
 def plan_from_args(a) -> "Plan | None":
@@ -208,7 +217,7 @@ def plan_from_args(a) -> "Plan | None":
         return None
     try:
         over = dict(root_mode=getattr(a, "pp_root_mode", "xyz") or "xyz", selfcol_clearance_mm=getattr(a, "pp_selfcol_clearance", None), selfcol_adaptive=not getattr(a, "pp_selfcol_fixed", False))
-        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw"), ("map_dir_cos", "pp_map_dir_cos")):
+        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw"), ("map_dir_cos", "pp_map_dir_cos"), ("cr_mode", "pp_cr_mode")):
             if getattr(a, arg, None) is not None:
                 over[k] = getattr(a, arg)
         if getattr(a, "pp_map_detect_only", False):

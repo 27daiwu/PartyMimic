@@ -147,6 +147,22 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print, src_path
         if leg_changed and "selfcol" in S:
             M, info["selfcol_reenforce_after_ik"] = run_selfcol(M, A0, fps, log, params=selfcol_params(plan))
         log(f"[postprocess] {'slip (contact_refine)' if 'slip' in S else 'root-fix ' + plan.root_mode}: root net travel {np.linalg.norm(M['root_p'][-1, :2] - M['root_p'][0, :2]):.2f} m, max |dq| {np.degrees(np.abs(M['q'] - M0['q']).max()):.2f} deg")
+    if "contactret" in S:
+        leg_changed = True
+        from . import contactret as CR
+        col_C = None
+        if "selfcol" in S:
+            from . import feasible as FE
+            P0, R0 = SC.fk_bodies(M["root_p"], M["root_q"], M["q"]); D0 = SC.pair_distances(P0, R0, SC.tables()); col_C = FE.target_matrix(D0, FE.FeasParams(), fps)
+        cp = CR.CParams(root_mode=plan.cr_mode, reach_m=plan.cr_reach); Rr = CR.reconstruct(M, src_path, cp, col_C=col_C, log=log)
+        M = with_joints(M, q=Rr["q"], root_p=Rr["root_p"], root_q=Rr["root_q"]); info["contactret"] = Rr["info"]; touched = True; z_set = True; leg_changed = True
+        log(f"[postprocess] contactret ({plan.cr_mode}): slip {Rr['info']['slip_mean_mps'][0]:.2f} -> {Rr['info']['slip_mean_mps'][1]:.2f} m/s, flat {Rr['info']['flat_frac'][0] * 100:.0f} -> {Rr['info']['flat_frac'][1] * 100:.0f} %, root path {Rr['info']['root_path_m'][0]:.2f} -> {Rr['info']['root_path_m'][1]:.2f} m, max |dq| {Rr['info']['max_dq_deg']:.1f} deg")
+        if "ankle" in S:
+            q, i = AN.compress(M["q"], names, lo, hi, plan.ankle_margin, plan.ankle_knee); M = with_joints(M, q=q); info["ankle_reenforce_after_contactret"] = i
+        if "velocity" in S:
+            q, i = VE.limit(M["q"], fps, vlim, plan.vel_ratio, names); M = with_joints(M, q=q); info["velocity_reenforce_after_contactret"] = i
+        if "selfcol" in S:
+            M, info["selfcol_reenforce_after_contactret"] = run_selfcol(M, A0, fps, log, params=selfcol_params(plan))
     if "ground" in S and not z_set:
         dz, i = GR.calibrate(M, plan.ground_mode); root_b = M["root_p"].copy(); root = root_b.copy(); root[:, 2] += rigid_in_windows(dz[:, None], wins0)[:, 0]
         M = with_joints(M, root_p=root); info["ground"] = i; touched = True
