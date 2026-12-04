@@ -1,5 +1,6 @@
 """V2.12 diagnostic metrics (pmpipe.metrics12): data-free synthetic arrays, CPU only, no MuJoCo model needed for the block functions.
 compute() is exercised on the unieval synthetic run (FK needs the g1mj model -> skipped when unavailable)."""
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -33,6 +34,45 @@ class TestGlobalRootPath(unittest.TestCase):
         r = M.global_root_path(ref, np.zeros(T), ach, np.zeros(T))
         self.assertAlmostEqual(r["path_ratio"], 0.0, places=12); self.assertAlmostEqual(r["end_xy_err_m"], 5.0, places=9); self.assertEqual(r["ref_path_m"], 5.0)
         self.assertTrue(np.isnan(r["yaw_path_ratio"]))                                   # no turning at all -> ratio undefined, not a crash
+        self.assertEqual(r["path_log_ratio"], -M.LOG_RATIO_CLIP)                          # motionless robot over a travelling reference: bounded worst value, never -inf
+        self.assertTrue(np.isnan(r["net_dir_cos"]))                                       # achieved net = 0 -> no achieved direction
+
+    def test_log_ratio_and_net_direction_are_direction_safe(self):
+        T = 200; z = np.zeros(T); ref = np.stack([np.linspace(0, 5, T), np.zeros(T)], 1)
+        r = M.global_root_path(ref, z, np.stack([np.linspace(0, 10, T), np.zeros(T)], 1), z)      # 2x over-travel along the reference line
+        self.assertAlmostEqual(r["path_ratio"], 2.0, places=12); self.assertAlmostEqual(r["path_log_ratio"], math.log(2.0), places=12); self.assertEqual(r["net_dir_cos"], 1.0)
+        r = M.global_root_path(ref, z, np.stack([np.linspace(0, 2.5, T), np.zeros(T)], 1), z)      # 2x under-travel: same |log ratio|, opposite sign (symmetric, bounded)
+        self.assertAlmostEqual(r["path_log_ratio"], -math.log(2.0), places=12); self.assertEqual(r["net_dir_cos"], 1.0)
+        r = M.global_root_path(ref, z, np.stack([np.zeros(T), np.linspace(0, 5, T)], 1), z)        # same path length but sideways: log ratio 0 would read "perfect" -> dir cos 0 flags it
+        self.assertAlmostEqual(r["path_log_ratio"], 0.0, places=12); self.assertAlmostEqual(r["net_dir_cos"], 0.0, places=12); self.assertAlmostEqual(r["end_xy_err_m"], math.sqrt(50), places=9)
+        r = M.global_root_path(ref, z, np.stack([-np.linspace(0, 5, T), np.zeros(T)], 1), z)       # backwards
+        self.assertAlmostEqual(r["net_dir_cos"], -1.0, places=12)
+        a, off = 0.7, np.array([3.0, -2.0]); c, s = np.cos(a), np.sin(a)                          # rigid start alignment (yaw + XY) removes the world frame of the achieved path
+        ach = np.stack([np.linspace(0, 5, T), np.zeros(T)], 1) @ np.array([[c, s], [-s, c]]) + off
+        r = M.global_root_path(ref, z, ach, z + a, start=(ach[0], a, ref[0], 0.0))
+        self.assertAlmostEqual(r["net_dir_cos"], 1.0, places=12); self.assertAlmostEqual(r["path_log_ratio"], 0.0, places=12)
+        r = M.global_root_path(ref, z, ref + np.array([0.0, 0.04]), z)                             # achieved net < 5 cm different: direction still defined (achieved net 5.0002 m)
+        self.assertGreater(r["net_dir_cos"], 0.999)
+
+    def test_in_place_reference_gives_nan_not_noise(self):
+        T = 300; z = np.zeros(T); th = np.linspace(0, 5 * np.pi, T)                                # open arc: ends 0.4 m from its start
+        ref = np.zeros((T, 2)); ach = np.stack([np.cos(th), np.sin(th)], 1) * 0.2                 # zero reference travel, robot dances in a 20 cm circle
+        r = M.global_root_path(ref, z, ach, z)
+        self.assertEqual(r["ref_path_m"], 0.0); self.assertTrue(np.isnan(r["path_ratio"])); self.assertTrue(np.isnan(r["path_log_ratio"])); self.assertTrue(np.isnan(r["net_dir_cos"]))
+        self.assertAlmostEqual(r["end_xy_err_m"], 0.4, places=12)                                   # the end error is still there: the only direction-safe number left
+        small = np.stack([np.linspace(0, 0.10, T), np.linspace(0, 0.03, T)], 1)                    # in-place reference with 10 cm of real travel (tym_1_ppcontactret: net 0.10 m): path ratio is defined ...
+        r = M.global_root_path(small, z, small * 1.7, z)
+        self.assertAlmostEqual(r["path_ratio"], 1.7, places=12); self.assertAlmostEqual(r["path_log_ratio"], math.log(1.7), places=12)
+        self.assertTrue(np.isnan(r["net_dir_cos"]))                                                 # ... but its net direction is below NET_REF_MIN_M -> not a direction to agree with
+        r = M.global_root_path(small * 4, z, small * 6.8, z)                                        # 0.4 m net reference: defined
+        self.assertAlmostEqual(r["net_dir_cos"], 1.0, places=12)
+        fl = M.flatten(dict(root=r, contact=dict(flat_frac=0.5)))
+        self.assertIn("root_path_log_ratio", fl); self.assertIn("root_net_dir_cos", fl); self.assertNotIn("hf_cmd_frac_mean", fl)
+        fl = M.flatten(dict(root=M.global_root_path(ref, z, ach, z), contact=dict(flat_frac=0.5)))  # NaN keys are dropped (never NaN in a report / mean), finite keys untouched
+        self.assertNotIn("root_path_log_ratio", fl); self.assertNotIn("root_net_dir_cos", fl); self.assertNotIn("root_path_ratio", fl); self.assertEqual(fl["root_end_xy_err_m"], 0.4); self.assertEqual(fl["contact_flat_frac"], 0.5)
+        self.assertIn("root_path_log_ratio", M.KEYS); self.assertIn("root_net_dir_cos", M.KEYS); self.assertIn("root_path_ratio", M.KEYS)   # old key kept for compatibility
+        for k in ("root_path_log_ratio", "root_net_dir_cos"):
+            self.assertIn(f"m12.{k}", M.DEFS)
 
 
 class TestContactAndSlip(unittest.TestCase):
@@ -102,10 +142,16 @@ class TestComputeAndWiring(unittest.TestCase):
         ref = TU.synth_ref(); R, meta = TU.synth_run(ref); rec = U.run_metrics(dict(cond="nominal", kind="env", start="ref", idx=0, seed=1), R, meta, ref)
         self.assertIn("m12", rec); m = rec["m12"]
         self.assertLess(abs(m["root"]["path_ratio"] - 1.0), 1e-9); self.assertLess(m["root"]["end_xy_err_m"], 1e-9)   # perfect tracking of the path
+        self.assertLess(abs(m["root"]["path_log_ratio"]), 1e-9); self.assertAlmostEqual(m["root"]["net_dir_cos"], 1.0, places=9)   # new direction-safe keys on the synth run (a travelling reference)
+        fl0 = M.flatten(m); self.assertEqual(fl0["root_path_log_ratio"], m["root"]["path_log_ratio"]); self.assertEqual(fl0["root_net_dir_cos"], m["root"]["net_dir_cos"])
         self.assertTrue(any("hf/lead" in x for x in m["missing"]))                                                      # no qcmd / qt arrays in the old recording -> listed, not raised
-        self.assertTrue(all(k not in rec for k in ("lead_rms_rad", "root_path_ratio")))                               # diagnostic keys live under rec["m12"], existing keys unchanged
+        self.assertTrue(all(k not in rec for k in ("lead_rms_rad", "root_path_ratio", "root_path_log_ratio", "root_net_dir_cos")))          # diagnostic keys live under rec["m12"], existing keys unchanged
         v = [dict(r, m12=m) for r in TU.TestAggregationAndVerdict().runs()]
         a = U.agg(v); self.assertIsNotNone(a["m12"]); self.assertAlmostEqual(a["m12"]["root_path_ratio"]["mean"], 1.0)
+        self.assertAlmostEqual(a["m12"]["root_path_log_ratio"]["mean"], 0.0); self.assertAlmostEqual(a["m12"]["root_net_dir_cos"]["mean"], 1.0); self.assertEqual(a["m12"]["root_net_dir_cos"]["n"], len(v))
+        a2 = U.agg([dict(r, m12=dict(root=M.global_root_path(np.zeros((50, 2)), np.zeros(50), np.zeros((50, 2)), np.zeros(50)))) for r in v])  # in-place reference only: key absent, not NaN
+        self.assertIsNone(a2["m12"]["root_path_log_ratio"]); self.assertIsNone(a2["m12"]["root_net_dir_cos"])
+        self.assertTrue(all(any(k == c for c, _ in U.M12_COLS) for k in ("root_path_log_ratio", "root_net_dir_cos")))  # rendered in the report table
         self.assertIsNone(U.agg(TU.TestAggregationAndVerdict().runs())["m12"])                                       # runs without the block -> None, no crash
         cfg = TU.load_cfg("eval", "unified_v1")["conditions"]
         self.assertIn("V2.12", U.render_md(dict(dance="d", run="r", iteration=1, config="c", config_sha256="0" * 64, conditions=cfg, runs=v, verdict=None, gpu_crosscheck=None,

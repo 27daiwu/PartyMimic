@@ -3,7 +3,8 @@
 DIAGNOSTIC ONLY: nothing here is read by the admission gate, by `survived` / any exit rule or by the deploy template. Pure numpy; every block takes plain arrays so the same
 functions serve the CPU Sim2Sim recording (unieval_worker R, 50 Hz) and the real-robot compact trace (10 Hz, see `real_trace`). Blocks:
 
-  global_root_path  reference vs achieved pelvis path (start-aligned, same yaw frame): path_ratio = achieved/ref XY path length, end XY error, yaw path ratio (|dyaw| integral)
+  global_root_path  reference vs achieved pelvis path (start-aligned, same yaw frame): path_ratio = achieved/ref XY path length, path_log_ratio = ln(achieved/ref) (|.| small = good), net_dir_cos =
+                     cos(reference net displacement, achieved net displacement), end XY error, yaw path ratio (|dyaw| integral)
   foot_contact      sole flatness in stance (|sole pitch|,|sole roll| < 10 deg in the pelvis-heading frame), floating height in stance, stance agreement (precision/recall) vs
                     the reference stance mask, swing clearance p50/p95
   foot_slip         contact-point speed while in stance (lowest sole point per foot, two consecutive stance ticks, < 3 m/s) mean / p95 - contact_refine.metrics.slip_series
@@ -27,11 +28,19 @@ DEG = 180.0 / math.pi
 STANCE_THR_M = 0.020      # stance label = lowest sole point within 2 cm of the floor (same rule for the robot and the reference; the padded references float up to ~2 cm)
 FLAT_DEG = 10.0
 LEAD_THR_RAD = 1.0
-KEYS = ["root_path_ratio", "root_end_xy_err_m", "root_yaw_path_ratio", "contact_flat_frac", "contact_floating_p50_mm", "contact_floating_p95_mm", "stance_precision", "stance_recall",
-        "swing_clear_p50_mm", "swing_clear_p95_mm", "slip_mean_mps", "slip_p95_mps", "hf_cmd_d2_rms_mean", "hf_cmd_d2_rms_worst", "hf_cmd_frac_mean", "hf_cmd_frac_worst",
-        "hf_tgt_d2_rms_mean", "hf_tgt_frac_mean", "lead_rms_rad", "lead_max_rad", "lead_gt1rad_frac", "policy_ref_rms_rad"]
+LOG_RATIO_CLIP = math.log(1000.0)   # root_path_log_ratio is clipped to +-log(1000): bounded score; a motionless robot over a travelling reference reads -clip (worst), never -inf
+NET_REF_MIN_M = 0.30                # the reference must travel >= 30 cm NET for its net direction to mean anything (in-place dances -> root_net_dir_cos NaN, not noise)
+NET_ACH_MIN_M = 0.05                # achieved net displacement needed to define an achieved direction at all
+KEYS = ["root_path_ratio", "root_path_log_ratio", "root_net_dir_cos", "root_end_xy_err_m", "root_yaw_path_ratio", "contact_flat_frac", "contact_floating_p50_mm", "contact_floating_p95_mm",
+        "stance_precision", "stance_recall", "swing_clear_p50_mm", "swing_clear_p95_mm", "slip_mean_mps", "slip_p95_mps", "hf_cmd_d2_rms_mean", "hf_cmd_d2_rms_worst", "hf_cmd_frac_mean",
+        "hf_cmd_frac_worst", "hf_tgt_d2_rms_mean", "hf_tgt_frac_mean", "lead_rms_rad", "lead_max_rad", "lead_gt1rad_frac", "policy_ref_rms_rad"]
 DEFS = {
     "m12.root_path_ratio": "achieved pelvis XY path length / reference path length over the dance span, start-aligned rigidly (yaw + XY of the run start vs reference frame 0); 1 = same distance travelled",
+    "m12.root_path_log_ratio": "ln(achieved / reference pelvis XY path length), same span and start alignment as root_path_ratio; DIRECTION-SAFE: 0 = same distance travelled, > 0 over-travel / wandering, < 0 under-travel, "
+                               "score |value| (small = good) - the raw ratio is unbounded above and its sign has no intrinsic meaning across references (an in-place reference makes any sway read as > 1); "
+                               "clipped to +-log(1000); NaN when the reference travels < 1e-9 m",
+    "m12.root_net_dir_cos": "cos of the angle between the reference and the achieved NET pelvis XY displacement (end - start, achieved path start-aligned into the reference yaw frame); "
+                            "1 = went the same way, 0 = perpendicular / sideways, -1 = backwards; NaN when the reference net travel < 0.30 m (in-place dance: no direction to agree with) or the achieved net < 0.05 m",
     "m12.root_end_xy_err_m": "XY distance between the start-aligned achieved and reference pelvis at the end of the dance span (global error, NOT removed by anchoring)",
     "m12.root_yaw_path_ratio": "integral of |dyaw| of the achieved pelvis yaw / the same for the reference (start-relative, unwrapped); 1 = same amount of turning",
     "m12.contact_flat_frac": "share of stance ticks (feet pooled) with |sole pitch| and |sole roll| < 10 deg; sole angles = ZYX Euler angles of the sole frame (ankle-roll z axis) in the pelvis-heading frame (world z kept, pelvis yaw removed - yaw-invariant, computable from roll/pitch alone)",
@@ -96,9 +105,13 @@ def global_root_path(ref_xy, ref_yaw, ach_xy, ach_yaw, start=None):
     psi = float(_wrap(s[3] - s[1])); c, s_ = math.cos(psi), math.sin(psi); R2 = np.array([[c, -s_], [s_, c]])   # rotate the achieved XY path into the reference yaw frame
     al = (ach_xy - np.asarray(s[0])) @ R2.T + np.asarray(s[2])
     rp, ap = path_len(ref_xy), path_len(ach_xy)
+    ref_net, ach_net = ref_xy[-1] - ref_xy[0], al[-1] - al[0]; nr, na = float(np.linalg.norm(ref_net)), float(np.linalg.norm(ach_net))   # net displacement, achieved in the reference start frame
+    dir_cos = float(np.clip(ref_net @ ach_net / (nr * na), -1.0, 1.0)) if (nr >= NET_REF_MIN_M and na >= NET_ACH_MIN_M) else float("nan")
+    log_ratio = float(np.clip(np.log(ap / rp) if ap > 0 else -np.inf, -LOG_RATIO_CLIP, LOG_RATIO_CLIP)) if rp > 1e-9 else float("nan")   # ap = 0 -> -clip (bounded worst), no log(0) warning
     ry, ay = np.unwrap(ref_yaw) - s[3], np.unwrap(ach_yaw) - s[1]
     ryaw, ayaw = float(np.abs(np.diff(ry)).sum()), float(np.abs(np.diff(ay)).sum())
-    return dict(ref_path_m=rp, ach_path_m=ap, path_ratio=(ap / rp) if rp > 1e-9 else float("nan"), end_xy_err_m=float(np.linalg.norm(al[-1] - ref_xy[-1])),
+    return dict(ref_path_m=rp, ach_path_m=ap, path_ratio=(ap / rp) if rp > 1e-9 else float("nan"), path_log_ratio=log_ratio, ref_net_m=nr, ach_net_m=na, net_dir_cos=dir_cos,
+                end_xy_err_m=float(np.linalg.norm(al[-1] - ref_xy[-1])),
                 ref_yaw_path_rad=ryaw, ach_yaw_path_rad=ayaw, yaw_path_ratio=(ayaw / ryaw) if ryaw > 1e-6 else float("nan"), yaw_end_err_rad=float(_wrap(ay[-1] - ry[-1])))
 
 
@@ -208,7 +221,8 @@ def compute(R: dict, ref: dict, idx, f, meta=None, fs=50.0, names=None, start_po
 
 def flatten(m: dict) -> dict:
     """scalar leaves of the m12 block under their report keys (root_path_ratio, ...); nested per-joint lists are dropped."""
-    src = {"root_path_ratio": ("root", "path_ratio"), "root_end_xy_err_m": ("root", "end_xy_err_m"), "root_yaw_path_ratio": ("root", "yaw_path_ratio"), "root_yaw_end_err_rad": ("root", "yaw_end_err_rad"),
+    src = {"root_path_ratio": ("root", "path_ratio"), "root_path_log_ratio": ("root", "path_log_ratio"), "root_net_dir_cos": ("root", "net_dir_cos"),
+           "root_end_xy_err_m": ("root", "end_xy_err_m"), "root_yaw_path_ratio": ("root", "yaw_path_ratio"), "root_yaw_end_err_rad": ("root", "yaw_end_err_rad"),
            "contact_flat_frac": ("contact", "flat_frac"), "contact_floating_p50_mm": ("contact", "floating_p50_mm"), "contact_floating_p95_mm": ("contact", "floating_p95_mm"),
            "stance_precision": ("contact", "stance_precision"), "stance_recall": ("contact", "stance_recall"), "swing_clear_p50_mm": ("contact", "swing_clear_p50_mm"), "swing_clear_p95_mm": ("contact", "swing_clear_p95_mm"),
            "slip_mean_mps": ("slip", "slip_mean_mps"), "slip_p95_mps": ("slip", "slip_p95_mps"), "hf_cmd_d2_rms_mean": ("hf", "hf_cmd_d2_rms_mean"), "hf_cmd_d2_rms_worst": ("hf", "hf_cmd_d2_rms_worst"),
@@ -292,7 +306,8 @@ def render_text(m: dict) -> str:
     L = [f"m12 V2.12 diagnostics  run={m.get('run')}  ref={m.get('ref')}", f"sampling {m.get('fs')} Hz  rows {m.get('rows')} (dance {m.get('dance_rows')})  {m.get('note')}",
          f"gyro bias {m.get('gyro_bias_rad_s')} rad/s  frame-map |ref_jp - npz q| MAE {m.get('frame_map_mae_rad')}"]
     if m.get("root"):
-        L += ["[root path]  " + "  ".join(f"{k}={g('root', k, 4)}" for k in ("ref_path_m", "ach_path_m", "path_ratio", "end_xy_err_m", "ach_yaw_path_rad", "ref_yaw_path_rad", "yaw_path_ratio", "yaw_end_err_rad"))]
+        L += ["[root path]  " + "  ".join(f"{k}={g('root', k, 4)}" for k in ("ref_path_m", "ach_path_m", "path_ratio", "path_log_ratio", "ref_net_m", "ach_net_m", "net_dir_cos", "end_xy_err_m",
+                                                                     "ach_yaw_path_rad", "ref_yaw_path_rad", "yaw_path_ratio", "yaw_end_err_rad"))]
     for b, lab in (("contact", "robot"), ("ref_contact", "reference")):
         if m.get(b):
             L += [f"[contact {lab}]  " + "  ".join(f"{k}={g(b, k, 4)}" for k in ("stance_frac", "flat_frac", "sole_pitch_p95_deg", "sole_roll_p95_deg", "floating_p50_mm", "floating_p95_mm", "stance_precision", "stance_recall", "swing_clear_p50_mm", "swing_clear_p95_mm"))]

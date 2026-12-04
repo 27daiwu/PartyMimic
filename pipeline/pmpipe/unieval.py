@@ -230,7 +230,8 @@ def render_md(res: dict) -> str:
     return "\n".join(L) + "\n"
 
 
-M12_COLS = [("root_path_ratio", "路径比"), ("root_end_xy_err_m", "末端XY误差 m"), ("root_yaw_path_ratio", "偏航路径比"), ("contact_flat_frac", "足底平整率"), ("contact_floating_p50_mm", "抬浮 p50 mm"),
+M12_COLS = [("root_path_ratio", "路径比"), ("root_path_log_ratio", "ln路径比(|.|小=好)"), ("root_net_dir_cos", "净位移方向cos"), ("root_end_xy_err_m", "末端XY误差 m"), ("root_yaw_path_ratio", "偏航路径比"),
+            ("contact_flat_frac", "足底平整率"), ("contact_floating_p50_mm", "抬浮 p50 mm"),
             ("stance_precision", "站立精确率"), ("stance_recall", "站立召回率"), ("swing_clear_p50_mm", "摆动离地 p50 mm"), ("swing_clear_p95_mm", "p95 mm"), ("slip_mean_mps", "滑移 m/s"),
             ("hf_cmd_d2_rms_mean", "HF d2rms 均"), ("hf_cmd_d2_rms_worst", "最差"), ("hf_cmd_frac_mean", ">5Hz 功率占比 均"), ("hf_cmd_frac_worst", "最差"), ("hf_tgt_d2_rms_mean", "qt d2rms"),
             ("lead_rms_rad", "lead RMS rad"), ("lead_max_rad", "max rad"), ("lead_gt1rad_frac", "lead>1rad 占比"), ("policy_ref_rms_rad", "策略-参考 RMS rad")]
