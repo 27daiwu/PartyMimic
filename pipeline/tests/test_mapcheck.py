@@ -60,6 +60,67 @@ class TestDetection(unittest.TestCase):
         self.assertGreater(len(R["info"]["windows"]), 0); self.assertLessEqual(np.abs(q1 - q0).max(), np.radians(120))
 
 
+def _touch_pose(M):
+    """both arms forward and adducted (L roll -0.2, R roll +0.2, elbow 0.3): the hand capsules overlap by 70 mm on frames 100..112 -> a 'crossing'."""
+    q = M["q"].copy(); jn = {str(n): i for i, n in enumerate(M["joint_names"])}
+    for s, sg in (("left", -1.0), ("right", +1.0)):
+        q[100:112, jn[f"{s}_shoulder_pitch_joint"]] = -1.6; q[100:112, jn[f"{s}_shoulder_roll_joint"]] = sg * 0.2; q[100:112, jn[f"{s}_elbow_joint"]] = 0.3
+    return q
+
+
+class TestWideDetectAndLegitCrossing(unittest.TestCase):
+    """V2.12 wide preset (reach 0.15 + capsule term) and the hand-hand exemption of the repair collision term on legit-crossing frames."""
+
+    def test_defaults_unchanged_and_reach_threshold(self):
+        p = MC.MapParams(); self.assertFalse(p.wide_detect); self.assertEqual(p.reach_excess_m, 0.25); self.assertEqual(p.elbow_repair_deg, 80.0)
+        w = MC.MapParams(wide_detect=True); self.assertTrue(w.wide_detect); self.assertEqual(w.wide_reach_m, 0.15); self.assertEqual(w.reach_excess_m, 0.25)   # the validated profiles keep reach 0.25
+
+    def test_capsule_term_and_wide_windows(self):
+        tr = make_truth(); M = _M(tr); q = _touch_pose(M); Mq = dict(M, q=q); T = len(q)
+        cap = MC.capsule_term(Mq, np.ones(T, bool), np.full(T, 0.05), MC.MapParams())
+        self.assertTrue(cap["close"][100:112].all()); self.assertLess(cap["dmin_hh"][100:112].max(), 0.0); self.assertGreater(cap["dmin_hh"][:100].min(), 0.0)   # hand capsules overlap only on the touch frames
+        self.assertTrue(cap["legit"][100:112].all())                                                                                     # human hands 5 cm apart -> legit crossing
+        cap2 = MC.capsule_term(Mq, np.ones(T, bool), np.full(T, 0.30), MC.MapParams()); self.assertFalse(cap2["legit"].any())            # human hands 30 cm apart -> NOT legit (robot-only crossing)
+        self.assertTrue(cap2["close"][100:112].all())
+        clean = MC.capsule_term(M, np.ones(T, bool), np.full(T, 0.05), MC.MapParams()); self.assertFalse(clean["legit"].any()); self.assertGreater(clean["dmin_hh"].min(), 0.0)
+        touch = cap["dmin_hh"] < 0.0; self.assertEqual(int(touch.sum()), 12)
+        mm = np.zeros(T, bool); rb = np.zeros(T, bool); mm[200:206] = True
+        p0 = MC.MapParams(); w0 = MC.build_windows(mm, rb, touch, cap["legit"], p0, T)
+        self.assertEqual([(w["start"], w["end"]) for w in w0], [(200, 206)])                                           # default preset: the capsule run is not a window (pad = merge distance only)
+        self.assertFalse(w0[0]["legit_crossing"]); self.assertEqual(w0[0]["legit_frames"], 0)
+        w1 = MC.build_windows(mm, rb, touch, cap["legit"], MC.MapParams(wide_detect=True), T)
+        self.assertEqual([(w["start"], w["end"]) for w in w1], [(100, 112), (200, 206)])
+        self.assertTrue(w1[0]["legit_crossing"]); self.assertEqual(w1[0]["legit_frames"], 12); self.assertEqual(w1[0]["reach_frames"], 0)  # the crossing window is flagged legit
+        self.assertFalse(w1[1]["legit_crossing"])
+        w2 = MC.build_windows(mm, rb, touch, cap2["legit"], MC.MapParams(wide_detect=True), T); self.assertFalse(w2[0]["legit_crossing"])  # human does not cross -> repair window
+        short = touch.copy(); short[100:112] = False; short[300:303] = True
+        self.assertEqual(len(MC.build_windows(mm, rb, short, short, MC.MapParams(wide_detect=True), T)), 1)                                            # < min_run capsule frames: no window
+
+    def test_repair_exempts_hand_hand_on_legit_frames(self):
+        tr = make_truth(); M = _M(tr); q = _touch_pose(M); Mq = dict(M, q=q); T = len(q)
+        RP, RR = MC.SC.fk_bodies(M["root_p"], M["root_q"], q); m = MC.load_model(); bn = [m.body(i).name for i in range(1, m.nbody)]; b = {n: i for i, n in enumerate(bn)}
+        Rr = MC.SC.quat_wxyz_to_R(M["root_q"]); tr_ = np.einsum("tji,tbj->tbi", Rr, RP - M["root_p"][:, None])
+        # the "human" = the robot itself (targets = current elbow / wrist positions): the only thing the IK can do is resolve (or keep) the hand-hand overlap
+        hum = {k: tr_[:, b[v]].copy() for k, v in dict(Lsho="left_shoulder_pitch_link", Rsho="right_shoulder_pitch_link", Lelbow="left_elbow_link", Relbow="right_elbow_link", Lwrist="left_wrist_yaw_link", Rwrist="right_wrist_yaw_link").items()}
+        legit = np.zeros(T, bool); legit[100:112] = True
+        win = dict(start=95, end=117, frames=22, legit_crossing=True, legit_frames=12)
+        T_sc = MC.SC.tables(); hh = MC.hand_hand_pairs(T_sc)
+        def hh_dist(qq):
+            P, R = MC.SC.fk_bodies(M["root_p"], M["root_q"], qq); return MC.SC.pair_distances(P, R, T_sc)[:, hh].min(1)
+        def wrist_dist(qq):
+            P, _ = MC.SC.fk_bodies(M["root_p"], M["root_q"], qq); return np.linalg.norm(P[:, b["left_wrist_yaw_link"]] - P[:, b["right_wrist_yaw_link"]], axis=1)
+        d0 = hh_dist(q)[100:112].max()
+        R1 = MC.repair(Mq, dict(windows=[win], _human=dict(hum=hum, valid=np.ones(T, bool), off=0.0), _legit=legit), MC.MapParams(), log=lambda *a: None)
+        self.assertEqual(R1["info"]["windows"][0]["legit_exempt_frames"], 12)
+        R0 = MC.repair(Mq, dict(windows=[win], _human=dict(hum=hum, valid=np.ones(T, bool), off=0.0), _legit=np.zeros(T, bool)), MC.MapParams(), log=lambda *a: None)
+        self.assertEqual(R0["info"]["windows"][0]["legit_exempt_frames"], 0)
+        d1, d0b = hh_dist(R1["q"])[100:112].max(), hh_dist(R0["q"])[100:112].max()
+        # exemption: the crossing is kept (hands still within 10 cm, overlap unchanged up to the IK prior / smoothness); no exemption: the collision floor separates the hands
+        self.assertLess(wrist_dist(R1["q"])[100:112].max(), 0.10); self.assertLess(d1, 0.0)
+        self.assertGreater(d0b, d1 + 0.05); self.assertGreater(wrist_dist(R0["q"])[100:112].max(), wrist_dist(R1["q"])[100:112].max() + 0.03)
+        self.assertTrue(np.array_equal(R1["q"][:95], q[:95]) and np.array_equal(R1["q"][117:], q[117:]))   # outside the window nothing changes
+
+
 class TestSmplHelpers(unittest.TestCase):
     def test_pelvis_frame_and_offset(self):
         T = 300; t = np.arange(T) / 30.0   # track 10 s; the robot clip (5 s) is a crop starting 1.0 s in

@@ -63,6 +63,12 @@ class MapParams:
     jump_deg: float = 45.0
     dir_cos_min: float = 0.6               # arm_mismatch: direction agreement of upper arm / forearm with the human below this
     reach_excess_m: float = 0.25
+    # ---- V2.12 wide preset (research/v212/diy_repair; NOT the default of the validated profiles): reach 0.15 m + a capsule term
+    wide_detect: bool = False              # True: reach threshold = wide_reach_m and frames whose min arm-arm / arm-torso capsule distance < capsule_mm also enter the windows
+    wide_reach_m: float = 0.15             # wide preset reach threshold, PER HAND (max of the L / R wrist distance to the scaled human wrist)
+    capsule_mm: float = 10.0               # wide_detect: min arm-arm / arm-torso capsule distance below this (mm) = capsule-close frame
+    legit_hand_m: float = 0.10             # legit crossing: the human's SCALED hands closer than this (m) on a frame where the robot's hand-hand capsules touch
+    legit_frac: float = 0.5                # a window is `legit_crossing` when >= this fraction of its frames are legit (hand-hand pair exempt from the IK collision term)
     min_run: int = 5
     pad_frames: int = 10
     repair: bool = True
@@ -198,7 +204,34 @@ def _merge(wins, pad):
     return out
 
 
-# --------------------------------------------------------------------------------------------------------------------------- detection
+def hand_hand_pairs(T_sc):
+    """indices (into T_sc['pairs']) of the left hand / wrist <-> right hand / wrist capsule pairs = the choreographed 'crossing' pairs (exempt from the repair collision term on legit frames)."""
+    n = T_sc["names"]; out = []
+    for k, (i, j) in enumerate(T_sc["pairs"]):
+        a, b = str(n[i]), str(n[j])
+        if (a.startswith("left") and b.startswith("right") or a.startswith("right") and b.startswith("left")) and all(("hand" in s or "wrist" in s) for s in (a, b)):
+            out.append(k)
+    return np.array(out, int)
+
+
+def capsule_term(M: dict, valid, human_hh, p: MapParams):
+    """wide preset inputs: per-frame min arm-arm / arm-torso capsule distance (m) of the robot, the capsule-close mask (< p.capsule_mm) and the legit-crossing mask
+    (robot hand-hand capsules below the threshold AND the human's scaled hands < p.legit_hand_m apart).  Returns dict(dmin, close, legit, human_hh)."""
+    T_sc = SC.tables(); sel = np.isin(T_sc["klass"], ("arm_arm", "arm_torso")); hh_pairs = hand_hand_pairs(T_sc)
+    RP, RR = SC.fk_bodies(M["root_p"], M["root_q"], np.asarray(M["q"], float)); D = SC.pair_distances(RP, RR, T_sc)
+    dmin = D[:, sel].min(1); dmin_hh = D[:, hh_pairs].min(1); thr = p.capsule_mm * 1e-3
+    close = (dmin < thr) & valid
+    legit = close & (dmin_hh < thr) & (human_hh < p.legit_hand_m)
+    return dict(dmin=dmin, dmin_hh=dmin_hh, close=close, legit=legit, human_hh=human_hh)
+
+
+def build_windows(mismatch_bad, reach_bad, cap_bad, legit, p: MapParams, T: int):
+    """repair windows = merged runs (>= min_run) of direction-mismatch / reach frames, PLUS the capsule-close runs in the wide preset, padded; each window carries the legit-crossing flag."""
+    mm = np.asarray(mismatch_bad, bool); reach_bad = np.asarray(reach_bad, bool); legit = np.asarray(legit, bool)
+    runs_wide = _runs(np.asarray(cap_bad, bool), p.min_run) if p.wide_detect else []
+    wins = _merge(_runs(mm, p.min_run) + _runs(reach_bad, p.min_run) + runs_wide, p.pad_frames)
+    return [dict(start=a, end=b, frames=b - a, legit_crossing=bool(legit[a:b].mean() >= p.legit_frac), legit_frames=int(legit[a:b].sum()),
+                 reach_frames=int(reach_bad[a:b].sum()), mismatch_frames=int(mm[a:b].sum())) for a, b in [[max(0, a), min(T, b)] for a, b in wins]]
 def detect(M: dict, src_npz, p: MapParams | None = None, log=print) -> dict:
     """M: loaded motion; src_npz: the native npz (for ``source`` -> SMPL-X track).  Returns dict(flags, masks, windows, metrics, source)."""
     p = p or MapParams(); fps = M["fps"]; q = np.asarray(M["q"], float); T = len(q); names = M["joint_names"]
@@ -256,18 +289,25 @@ def detect(M: dict, src_npz, p: MapParams | None = None, log=print) -> dict:
     ua_bad = ((agree["Lsho-Lelbow"] < p.dir_cos_min) | (agree["Rsho-Relbow"] < p.dir_cos_min)) & valid
     fa_bad = ((agree["Lelbow-Lwrist"] < p.dir_cos_min) | (agree["Relbow-Rwrist"] < p.dir_cos_min)) & valid
     reach = np.linalg.norm(hum["Lwrist"] - rob["left_wrist_yaw_link"], axis=1) * valid + np.linalg.norm(hum["Rwrist"] - rob["right_wrist_yaw_link"], axis=1) * valid
-    reach_bad = (reach > p.reach_excess_m) & valid
-    det["masks"].update(arm_direction_mismatch=ua_bad | fa_bad, upper_arm_mismatch=ua_bad, forearm_mismatch=fa_bad, reach_excess=reach_bad)
-    det["metrics"].update(upper_arm_mismatch_frames=int(ua_bad.sum()), forearm_mismatch_frames=int(fa_bad.sum()), reach_excess_frames=int(reach_bad.sum()),
+    # default preset: SUM of both wrist distances > reach_excess_m (validated profiles, unchanged); wide preset: PER HAND (max of L / R) > wide_reach_m (the armscan criterion;
+    # the sum at 0.15 would flag 98 % of diy_full because the retargeted wrists sit 88-135 mm from the scaled human wrists on average)
+    reach_thr = p.wide_reach_m if p.wide_detect else p.reach_excess_m
+    reach_bad = ((np.maximum(np.linalg.norm(hum["Lwrist"] - rob["left_wrist_yaw_link"], axis=1), np.linalg.norm(hum["Rwrist"] - rob["right_wrist_yaw_link"], axis=1)) > reach_thr) if p.wide_detect else (reach > reach_thr)) & valid
+    # capsule term (always measured; enters the windows only in the wide preset) + legit crossing (human's scaled hands < legit_hand_m while the robot's hand-hand capsules touch)
+    cap = capsule_term(M, valid, np.linalg.norm(hum["Lwrist"] - hum["Rwrist"], axis=1), p)
+    cap_bad = cap["close"] & valid; legit = cap["legit"]
+    det["masks"].update(arm_direction_mismatch=ua_bad | fa_bad, upper_arm_mismatch=ua_bad, forearm_mismatch=fa_bad, reach_excess=reach_bad, capsule_close=cap_bad, legit_crossing=legit)
+    det["metrics"].update(upper_arm_mismatch_frames=int(ua_bad.sum()), forearm_mismatch_frames=int(fa_bad.sum()), reach_excess_frames=int(reach_bad.sum()), reach_threshold_m=float(reach_thr), reach_definition="per_hand_max" if p.wide_detect else "sum_both_wrists",
+                          capsule_close_frames=int(cap_bad.sum()), capsule_min_mm=float(cap["dmin"].min() * 1e3), legit_crossing_frames=int(legit.sum()), human_hand_hand_min_m=float(cap["human_hh"].min()),
                           wrist_rms_m=float(np.sqrt((((hum["Lwrist"] - rob["left_wrist_yaw_link"]) ** 2).sum(1) * valid).sum() / max(valid.sum(), 1))),
                           wrist_rms_R_m=float(np.sqrt((((hum["Rwrist"] - rob["right_wrist_yaw_link"]) ** 2).sum(1) * valid).sum() / max(valid.sum(), 1))))
-    wins = _merge(_runs(ua_bad | fa_bad, p.min_run) + _runs(reach_bad, p.min_run), p.pad_frames)
-    wins = [[max(0, a), min(T, b)] for a, b in wins]
-    det["windows"] = [dict(start=a, end=b, frames=b - a) for a, b in wins]; det["flags"]["arm_mismatch"] = bool(len(wins))
+    det["windows"] = build_windows(ua_bad | fa_bad, reach_bad, cap_bad, legit, p, T); wins = [[w["start"], w["end"]] for w in det["windows"]]
+    det["flags"]["arm_mismatch"] = bool(len(wins)); det["_legit"] = legit
     det["_human"] = dict(hum=hum, valid=valid, off=off)
     log(f"[mapcheck] source track {os.path.basename(track)} (offset {off:+.2f} s, corr {corr:.2f}, scale {s:.3f}); backfold {int(back.sum())} f, at-limit {int(at_lim.sum())} f {lim_joints}, jumps {int(jump.sum())}; "
         f"L/R corr L={np.round(cL, 2).tolist()} R={np.round(cR, 2).tolist()}, mean direction agreement {np.mean(list(mean_agree.values())):.2f}, feet back {det['metrics']['feet_pointing_back_frac'] * 100:.1f} %; "
-        f"arm mismatch {int((ua_bad | fa_bad).sum())} f, reach {int(reach_bad.sum())} f -> windows {wins}")
+        f"arm mismatch {int((ua_bad | fa_bad).sum())} f, reach {int(reach_bad.sum())} f (> {reach_thr:.2f} m), capsule-close {int(cap_bad.sum())} f (min {cap['dmin'].min() * 1e3:.1f} mm, wide {'on' if p.wide_detect else 'off'}), "
+        f"legit crossing {int(legit.sum())} f -> windows {wins}")
     return det
 
 
@@ -306,6 +346,12 @@ def repair(M: dict, det: dict, p: MapParams | None = None, log=print) -> dict:
             hu_dir = (tgt_el[ca:cb] - tgt_sh[ca:cb]) / (np.linalg.norm(tgt_el[ca:cb] - tgt_sh[ca:cb], axis=2, keepdims=True) + 1e-9); hf_dir = (tgt_wr[ca:cb] - tgt_el[ca:cb]) / (np.linalg.norm(tgt_wr[ca:cb] - tgt_el[ca:cb], axis=2, keepdims=True) + 1e-9)
             hu_dir = torch.as_tensor(np.einsum("tij,tkj->tki", Rr[ca:cb], hu_dir)); hf_dir = torch.as_tensor(np.einsum("tij,tkj->tki", Rr[ca:cb], hf_dir))      # human limb directions in the world frame
             wt = torch.as_tensor(ramp)[:, None]
+            # V2.12: hand-hand pair exempt from the collision floor on the legit-crossing frames (the human's scaled hands also < legit_hand_m apart: a choreographed crossing,
+            # not a mapping defect); every other pair / frame keeps the floor
+            legit = det.get("_legit"); col_w = torch.ones(Wc, len(pi_))
+            if legit is not None and np.asarray(legit[ca:cb]).any():
+                rows = torch.nonzero(torch.as_tensor(np.asarray(legit[ca:cb], bool))).flatten(); cols = torch.as_tensor(hand_hand_pairs(T_sc))
+                ex = torch.zeros(Wc, len(pi_), dtype=torch.bool); ex[rows[:, None], cols[None, :]] = True; col_w = (~ex).float()
             lo_ = torch.minimum(lo, Q0.min(0).values); hi_ = torch.maximum(hi, Q0.max(0).values)
             # V2.12 audit: the IK envelope is also bounded by the SOURCE retarget model (GMR g1_mocap_29dof.xml: shoulder pitch <= +1.149, yaw <= 2.0 / 1.4 rad,
             # elbow <= 1.7): with the URDF limits alone the repair wound the right shoulder pitch to +152 deg on KUN (the source never exceeds +66 deg)
@@ -329,7 +375,7 @@ def repair(M: dict, det: dict, p: MapParams | None = None, log=print) -> dict:
                 lim = (torch.relu(qq[:, arm_idx] - hi_[arm_idx]) ** 2 + torch.relu(lo_[arm_idx] - qq[:, arm_idx]) ** 2).sum()
                 A = xx[:, gb] + torch.einsum("tgij,gj->tgi", RRb[:, gb], gp0); B_ = xx[:, gb] + torch.einsum("tgij,gj->tgi", RRb[:, gb], gp1)
                 D = seg_dist_t(A[:, pi_], B_[:, pi_], A[:, pj_], B_[:, pj_]) - rr_
-                col = torch.relu(p.col_clearance - D).pow(2).sum()
+                col = (col_w * torch.relu(p.col_clearance - D).pow(2)).sum()
                 tot = p.w_pos * pos + p.w_dir * dir_t + p.w_prior * (dq * dq).sum() + p.w_d1 * d1 + p.w_d2 * d2 + p.w_lim * lim + p.w_col * col
                 f = lambda t: float(t.detach())
                 return tot, dict(pos=f(pos), dir=f(dir_t), d1=f(d1), d2=f(d2), lim=f(lim), col=f(col), el_err=float((xx[:, el_b] - Tw).norm(dim=-1).mean().detach()), wr_err=float((xx[:, wr_b] - Tw_wr).norm(dim=-1).mean().detach()))
@@ -341,8 +387,14 @@ def repair(M: dict, det: dict, p: MapParams | None = None, log=print) -> dict:
             with torch.no_grad():
                 L, tm = terms(x)
             dq = full(x.detach()).numpy(); qn = q0.copy(); qn[:, arm_idx] = np.clip(q0[:, arm_idx] + dq, np.minimum(np.array(g.q_lo)[arm_idx], q0[:, arm_idx]), np.maximum(np.array(g.q_hi)[arm_idx], q0[:, arm_idx])); q[ca:cb] = qn
-            info["windows"].append(dict(start=ca, end=cb, **tm))
-            log(f"[mapcheck] IK window {ca}-{cb}: elbow err {tm['el_err'] * 1e3:.0f} mm, wrist err {tm['wr_err'] * 1e3:.0f} mm, direction deficit {tm['dir']:.2f}, max|dq| {np.degrees(np.abs(qn - q0).max()):.1f} deg, col {tm['col']:.4f}")
+            info["windows"].append(dict(start=ca, end=cb, legit_exempt_frames=int(np.asarray(legit[ca:cb]).sum()) if legit is not None else 0, **tm))
+            log(f"[mapcheck] IK window {ca}-{cb}: elbow err {tm['el_err'] * 1e3:.0f} mm, wrist err {tm['wr_err'] * 1e3:.0f} mm, direction deficit {tm['dir']:.2f}, max|dq| {np.degrees(np.abs(qn - q0).max()):.1f} deg, col {tm['col']:.4f}"
+                + (f", hand-hand exempt on {int(np.asarray(legit[ca:cb]).sum())} legit frames" if legit is not None and np.asarray(legit[ca:cb]).any() else ""))
+    # V2.12: the IK may fold the elbow back past the cap again (diy_full: up to 101 deg inside the source envelope + margin) -> compress once more after the windows
+    for nm in ("left_elbow_joint", "right_elbow_joint"):
+        j = jn[nm]; x = q[:, j]; cap = np.radians(p.elbow_repair_deg); over = x > cap
+        if over.any():
+            q[:, j] = np.where(over, cap + 0.08 * np.tanh((x - cap) / 0.08), x); info["backfold"][nm] = dict(info["backfold"].get(nm, {}), post_ik_frames=int(over.sum()), max_after_deg=float(np.degrees(q[:, j].max())))
     info["changed_frames"] = int((np.abs(q - M["q"]).max(1) > 1e-9).sum())
     return dict(q=q, info=info)
 
