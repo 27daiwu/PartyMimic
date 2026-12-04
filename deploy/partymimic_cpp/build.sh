@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Build ON THE ROBOT COMPUTER (aarch64, offline, no root, never contacts the robot):  ./build.sh [--jobs N] [--ort-root DIR] [--skip-check] [--clean]
+# Build ON THE ROBOT COMPUTER (aarch64, offline, no root, never contacts the robot):  ./build.sh [--jobs N] [--ort-root DIR] [--skip-check] [--clean] [--verbose]
 #   compiles the C++17 deployment against what the robot already has (Unitree SDK2 + CycloneDDS in /usr/local, Eigen in /usr/include/eigen3),
 #   uses a system ONNX Runtime if one is installed, else the bundled aarch64 one (third_party/onnxruntime),
 #   then verifies config.yaml + the model files, the dynamic-library dependencies and runs `partymimic selfcheck` (offline, no robot connection).
+#   Default output is a summary only; --verbose (or PM_BUILD_VERBOSE=1) prints every line (per-dance table, ldd list, ONNX timings, voice/audio).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
-JOBS="$(nproc 2>/dev/null || echo 2)"; ORT_ROOT=""; CHECK=1; CLEAN=0
+JOBS="$(nproc 2>/dev/null || echo 2)"; ORT_ROOT=""; CHECK=1; CLEAN=0; VERBOSE=0
 while [ $# -gt 0 ]; do case "$1" in
-  --jobs) JOBS="$2"; shift;; --ort-root) ORT_ROOT="$2"; shift;; --skip-check) CHECK=0;; --clean) CLEAN=1;;
-  -h|--help) sed -n 2,5p "$0"; exit 0;; *) echo "unknown argument $1"; exit 2;; esac; shift; done
+  --jobs) JOBS="$2"; shift;; --ort-root) ORT_ROOT="$2"; shift;; --skip-check) CHECK=0;; --clean) CLEAN=1;; --verbose) VERBOSE=1;;
+  -h|--help) sed -n 2,6p "$0"; exit 0;; *) echo "unknown argument $1"; exit 2;; esac; shift; done
+if [ "${PM_BUILD_VERBOSE:-0}" = 1 ]; then VERBOSE=1; fi   # PM_BUILD_VERBOSE=1 = --verbose (presentation only: the checks and exit codes are the same)
 step() { echo; echo "=== [$1/6] $2"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -57,14 +59,28 @@ ls -la build/partymimic | awk '{print $5" bytes  "$9}'
 
 step 5 "dynamic-library dependencies"
 export LD_LIBRARY_PATH="/usr/local/lib:$ORT_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-ldd build/partymimic | sed 's/^/  /'
-if ldd build/partymimic | grep -q "not found"; then
+LDDRC=0; ldd build/partymimic > build/ldd.log 2>&1 || LDDRC=$?   # the list is captured once (build/ldd.log); the exit code is ldd's own, as before
+if [ $LDDRC -ne 0 ]; then cat build/ldd.log; exit $LDDRC; fi
+if grep -q "not found" build/ldd.log; then
+  [ $VERBOSE -eq 1 ] && sed 's/^/  /' build/ldd.log; grep "not found" build/ldd.log | sed 's/^/  MISSING: /'
   echo "ERROR: unresolved libraries above. Typical fix: they are in the robot's wbc_install/libs (libddsc.so.0, libddscxx.so.0): export LD_LIBRARY_PATH=/home/unitree/wbc_install/libs:\$LD_LIBRARY_PATH" >&2; exit 1; fi
-echo "all shared libraries resolved"
+if [ $VERBOSE -eq 1 ]; then sed 's/^/  /' build/ldd.log; echo "all shared libraries resolved"
+else echo "all shared libraries resolved ($(grep -c '=>' build/ldd.log) shared libraries; list in build/ldd.log, full output: ./build.sh --verbose)"; fi
 { echo "# written by build.sh: runtime library path used by start.sh"; echo "export LD_LIBRARY_PATH=\"/usr/local/lib:$ORT_ROOT/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\""; } > build/env.sh
 
-build/partymimic check || die "the freshly built executable rejects this directory (config.yaml / model files, see above)"
+if build/partymimic check > build/check.log 2>&1; then   # captured (build/check.log): by default only the identity line + every WARNING / PROBLEM line is shown
+  if [ $VERBOSE -eq 1 ]; then cat build/check.log; else sed -n '1p' build/check.log; grep -E 'WARNING|PROBLEM|ERROR|FAIL|CRITICAL' build/check.log || true; fi
+else cat build/check.log; die "the freshly built executable rejects this directory (config.yaml / model files, see above)"; fi
 step 6 "self-check (offline: config, model hashes, timelines, ONNX inference + timing, LowCmd CRC; DDS/robot are NOT used)"
-if [ $CHECK -eq 1 ]; then build/partymimic selfcheck || die "SELFCHECK FAILED: do not run on the robot; send build.make.log and this output"; else echo "skipped (--skip-check)"; fi
+if [ $CHECK -eq 1 ]; then   # the self-check output is captured (tee) to build/selfcheck.log and the summary below is printed from it
+  SCRC=0
+  if [ $VERBOSE -eq 1 ]; then build/partymimic selfcheck 2>&1 | tee build/selfcheck.log || SCRC=$?
+  else build/partymimic selfcheck > build/selfcheck.log 2>&1 || SCRC=$?; fi
+  if [ $SCRC -ne 0 ]; then [ $VERBOSE -eq 1 ] || cat build/selfcheck.log; die "SELFCHECK FAILED: do not run on the robot; send build.make.log and this output"; fi
+  if [ $VERBOSE -eq 0 ]; then   # default: identity / platform line + every WARN / FAIL / CRITICAL line (never hidden) + the summary; per-dance, timing, voice / audio lines stay in build/selfcheck.log
+    grep -E '^\[(INFO|WARN|FAIL|CRITICAL)\]|^SELFCHECK|WARNING|CRITICAL|ERROR' build/selfcheck.log || true
+    echo "  ($(awk '/^\[PASS\]/{n++} END{print n+0}' build/selfcheck.log) PASS lines not shown: build/selfcheck.log, or ./build.sh --verbose)"
+  fi
+else echo "skipped (--skip-check)"; fi
 mkdir -p logs; chmod +x start.sh build.sh 2>/dev/null || true
 echo; echo "BUILD OK (nothing was sent to any robot).  Next: ./start.sh   (nothing else: no authorisation, no confirmation; then the remote: F1+F3 -> the dance chord.  Keys / modes: ./start.sh --list; status / stop / logs: ./start.sh --help)"

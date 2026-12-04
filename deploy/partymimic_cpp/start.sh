@@ -162,6 +162,11 @@ chord_table() {   # 一次调用：prepare 键 + 每个舞蹈的触发键
   "$BIN" cfg dances | awk '{ if ($4==1) printf "  %-12s %-8s 窗口 %5ss%s\n", $1, $2, $3, ($5==1?"  [实验]":""); else printf "  %-12s 已停用 (enabled: false)\n", $1 }'
   echo "  START x2  -> 交还 WalkRun        L2+B  -> 紧急阻尼"
 }
+key_hints() {   # default start output: the fixed remote keys only (no dance table); the service logs the full table to $LOGS/service.log, ./start.sh --list prints it
+  echo "  prepare   $("$BIN" cfg prepare)   -> 进入舞蹈选择（此时什么都不会加载或接管），再按该舞蹈自己的组合键"
+  echo "  START x2  -> 交还 WalkRun        L2+B  -> 紧急阻尼"
+  echo "  舞蹈 / 键位表: ./start.sh --list   （服务日志: $LOGS/service.log）"
+}
 if [ $LIST -eq 1 ]; then
   echo "遥控器顺序: F1+F3，松开，再按舞蹈键（每次 F1+F3 只选一个舞蹈）:"; chord_table; echo
   echo "测试模式 (./start.sh --mode M):"
@@ -201,7 +206,7 @@ if [ -z "$RES" ]; then
   exit 1
 fi
 case "$(field result)" in
-  listening)    echo "OK: listening (pid $PID) - $(field reason)"; chord_table;;
+  listening)    echo "OK: listening (pid $PID) - $(field reason)"; key_hints;;
   monitor_only) echo "OK: monitor only (pid $PID) - $(field reason)"; if [ $KT -eq 1 ]; then echo "  依次按每个组合键，然后: grep KEYTEST $LOGS/service.log"; fi;;
   *)            echo "FAILED: $(field reason)"; echo "  （详情: $LOGS/service.log）"; exit 1;;
 esac
