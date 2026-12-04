@@ -36,17 +36,20 @@ POS_UPPER = {
     "left_wrist_roll_joint": 1.9722, "right_wrist_roll_joint": 1.9722, "left_wrist_pitch_joint": 1.6144, "right_wrist_pitch_joint": 1.6144,
     "left_wrist_yaw_joint": 1.6144, "right_wrist_yaw_joint": 1.6144,
 }
-# NOTE: no entry for the hip-roll / hip-yaw / waist-roll... joints that the original table left out is NOT filled in: policy_params.txt records them as "vel unknown" (vel_known 0)
+# V2.11 (2026-12-04 real-robot loop): every velocity / effort limit below is the Unitree G1 29-DoF Rev 1.0 URDF rating (pipeline/configs/hardware/g1_29dof_rev1_0.yaml, the single
+# source of truth; == mjlab training constants).  Before V2.11 the inherited sim2real table had hip roll at 88 N.m / 32 rad/s (the hip-pitch values) and no velocity entry for the
+# waist roll / pitch: the C++ clipped the hip-roll torque 36 % below the hardware (and below what the policy was trained with: on the real robot the hip roll saturated at
+# 0.88-1.01 of 88 N.m in every 2026-12-04 fault) while allowing 60 % more hip-roll speed than rated.  tools/check_joint_mapping.py asserts this table == URDF == yaml.
 VEL_LIMIT = {
-    "left_hip_pitch_joint": 32.0, "right_hip_pitch_joint": 32.0, "waist_yaw_joint": 32.0, "left_hip_roll_joint": 32.0, "right_hip_roll_joint": 32.0, "left_hip_yaw_joint": 32.0, "right_hip_yaw_joint": 32.0,
+    "left_hip_pitch_joint": 32.0, "right_hip_pitch_joint": 32.0, "waist_yaw_joint": 32.0, "left_hip_roll_joint": 20.0, "right_hip_roll_joint": 20.0, "left_hip_yaw_joint": 32.0, "right_hip_yaw_joint": 32.0,
     "left_knee_joint": 20.0, "right_knee_joint": 20.0, "left_shoulder_pitch_joint": 37.0, "right_shoulder_pitch_joint": 37.0, "left_ankle_pitch_joint": 37.0, "right_ankle_pitch_joint": 37.0,
     "left_shoulder_roll_joint": 37.0, "right_shoulder_roll_joint": 37.0, "left_ankle_roll_joint": 37.0, "right_ankle_roll_joint": 37.0, "left_shoulder_yaw_joint": 37.0, "right_shoulder_yaw_joint": 37.0,
     "left_elbow_joint": 37.0, "right_elbow_joint": 37.0, "left_wrist_roll_joint": 37.0, "right_wrist_roll_joint": 37.0, "left_wrist_pitch_joint": 22.0, "right_wrist_pitch_joint": 22.0,
-    "left_wrist_yaw_joint": 22.0, "right_wrist_yaw_joint": 22.0,
+    "left_wrist_yaw_joint": 22.0, "right_wrist_yaw_joint": 22.0, "waist_roll_joint": 37.0, "waist_pitch_joint": 37.0,
 }
 EFFORT_LIMIT = {
-    "left_hip_pitch_joint": 88.0, "left_hip_roll_joint": 88.0, "left_hip_yaw_joint": 88.0, "left_knee_joint": 139.0, "left_ankle_pitch_joint": 50.0, "left_ankle_roll_joint": 50.0,
-    "right_hip_pitch_joint": 88.0, "right_hip_roll_joint": 88.0, "right_hip_yaw_joint": 88.0, "right_knee_joint": 139.0, "right_ankle_pitch_joint": 50.0, "right_ankle_roll_joint": 50.0,
+    "left_hip_pitch_joint": 88.0, "left_hip_roll_joint": 139.0, "left_hip_yaw_joint": 88.0, "left_knee_joint": 139.0, "left_ankle_pitch_joint": 50.0, "left_ankle_roll_joint": 50.0,
+    "right_hip_pitch_joint": 88.0, "right_hip_roll_joint": 139.0, "right_hip_yaw_joint": 88.0, "right_knee_joint": 139.0, "right_ankle_pitch_joint": 50.0, "right_ankle_roll_joint": 50.0,
     "waist_yaw_joint": 88.0, "waist_roll_joint": 50.0, "waist_pitch_joint": 50.0,
     "left_shoulder_pitch_joint": 25.0, "left_shoulder_roll_joint": 25.0, "left_shoulder_yaw_joint": 25.0, "left_elbow_joint": 25.0, "left_wrist_roll_joint": 25.0, "left_wrist_pitch_joint": 5.0, "left_wrist_yaw_joint": 5.0,
     "right_shoulder_pitch_joint": 25.0, "right_shoulder_roll_joint": 25.0, "right_shoulder_yaw_joint": 25.0, "right_elbow_joint": 25.0, "right_wrist_roll_joint": 25.0, "right_wrist_pitch_joint": 5.0, "right_wrist_yaw_joint": 5.0,
