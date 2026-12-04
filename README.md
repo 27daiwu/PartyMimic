@@ -447,6 +447,7 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 - **根部运动**：根 X/Y/yaw 从数据集 npz 到 `motion.bin` 逐位保留；`ref_root` 在观测中，但导出的策略只用未来根位移（p[1:]−p[0]），actor 没有自身位置 → **全局平移不可观测、不可控**（偏航可观测、弱奖励）。实测 tym_1 偏航 −60°（参考 −50°，转得更多）但 XY 路径 0.107 m vs 5.14 m，ssb 0.151 vs 1.55 m："转身不足"实为平移缺失。根因在数据：参考根部轨迹与自身腿不一致（tym_1 脚"着地"仅 8–9 % 帧、脚速 = 骨盆速 0.65 m/s = 滑步，鞋底从不触地 +6 mm），真实摩擦下脚一着地就不平移；统一验证早已报告（tym_1 全局 1251 mm / 末端漂移 2.95 m）但准入不看它。正确修复 = 接触一致的重定向（支撑期锁脚、脚跟着人脚缩放轨迹、鞋底贴地）+ 重训，部署端无法单独修复。
 - **package_id 不一致**：`package_id = sha256(exe : config.yaml)`；service.log 显示 09:43 以 f4c438… 启动、09:46 "config.yaml changed on disk"、09:59 F1+F3 被拒（VERSION MISMATCH）、10:01 重启后为 19a80a…（同一可执行文件）→ 机器人在 build 之后编辑过 config.yaml（zip 内的 config 与两者都不同），保护按设计生效；9 组运行来自一个 config 与 zip 不同的安装。
 - **build.sh / start.sh 精简**：成功时只显示 工具链 / 编译 / 库摘要 / 自检汇总（每条 WARN/FAIL/CRITICAL 永远显示），完整输出 `--verbose` 或 `PM_BUILD_VERBOSE=1`；start.sh 只显示服务启动、PID、固定按键，舞蹈表用 `./start.sh --list`。自检逻辑与退出码不变。
+- **新部署包**：`results/_v211/deliver/partymimic_multi_v211b_av.zip`（10 支，360.66 MB，EXPERIMENTAL，sha256 `d9943759bcf05b071975d2eb52e5c9fab20aab8bf83f56a32989e80eb8f988ec`；模板 = da00ec9：新安全门 + 精简脚本；`policy_params` 为 URDF 对齐后的限位；开发机 check + selfcheck 49/0/0 PASS；Sim2Sim 用新限位 10/10 重新准入）。安装到全新目录后 `./build.sh`，**启动服务后不要再编辑 config.yaml**（package_id 随之改变 → VERSION MISMATCH 拒绝直到重启）。待实机验证项见 `research/v211/real/REPORT.md` §8。
 
 ## Pipeline 细节（`./pm`，V2.0 起）
 
