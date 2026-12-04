@@ -154,6 +154,16 @@ Site Site::from_config(const Config& cfg) {
   g.diverge_rad = kv.num("diverge_rad", g.diverge_rad);
   g.diverge_ticks = (int)kv.num("diverge_ticks", g.diverge_ticks);
   g.loop_overrun_factor = kv.num("loop_overrun_factor", g.loop_overrun_factor);
+  // V2.11 reference-aware NO_RESPONSE + per-group JOINT_LIMIT tolerance (all optional: existing config.yaml files keep working; see pm/guard.hpp)
+  g.limit_fault_tol_waist_rad = kv.num("limit_fault_tol_waist_rad", g.limit_fault_tol_waist_rad);
+  g.noresp_err_rad = kv.has("noresp_err_rad") ? kv.num("noresp_err_rad", g.noresp_err_rad) : g.diverge_rad;   // same threshold as the old key unless set explicitly
+  g.noresp_approach_rad_s = kv.num("noresp_approach_rad_s", g.noresp_approach_rad_s);
+  g.noresp_cmd_step_rad = kv.num("noresp_cmd_step_rad", g.noresp_cmd_step_rad);
+  g.noresp_ref_speed_rad_s = kv.num("noresp_ref_speed_rad_s", g.noresp_ref_speed_rad_s);
+  g.noresp_ref_err_rad = kv.num("noresp_ref_err_rad", g.noresp_ref_err_rad);
+  g.noresp_hard_rad = kv.num("noresp_hard_rad", g.noresp_hard_rad);
+  g.noresp_track_err_rad = kv.num("noresp_track_err_rad", g.noresp_track_err_rad);
+  g.noresp_track_rms_rad = kv.num("noresp_track_rms_rad", g.noresp_track_rms_rad);
   g.torque_ff = kv.num("guard_torque_ff", 0) != 0;
   ExitConfig& x = s.exit;
   x.fallen_tilt_rad = kv.num("fallen_tilt_rad", x.fallen_tilt_rad);
@@ -161,6 +171,7 @@ Site Site::from_config(const Config& cfg) {
   x.unstable_soft_tilt_rad = kv.num("unstable_soft_tilt_rad", x.unstable_soft_tilt_rad);
   x.unstable_gyro_rad_s = kv.num("unstable_gyro_rad_s", x.unstable_gyro_rad_s);
   x.unstable_tilt_rate_rad_s = kv.num("unstable_tilt_rate_rad_s", x.unstable_tilt_rate_rad_s);
+  x.ref_aware_rate = kv.num("ref_aware_rate", x.ref_aware_rate ? 1 : 0) != 0;   // V2.11: ABS_RATE relative to the reference tilt rate
   x.unstable_debounce_samples = (int)kv.num("unstable_debounce_samples", x.unstable_debounce_samples);
   x.ref_aware = kv.num("ref_aware_unstable", x.ref_aware ? 1 : 0) != 0;
   x.unstable_hard_tilt_rad = kv.num("unstable_hard_tilt_rad", x.unstable_hard_tilt_rad);
@@ -182,7 +193,7 @@ Site Site::from_config(const Config& cfg) {
   static const char* known[] = {"entry_fsm_allowed", "oem_lowcmd_confirmed", "oem_lowcmd_expected_writers", "iface", "run_s", "authority", "ref_mode", "tts", "tts_volume", "max_run_s", "max_authority", "ramp_s", "end_hold_s", "allow_partial_authority",
       "watchdog_s", "max_entry_tilt_rad", "quiescent_dq", "min_state_hz", "state_stale_s", "state_frozen_ticks", "limit_fault_tol_rad", "speed_fault_frac", "unknown_speed_limit",
       "torque_meas_fault_frac", "torque_meas_fault_ticks", "max_tilt_rad", "max_gyro_rad_s", "pos_margin_rad", "target_speed_frac", "torque_cmd_frac", "diverge_rad", "diverge_ticks",
-      "loop_overrun_factor", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
+      "loop_overrun_factor", "limit_fault_tol_waist_rad", "noresp_err_rad", "noresp_approach_rad_s", "noresp_cmd_step_rad", "noresp_ref_speed_rad_s", "noresp_ref_err_rad", "noresp_hard_rad", "noresp_track_err_rad", "noresp_track_rms_rad", "ref_aware_rate", "fallen_tilt_rad", "unstable_tilt_rad", "unstable_soft_tilt_rad", "unstable_gyro_rad_s", "unstable_tilt_rate_rad_s", "unstable_debounce_samples", "ref_aware_unstable", "unstable_hard_tilt_rad", "ref_dev_rad", "ref_dev_min_tilt_rad", "ref_dev_growth_rad_s", "ref_max_age_s", "attitude_max_age_s",
       "l2b_hold_s", "exit_confirm_timeout_s", "exit_fsm_poll_s", "exit_dwell_s", "exit_stable_window_s", "exit_min_stable_polls", "exit_mismatch_fail_s", "exit_unconfirmed_hold_s",
       "exit_hold_gain_scale", "exit_owner_timeout_s", "log_preroll_s", "log_post_exit_s", "log_obs", "log_state_stream", "log_mode", "log_trace_hz", "log_fault_pre_s", "log_fault_post_s", "log_min_free_mb", "guard_torque_ff", "lead_in_s", "settle_stable_s", "settle_timeout_s", "announce_wait_s", "announce_max_s", "log_keep_runs", "log_max_mb", "announce_s_per_char", "standby_max", "package_id"};
   for (auto& kvp : kv.m) {

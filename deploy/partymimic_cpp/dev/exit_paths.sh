@@ -1155,9 +1155,51 @@ PY
   check "L2+B in SELECT_WAIT: selection cancelled, nothing sent" 'log_has "dance selection cancelled (L2+B)" && sim_has "TTS.*阻尼模式"'
   stop_env
 }
+scn_noresp() {
+  echo "== S60 (V2.11) reference-aware NO_RESPONSE: --sim injections into the DETECTOR input only (the policy and the robot are untouched); joint 8 = right_hip_yaw_joint, inject tick 60"
+  local R
+  local kind
+  for kind in noresp_stuck noresp_hard; do
+    export PM_SIM_INJECT="$kind:60"; export PM_SIM_INJECT_JOINT=8
+    go_run nr_$kind -- --run-s 4.0 --ref-mode paused
+    unset PM_SIM_INJECT PM_SIM_INJECT_JOINT
+    check "[$kind] NO_RESPONSE exit (rc=10 -> EXITED_WALKRUN)" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 40 && sleep 1 && [ "$(rj .summary.fault)" = NO_RESPONSE ] && [ "$(rj .summary.result)" = EXITED_WALKRUN ]'
+    check "[$kind] exit reason carries the per-joint counters (joint name, err, dq, approach, cmd_step, ref_speed, ref_err, streak)" 'grep -q "NO_RESPONSE.*right_hip_yaw_joint err .* dq .* appr .* cmd_step .* ref_spd .* ref_err .* cnt " "$(latest_report)/run_report.json" && grep -q "SIM INJECT $kind at tick 60" "$(latest_report)/console.log"'
+  done
+  check "[noresp_stuck] dynamic rule fired: static command (1.7 rad off), joint not approaching, streak 8" 'R=$(ls -d /tmp/pm_logs_nr_noresp_stuck/runs/*/ | tail -1); grep -q "not approaching the command" "${R}run_report.json" && grep -q "right_hip_yaw_joint err 1.70 dq 0.00 appr 0.00 cmd_step 0.00 ref_spd 0.00 .* cnt 8" "${R}run_report.json"'
+  check "[noresp_hard] absolute emergency fired although the joint was approaching (dynamic streak stayed 0): 2.8 rad > 2.5" 'R=$(ls -d /tmp/pm_logs_nr_noresp_hard/runs/*/ | tail -1); grep -q "ABSOLUTE emergency" "${R}run_report.json" && grep -q "appr 5.00 .* cnt 0" "${R}run_report.json"'
+  for kind in noresp_slewcmd noresp_slewref noresp_approach noresp_reflead; do
+    export PM_SIM_INJECT="$kind:60"; export PM_SIM_INJECT_JOINT=8
+    go_run nr_$kind -- --run-s 4.0 --ref-mode paused
+    unset PM_SIM_INJECT PM_SIM_INJECT_JOINT
+    check "[$kind] must NOT fault (joint > 1.5 rad off its command but exempt): run COMPLETED rc=0, fault NONE" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && sleep 1 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .summary.fault)" = NONE ] && grep -q "SIM INJECT $kind at tick 60" "$(latest_report)/console.log"'
+    check "[$kind] run_report noresp stats: command error > 1.5 seen, longest dynamic streak < 8" 'jq -e ".noresp_stats.max_cmd_err_rad > 1.5 and .noresp_stats.max_streak_ticks < 8" "$(latest_report)/run_report.json" >/dev/null'
+  done
+  export PM_SIM_INJECT="noresp_tracklost:60"; export PM_SIM_INJECT_JOINT=8
+  go_run nr_tracklost -- --run-s 4.0 --ref-mode paused
+  unset PM_SIM_INJECT PM_SIM_INJECT_JOINT
+  check "[noresp_tracklost] command followed but 1.4 rad off the reference for 8 ticks -> NO_RESPONSE with a TRACKING_LOST reason (rc=10)" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 40 && sleep 1 && [ "$(rj .summary.fault)" = NO_RESPONSE ] && jq -r .summary.exit_reason "$(latest_report)/run_report.json" | grep -q "TRACKING_LOST: joint right_hip_yaw_joint"'
+  stop_env
+}
+scn_refrate() {
+  echo "== S61 (V2.11) ABS_RATE is reference-relative: a fast torso rotation WITH the reference (sim: published reference := measured attitude, roll ramp 0.36 rad in 0.1 s = 3.6 rad/s > 3.0) must not fire; ref_aware_rate=0 (legacy) fires"
+  local C
+  export PM_SIM_INJECT="refrot:0"
+  go_run refrate --tilt-ramp 3.0,0.36,0.1 -- --run-s 6.0 --ref-mode running
+  unset PM_SIM_INJECT
+  check "reference rotates with the robot: no UNSTABLE, run COMPLETED rc=0 (fault NONE)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && sleep 1 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .summary.fault)" = NONE ]'
+  check "tilt_judge stats: reference valid during the ramp, reference tilt rate > 3 rad/s, robot tilt > 0.30 rad, no trigger" 'jq -e ".tilt_judge.stats.samples_ref_valid > 20 and .tilt_judge.stats.max_ref_tilt_rate_rad_s > 3.0 and .tilt_judge.stats.max_tilt_rad > 0.3 and .tilt_judge.ref_aware_rate == true" "$(latest_report)/run_report.json" >/dev/null'
+  stop_env
+  C=$(cfg_case refrate_legacy); sed -i 's/^  log_mode: compact/  log_mode: compact\n  ref_aware_rate: 0/' "$C/config.yaml"
+  export PM_SIM_INJECT="refrot:0"
+  PM_ROOT="$C" go_run refrate_legacy --tilt-ramp 3.0,0.36,0.1 -- --run-s 6.0 --ref-mode running
+  unset PM_SIM_INJECT
+  check "legacy (config ref_aware_rate=0): the same motion fires UNSTABLE[ABS_RATE] -> EXITED_WALKRUN rc=10" 'waitfor "$LG/service.log" "RUN FINISHED rc=10" 40 && sleep 1 && [ "$(rj .summary.fault)" = UNSTABLE ] && grep -q "ABS_RATE" "$(latest_report)/run_report.json"'
+  stop_env
+}
 [ -f "$HERE/dev/audio_scn.sh" ] && . "$HERE/dev/audio_scn.sh"   # V2.6.1 dance music + LED strip scenarios (audio_sync audio_offset audio_exits audio_crash_recover audio_faults audio_repeat audio_realtime audio_light_hold)
 [ -f "$HERE/dev/log_scn.sh" ] && . "$HERE/dev/log_scn.sh"   # V2.6 log-system scenarios (logc_complete logc_fault logc_full logc_compat)
-SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch)
+SCN=("$@"); [ ${#SCN[@]} -eq 0 ] && SCN=(clean abort_ready abort_run guardian fault blocked term rival fsm_change unstable oem_fall recovery_fail estop l2b race rpc_delay inject release arm_fail caps commloss start_sh guardian_fatal log_complete log_clips log_events log_async log_crash modes settle leadin standby dds timeline announce_wait cancel_wait estop_wait fsm_wait term_wait admission_fail residue config switch noresp refrate)
 # V2.6.2: scenarios that analyse the 50 Hz trace / obs.bin / state_stream (bit-exact replay, per-tick columns) need the FULL log set: they run on a private package copy with log_mode: full (compact is the default
 # and writes none of these files). Everything else runs on the shipped config (compact).
 FULL_SCN=" log_complete log_clips log_events log_async log_crash leadin settle timeline "

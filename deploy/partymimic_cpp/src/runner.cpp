@@ -239,6 +239,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   };
   if (!standby) open_runlog();
   GuardConfig gcfg = site.guard;
+  if (cli_diverge) gcfg.noresp_err_rad = diverge_rad;  // V2.11: the CLI override applies to the dynamic rule as well
   gcfg.torque_ff = a.has("--no-torque-ff") ? false : (gcfg.torque_ff || a.has("--torque-ff"));  // P5.3 option (default off): training-equivalent torque as LowCmd.tau
   // P5.3: the clip robust_d was trained on starts with 1 s of frozen first frame (ssb_padded); running modes replay that in memory. motion.bin (frozen hash) is untouched.
   const RunTimeline tl = plan_timeline(motion, ref_mode == "running", run_s, site.lead_in_s, end_hold_s);  // V1.5.1: ONE function plans the window (also checked by selfcheck): lead-in + whole clip + last-frame hold
@@ -246,6 +247,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
   const int lead_in_frames = tl.lead_in_frames;
   const Motion motion_run = motion.with_lead_in(lead_in_frames);
   SafetyGuard guard(params, gcfg);
+  NoRespDetector noresp(gcfg, params.names);  // V2.11: reference-aware NO_RESPONSE (see pm/guard.hpp)
   SessionConfig scfg;
   site.apply_to(scfg);
   scfg.lock_path = lock_path; scfg.estop_file = estop_file; scfg.entry_allowed = allowed;
@@ -468,9 +470,9 @@ int run_runner(int argc, char** argv, const Paths& P0) {
       snprintf(sb, sizeof sb,
                "\"site\":{\"pos_margin_rad\":%.6g,\"target_speed_frac\":%.6g,\"torque_cmd_frac\":%.6g,\"state_stale_s\":%.6g,\"limit_fault_tol_rad\":%.6g,\"speed_fault_frac\":%.6g,\"torque_meas_fault_frac\":%.6g,\"torque_meas_fault_ticks\":%d,"
                "\"max_tilt_rad\":%.6g,\"max_gyro_rad_s\":%.6g,\"diverge_rad\":%.6g,\"loop_overrun_factor\":%.6g,\"unstable_tilt_rad\":%.6g,\"unstable_soft_tilt_rad\":%.6g,\"unstable_gyro_rad_s\":%.6g,\"unstable_tilt_rate_rad_s\":%.6g,"
-               "\"fallen_tilt_rad\":%.6g,\"watchdog_s\":%.6g,\"max_entry_tilt_rad\":%.6g,\"exit_dwell_s\":%.6g,\"exit_stable_window_s\":%.6g,\"exit_confirm_timeout_s\":%.6g,\"log_preroll_s\":%.6g,\"log_post_exit_s\":%.6g}",
+               "\"fallen_tilt_rad\":%.6g,\"limit_fault_tol_waist_rad\":%.6g,\"noresp_err_rad\":%.6g,\"noresp_approach_rad_s\":%.6g,\"noresp_cmd_step_rad\":%.6g,\"noresp_ref_speed_rad_s\":%.6g,\"noresp_ref_err_rad\":%.6g,\"noresp_hard_rad\":%.6g,\"noresp_track_err_rad\":%.6g,\"noresp_track_rms_rad\":%.6g,\"diverge_ticks\":%d,\"ref_aware_rate\":%.6g,\"watchdog_s\":%.6g,\"max_entry_tilt_rad\":%.6g,\"exit_dwell_s\":%.6g,\"exit_stable_window_s\":%.6g,\"exit_confirm_timeout_s\":%.6g,\"log_preroll_s\":%.6g,\"log_post_exit_s\":%.6g}",
                gcfg.pos_margin_rad, gcfg.target_speed_frac, gcfg.torque_cmd_frac, gcfg.state_stale_s, gcfg.limit_fault_tol_rad, gcfg.speed_fault_frac, gcfg.torque_meas_fault_frac, gcfg.torque_meas_fault_ticks, gcfg.max_tilt_rad,
-               gcfg.max_gyro_rad_s, gcfg.diverge_rad, gcfg.loop_overrun_factor, site.exit.unstable_tilt_rad, site.exit.unstable_soft_tilt_rad, site.exit.unstable_gyro_rad_s, site.exit.unstable_tilt_rate_rad_s, site.exit.fallen_tilt_rad,
+               gcfg.max_gyro_rad_s, gcfg.diverge_rad, gcfg.loop_overrun_factor, site.exit.unstable_tilt_rad, site.exit.unstable_soft_tilt_rad, site.exit.unstable_gyro_rad_s, site.exit.unstable_tilt_rate_rad_s, site.exit.fallen_tilt_rad, gcfg.limit_fault_tol_waist_rad, gcfg.noresp_err_rad, gcfg.noresp_approach_rad_s, gcfg.noresp_cmd_step_rad, gcfg.noresp_ref_speed_rad_s, gcfg.noresp_ref_err_rad, gcfg.noresp_hard_rad, gcfg.noresp_track_err_rad, gcfg.noresp_track_rms_rad, gcfg.diverge_ticks, site.exit.ref_aware_rate ? 1 : 0,
                site.watchdog_s, site.max_entry_tilt_rad, site.exit.dwell_s, site.exit.stable_window_s, site.exit.confirm_timeout_s, site.log_preroll_s, site.log_post_exit_s);
       std::string args;
       for (int i = 0; i < argc; i++) args += (i ? " " : "") + std::string(argv[i]);
@@ -705,7 +707,12 @@ int run_runner(int argc, char** argv, const Paths& P0) {
     }
     const double t_take = mono();
     double next_t = mono();
-    int div_count = 0;
+    int div_count = 0;  // (kept for the legacy event text only; the detector below holds the real per-joint counters)
+    Vec prev_cmd_q = q_hold;                                   // command of the tick before the last one (V2.11 condition (c))
+    std::array<float, N> prev_ref_jp{}, ref_speed{};          // reference joint positions of the last policy tick / |ref_jp step| * fps (condition (d))
+    bool prev_ref_valid = false, have_prev_ref = false;        // was the dance reference valid at the last policy tick (conditions (e) + TRACKING_LOST)
+    Vec q_inj = q_hold;                                        // DEV ONLY (--sim): measured q at the inject tick (frozen-joint injections)
+    const int inject_joint = getenv("PM_SIM_INJECT_JOINT") ? atoi(getenv("PM_SIM_INJECT_JOINT")) : 8;
     double t_window_end = -1;
     bool first_cmd = true;
     std::unique_ptr<TickRec> rec(new TickRec());
@@ -757,10 +764,36 @@ int run_runner(int argc, char** argv, const Paths& P0) {
         sess.emergency(Fault::JOINT_SPEED, "right_wrist_yaw_joint |dq|=30.46 rad/s > 0.90*22.0 (sim inject)"); fault_row(stc); break;
       }
       if (sess.has_last_cmd()) {
-        double dv = (stc->q - sess.last_cmd_q()).cwiseAbs().maxCoeff();
-        const bool inj_noresp = sim && inject_tick >= 0 && n_ticks >= inject_tick && inject_kind == "noresp";   // DEV ONLY (--sim): the NO_RESPONSE exit seen on the robot (kun), real detector path
-        div_count = (dv > diverge_rad || inj_noresp) ? div_count + 1 : 0;
-        if (div_count >= gcfg.diverge_ticks) { sess.emergency(Fault::NO_RESPONSE, "|q - q_cmd| " + std::to_string(dv) + " rad > " + std::to_string(diverge_rad) + " for 8 ticks (command not followed)"); fault_row(stc); break; }
+        // ---- V2.11 NO_RESPONSE, reference-aware and per joint (pm/guard.hpp NoRespDetector): the state measured NOW against the command sent by the previous
+        // tick, the command step, the reference speed / reference joint positions of the last policy tick. Conditions (a)-(e) per joint, diverge_ticks consecutive
+        // qualifying ticks of ONE joint; the |q - q_cmd| > noresp_hard_rad emergency and the TRACKING_LOST reference-error fallback are kept independently.
+        Vec qe = stc->q, dqe = stc->dq, ce = sess.last_cmd_q(), cpe = prev_cmd_q;
+        std::array<float, N> rs = ref_speed;
+        const std::array<float, N>* rjp = prev_ref_valid ? &prev_ref_jp : nullptr;
+        std::array<float, N> rj_syn;
+        bool force = false;
+        if (sim && inject_tick >= 0 && n_ticks >= inject_tick && inject_kind.rfind("noresp", 0) == 0) {  // DEV ONLY (--sim): frozen / stuck / lagging joint seen by the DETECTOR only
+          if (n_ticks == inject_tick) { q_inj = stc->q; logf("SIM INJECT %s at tick %d (detector input of joint %d only; the policy and the robot are untouched)", inject_kind.c_str(), n_ticks, inject_joint); }
+          const int j = inject_joint >= 0 && inject_joint < N ? inject_joint : 8;
+          const double qf = q_inj[j];
+          const int k = n_ticks - inject_tick;
+          if (inject_kind == "noresp") force = true;  // legacy injection: every joint qualifies (scn_logc_fault)
+          else if (inject_kind == "noresp_stuck") { qe[j] = qf; dqe[j] = 0; ce[j] = qf + 1.7; cpe[j] = ce[j]; }                       // static command, joint frozen -> MUST fault (+8 ticks)
+          else if (inject_kind == "noresp_slewcmd") { qe[j] = qf; dqe[j] = 0; ce[j] = qf - 1.9 + 0.3 * (k % 2); cpe[j] = qf - 1.9 + 0.3 * ((k + 1) % 2); }  // command slews +-0.3 rad/tick, error stays 1.6..1.9 (< 2.5 emergency) -> (c): must NOT fault
+          else if (inject_kind == "noresp_slewref") { qe[j] = qf; dqe[j] = 0; ce[j] = qf + 1.7; cpe[j] = ce[j]; rs[j] = 8.0f; }      // reference joint at 8 rad/s -> (d): must NOT fault
+          else if (inject_kind == "noresp_approach") { qe[j] = qf + 0.1 * k; dqe[j] = 5.0; ce[j] = qf + 1.7 + 0.1 * k; cpe[j] = ce[j] - 0.1; }  // catching up at 5 rad/s -> (b): must NOT fault
+          else if (inject_kind == "noresp_reflead" || inject_kind == "noresp_tracklost") {                                              // synthetic valid reference
+            for (int i = 0; i < N; i++) rj_syn[i] = (float)qe[i];
+            qe[j] = qf; dqe[j] = 0;
+            if (inject_kind == "noresp_reflead") { ce[j] = qf + 1.7; cpe[j] = ce[j]; rj_syn[j] = (float)qf; }       // far from the command, AT the reference -> (e): must NOT fault
+            else { ce[j] = qf; cpe[j] = ce[j]; rj_syn[j] = (float)(qf - 1.4); }     // command followed, 1.4 rad off the reference -> TRACKING_LOST (+8 ticks)
+            rjp = &rj_syn;
+          } else if (inject_kind == "noresp_hard") { qe[j] = qf; dqe[j] = 5.0; ce[j] = qf + 2.8; cpe[j] = ce[j]; }   // approaching (dynamic rule never counts) but 2.8 rad off -> ABSOLUTE emergency (+8 ticks)
+        }
+        const NoRespVerdict nv = noresp.update(qe, dqe, ce, cpe, rs, rjp, force);
+        div_count = nv.ticks;
+        if (nv.fault) { sess.emergency(Fault::NO_RESPONSE, noresp.reason(nv)); fault_row(stc); break; }
+        prev_cmd_q = sess.last_cmd_q();
       }
       double el = mono() - t_take;
       sess.set_tick(n_ticks, el);
@@ -773,7 +806,19 @@ int run_runner(int argc, char** argv, const Paths& P0) {
         fault_row(stc);
         break;
       }
-      sess.set_reference(ref_mode == "running" && po.motion_t > lead_in_frames && t_window_end < 0, po.ref_rq, (uint64_t)n_ticks);  // V1.6 A1: reference pelvis attitude for the stability judge (valid = dance running, not lead-in / hold)
+      const bool ref_valid = ref_mode == "running" && po.motion_t > lead_in_frames && t_window_end < 0;
+      if (sim && inject_tick >= 0 && n_ticks >= inject_tick && inject_kind == "refrot") {  // DEV ONLY (--sim): the published reference = the MEASURED attitude (the reference "rotates with the robot")
+        if (n_ticks == inject_tick) logf("SIM INJECT refrot at tick %d: reference attitude := measured attitude while the dance reference is valid", n_ticks);
+        std::array<float, 4> mq;
+        for (int i = 0; i < 4; i++) mq[i] = (float)stc->quat[i];
+        sess.set_reference(ref_valid, mq, (uint64_t)n_ticks);
+      } else
+      sess.set_reference(ref_valid, po.ref_rq, (uint64_t)n_ticks);  // V1.6 A1: reference pelvis attitude for the stability judge (valid = dance running, not lead-in / hold)
+      {  // V2.11: reference joint speed of the last two reference frames the policy has seen (condition (d) of NO_RESPONSE) + the reference of this tick for the next judgement
+        const double fps = motion.fps > 0 ? motion.fps : 50.0;
+        for (int i = 0; i < N; i++) ref_speed[i] = (float)(have_prev_ref ? std::fabs(po.ref_jp[i] - prev_ref_jp[i]) * fps : 0.0);
+        prev_ref_jp = po.ref_jp; prev_ref_valid = ref_valid; have_prev_ref = true;
+      }
       if (sim && inject_tick >= 0 && n_ticks == inject_tick) {  // DEV ONLY (--sim, env PM_SIM_INJECT): exercise the fault exits on the loopback robot
         if (inject_kind == "nan") po.q_target[3] = NAN;
         else if (inject_kind == "overrun") sleep_s(0.075);
@@ -910,6 +955,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
          "\"t_mono\":{" + jnum("runner_start", t_start_mono) + "," + jnum("report", mono()) + "," + jnum("wall_minus_mono", wall() - mono()) + "},";
   rep += "\"fault_events\":" + fev + ",\"admission\":" + items_json(items) + "," + jnum("frames_sent", (double)sess.n_sent()) + "," + jnum("control_ticks", n_ticks) + "," + jnum("first_cmd_step_rad", first_cmd_step) + "," +
          jnum("first_cmd_authority", first_cmd_auth) + "," +
+         "\"noresp_stats\":{" + jnum("max_cmd_err_rad", noresp.max_err) + "," + jnum("max_streak_ticks", noresp.max_streak) + "," + jnum("max_ref_err_rad", noresp.max_ref_err) + "," + jnum("max_ref_rms_rad", noresp.max_ref_rms) + "," + jnum("max_track_streak_ticks", noresp.max_track_streak) + "}," +
          "\"guard_stats\":{" + jnum("cmds", (double)guard.stats.cmds) + "," + jnum("pos_clipped", (double)guard.stats.pos_clipped) + "," + jnum("slew_clipped", (double)guard.stats.slew_clipped) + "," + jnum("torque_clipped", (double)guard.stats.torque_clipped) + "," +
          jnum("max_dq_ratio", guard.stats.max_dq_ratio) + "," + jnum("max_tau_ratio", guard.stats.max_tau_ratio) + "," + jnum("max_tilt", std::max(guard.stats.max_tilt, sess.max_tilt_seen())) + "," + jnum("max_tilt_ticks_only", guard.stats.max_tilt) + "," + jnum("max_gyro", std::max(guard.stats.max_gyro, sess.max_gyro_xy_seen())) + "," + jnum("max_gyro_ticks_only", guard.stats.max_gyro) + "," + jnum("min_q_margin", guard.stats.min_q_margin) + "},\"tilt_judge\":" + sess.tilt_judge_json() + "}";  // V1.6 A1: tilt_judge = limits in force + max gravity error / min margins of the run
   write_atomic(run_dir + "/run_report.json", rep);  // first version: the service announces the result from it at once (voice does not wait for the post-exit recording)

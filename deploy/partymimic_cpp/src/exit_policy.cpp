@@ -114,6 +114,8 @@ Stability StabilityMonitor::update(const LinkState& st) {
   }
   double d = NAN;
   dev_rate = 0;
+  double ref_rate = 0;  // V2.11: d(reference tilt)/dt over the same ~40 ms window (0 = history too short / no reference -> the rate criterion stays absolute)
+  ref_tilt_rate = NAN;
   bool dev_rate_ok = false;   // the growth criterion needs >= 15 ms of error history (the first 15 ms after a reference (re)appears cannot trip REF_DEV)
   if (use_ref) {
     double g[3];
@@ -123,11 +125,17 @@ Stability StabilityMonitor::update(const LinkState& st) {
     while (dhist_.size() > 2 && st.arrival - dhist_[1].first >= 0.040) dhist_.pop_front();
     dev_rate_ok = false;
     if (dhist_.size() >= 2 && st.arrival - dhist_.front().first >= 0.015) { dev_rate = (d - dhist_.front().second) / (st.arrival - dhist_.front().first); dev_rate_ok = true; }
+    rhist_.push_back({st.arrival, ra.tilt});
+    while (rhist_.size() > 2 && st.arrival - rhist_[1].first >= 0.040) rhist_.pop_front();
+    if (rhist_.size() >= 2 && st.arrival - rhist_.front().first >= 0.015) ref_rate = (ra.tilt - rhist_.front().second) / (st.arrival - rhist_.front().first);
+    ref_tilt_rate = ref_rate;
+    max_ref_tilt_rate = std::max(max_ref_tilt_rate, std::fabs(ref_rate));
     n_ref_used++;
     max_dev = std::max(max_dev, d); max_ref_tilt = std::max(max_ref_tilt, ra.tilt); max_excess = std::max(max_excess, t - ra.tilt);
     if (t > c_.ref_dev_min_tilt_rad) min_margin_dev = std::min(min_margin_dev, c_.ref_dev_rad - d);
   } else {
     dhist_.clear();  // a reference that comes back must not inherit a stale error history
+    rhist_.clear();
     min_margin_limit = std::min(min_margin_limit, c_.unstable_tilt_rad - t);
   }
   n_samples++;
@@ -137,23 +145,32 @@ Stability StabilityMonitor::update(const LinkState& st) {
   const bool fallen = t > c_.fallen_tilt_rad;
   const bool hard = t > c_.unstable_hard_tilt_rad;                                                     // absolute, never reference dependent
   const bool ref_dev = use_ref && t > c_.ref_dev_min_tilt_rad && d > c_.ref_dev_rad && (dev_rate_ok || c_.ref_dev_growth_rad_s <= -2.0) && dev_rate >= c_.ref_dev_growth_rad_s;
-  const bool abs_rate = t > c_.unstable_soft_tilt_rad && (gyro_xy > c_.unstable_gyro_rad_s || (c_.unstable_tilt_rate_rad_s > 0 && tilt_rate > c_.unstable_tilt_rate_rad_s));
+  // V2.11 rate criterion: REFERENCE-RELATIVE while a valid reference exists (tilt_rate - ref_tilt_rate > limit: the reference pelvis rotating with the robot is
+  // the dance, not a fall) plus the kept absolute rule above unstable_tilt_rad. No valid reference or ref_aware_rate=false: the old absolute rule.
+  const bool rate_on = c_.unstable_tilt_rate_rad_s > 0;
+  const bool rel = use_ref && c_.ref_aware_rate;
+  const bool rate_rel = rel && tilt_rate - ref_rate > c_.unstable_tilt_rate_rad_s;
+  const bool rate_abs = tilt_rate > c_.unstable_tilt_rate_rad_s;
+  const bool rate_fire = rate_on && (rel ? (rate_rel || (t > c_.unstable_tilt_rad && rate_abs)) : rate_abs);
+  if (rate_on && t > c_.unstable_soft_tilt_rad) min_margin_rate = std::min(min_margin_rate, c_.unstable_tilt_rate_rad_s - (rel ? tilt_rate - ref_rate : tilt_rate));
+  const bool abs_rate = t > c_.unstable_soft_tilt_rad && (gyro_xy > c_.unstable_gyro_rad_s || rate_fire);
   const bool limit = !use_ref && t > c_.unstable_tilt_rad;                                              // no usable reference: the old conservative fixed limit
   const bool unstable = hard || ref_dev || abs_rate || limit;
   n_fallen_ = fallen ? n_fallen_ + 1 : 0;
   n_unstable_ = unstable ? n_unstable_ + 1 : 0;
-  char b[420];
+  char b[600];
   if (n_fallen_ >= c_.unstable_debounce_samples) {
     snprintf(b, sizeof b, "fallen: tilt %.2f rad > %.2f", t, c_.fallen_tilt_rad);
     detail_ = b;
     level_ = Stability::FALLEN;
-    trig_ = TiltTrigger{TiltRule::FALLEN, use_ref, t, ra.tilt, d, dev_rate, gyro_xy, tilt_rate, age, st.arrival};
+    trig_ = TiltTrigger{TiltRule::FALLEN, use_ref, t, ra.tilt, d, dev_rate, gyro_xy, tilt_rate, use_ref ? ref_rate : NAN, age, st.arrival};
   } else if (n_unstable_ >= c_.unstable_debounce_samples) {
     const TiltRule rule = hard ? TiltRule::HARD : ref_dev ? TiltRule::REF_DEV : abs_rate ? TiltRule::ABS_RATE : TiltRule::LIMIT;
-    trig_ = TiltTrigger{rule, use_ref, t, use_ref ? ra.tilt : NAN, d, dev_rate, gyro_xy, tilt_rate, age, st.arrival};
-    snprintf(b, sizeof b, "unstable[%s]: tilt %.2f rad, ref tilt %.2f, gravity err %.2f rad (d/dt %.2f), |gyro_xy| %.2f rad/s, tilt rate %.2f rad/s (limits: hard cap tilt>%.2f | ref: err>%.2f & tilt>%.2f & growth>=%.2f | tilt>%.2f & gyro>%.2f / rate>%.2f | no valid ref: tilt>%.2f; ref %s)",
-             tilt_rule_name(rule), t, use_ref ? ra.tilt : -1.0, use_ref ? d : -1.0, dev_rate, gyro_xy, tilt_rate, c_.unstable_hard_tilt_rad, c_.ref_dev_rad, c_.ref_dev_min_tilt_rad, c_.ref_dev_growth_rad_s,
-             c_.unstable_soft_tilt_rad, c_.unstable_gyro_rad_s, c_.unstable_tilt_rate_rad_s, c_.unstable_tilt_rad, use_ref ? "valid" : "NOT valid -> fixed limit");
+    trig_ = TiltTrigger{rule, use_ref, t, use_ref ? ra.tilt : NAN, d, dev_rate, gyro_xy, tilt_rate, use_ref ? ref_rate : NAN, age, st.arrival};
+    snprintf(b, sizeof b, "unstable[%s]: tilt %.2f rad, ref tilt %.2f, gravity err %.2f rad (d/dt %.2f), |gyro_xy| %.2f rad/s, tilt rate %.2f rad/s, ref tilt rate %.2f rad/s (rate rule %s; limits: hard cap tilt>%.2f | ref: err>%.2f & tilt>%.2f & growth>=%.2f | tilt>%.2f & gyro>%.2f / rate>%.2f%s | tilt>%.2f & abs rate>%.2f | no valid ref: tilt>%.2f; ref %s)",
+             tilt_rule_name(rule), t, use_ref ? ra.tilt : -1.0, use_ref ? d : -1.0, dev_rate, gyro_xy, tilt_rate, use_ref ? ref_rate : -1.0, rel ? "reference-relative" : "absolute",
+             c_.unstable_hard_tilt_rad, c_.ref_dev_rad, c_.ref_dev_min_tilt_rad, c_.ref_dev_growth_rad_s, c_.unstable_soft_tilt_rad, c_.unstable_gyro_rad_s, c_.unstable_tilt_rate_rad_s,
+             rel ? " minus ref tilt rate" : "", c_.unstable_tilt_rad, c_.unstable_tilt_rate_rad_s, c_.unstable_tilt_rad, use_ref ? "valid" : "NOT valid -> fixed limit");
     detail_ = b;
     level_ = Stability::UNSTABLE;
   } else level_ = Stability::OK;
@@ -164,10 +181,10 @@ std::string StabilityMonitor::trigger_json() const {
   char b[900];
   snprintf(b, sizeof b,
            "\"monitor\":\"%s\",\"level\":\"%s\",\"rule\":\"%s\",\"ref_valid\":%s,\"tilt_rad\":%.4f,\"ref_tilt_rad\":%.4f,\"gravity_err_rad\":%.4f,\"gravity_err_rate_rad_s\":%.3f,\"tilt_minus_ref_rad\":%.4f,"
-           "\"gyro_xy_rad_s\":%.3f,\"tilt_rate_rad_s\":%.3f,\"ref_age_ms\":%.1f,\"limits\":{\"hard_tilt_rad\":%.3f,\"ref_dev_rad\":%.3f,\"ref_dev_min_tilt_rad\":%.3f,\"ref_dev_growth_rad_s\":%.3f,\"soft_tilt_rad\":%.3f,\"gyro_rad_s\":%.3f,"
+           "\"gyro_xy_rad_s\":%.3f,\"tilt_rate_rad_s\":%.3f,\"ref_tilt_rate_rad_s\":%.3f,\"ref_age_ms\":%.1f,\"limits\":{\"hard_tilt_rad\":%.3f,\"ref_dev_rad\":%.3f,\"ref_dev_min_tilt_rad\":%.3f,\"ref_dev_growth_rad_s\":%.3f,\"soft_tilt_rad\":%.3f,\"gyro_rad_s\":%.3f,"
            "\"tilt_rate_rad_s\":%.3f,\"fixed_limit_tilt_rad\":%.3f,\"fallen_tilt_rad\":%.3f,\"debounce_samples\":%d}",
-           name_.c_str(), level_ == Stability::FALLEN ? "FALLEN" : level_ == Stability::UNSTABLE ? "UNSTABLE" : "OK", tilt_rule_name(trig_.rule), trig_.ref_used ? "true" : "false", trig_.tilt, js(trig_.ref_tilt), js(trig_.dev), js(trig_.dev_rate),
-           std::isfinite(trig_.ref_tilt) ? trig_.tilt - trig_.ref_tilt : -999.0, trig_.gyro_xy, trig_.tilt_rate, js(trig_.ref_age_s) * 1e3, c_.unstable_hard_tilt_rad, c_.ref_dev_rad, c_.ref_dev_min_tilt_rad, c_.ref_dev_growth_rad_s,
+           name_.c_str(), level_ == Stability::FALLEN ? "FALLEN" : level_ == Stability::UNSTABLE ? "UNSTABLE" : "OK", tilt_rule_name(trig_.rule), trig_.ref_used ? "true" : "false", c_.ref_aware_rate ? "true" : "false", trig_.tilt, js(trig_.ref_tilt), js(trig_.dev), js(trig_.dev_rate),
+           std::isfinite(trig_.ref_tilt) ? trig_.tilt - trig_.ref_tilt : -999.0, trig_.gyro_xy, trig_.tilt_rate, js(trig_.ref_tilt_rate), js(trig_.ref_age_s) * 1e3, c_.unstable_hard_tilt_rad, c_.ref_dev_rad, c_.ref_dev_min_tilt_rad, c_.ref_dev_growth_rad_s,
            c_.unstable_soft_tilt_rad, c_.unstable_gyro_rad_s, c_.unstable_tilt_rate_rad_s, c_.unstable_tilt_rad, c_.fallen_tilt_rad, c_.unstable_debounce_samples);
   return b;
 }
@@ -176,15 +193,16 @@ std::string tilt_judge_json(const ExitConfig& c, const StabilityMonitor& a, cons
   const long n = std::max(a.n_samples, m.n_samples), nr = std::max(a.n_ref_used, m.n_ref_used);   // the two monitors see (nearly) the same stream: report the busier one
   const double mdev = std::max(a.max_dev, m.max_dev), mrt = std::max(a.max_ref_tilt, m.max_ref_tilt), mex = std::max(a.max_excess, m.max_excess);
   const double mm_dev = std::min(a.min_margin_dev, m.min_margin_dev), mm_hard = std::min(a.min_margin_hard, m.min_margin_hard), mm_lim = std::min(a.min_margin_limit, m.min_margin_limit);
-  char b[1400];
+  const double mm_rate = std::min(a.min_margin_rate, m.min_margin_rate), mrr = std::max(a.max_ref_tilt_rate, m.max_ref_tilt_rate);
+  char b[1500];
   snprintf(b, sizeof b,
-           "{\"ref_aware\":%s,\"config\":{\"unstable_hard_tilt_rad\":%.4f,\"ref_dev_rad\":%.4f,\"ref_dev_min_tilt_rad\":%.4f,\"ref_dev_growth_rad_s\":%.4f,\"ref_max_age_s\":%.4f,\"unstable_tilt_rad\":%.4f,\"unstable_soft_tilt_rad\":%.4f,"
+           "{\"ref_aware\":%s,\"ref_aware_rate\":%s,\"config\":{\"unstable_hard_tilt_rad\":%.4f,\"ref_dev_rad\":%.4f,\"ref_dev_min_tilt_rad\":%.4f,\"ref_dev_growth_rad_s\":%.4f,\"ref_max_age_s\":%.4f,\"unstable_tilt_rad\":%.4f,\"unstable_soft_tilt_rad\":%.4f,"
            "\"unstable_gyro_rad_s\":%.4f,\"unstable_tilt_rate_rad_s\":%.4f,\"unstable_debounce_samples\":%d,\"fallen_tilt_rad\":%.4f},"
            "\"stats\":{\"samples\":%ld,\"samples_ref_valid\":%ld,\"max_tilt_rad\":%.4f,\"max_ref_tilt_rad\":%.4f,\"max_gravity_err_rad\":%.4f,\"max_tilt_minus_ref_rad\":%.4f,"
-           "\"min_margin_gravity_err_rad\":%.4f,\"min_margin_hard_cap_rad\":%.4f,\"min_margin_fixed_limit_rad\":%.4f}}",
-           c.ref_aware ? "true" : "false", c.unstable_hard_tilt_rad, c.ref_dev_rad, c.ref_dev_min_tilt_rad, c.ref_dev_growth_rad_s, c.ref_max_age_s, c.unstable_tilt_rad, c.unstable_soft_tilt_rad, c.unstable_gyro_rad_s,
+           "\"min_margin_gravity_err_rad\":%.4f,\"min_margin_hard_cap_rad\":%.4f,\"min_margin_fixed_limit_rad\":%.4f,\"max_ref_tilt_rate_rad_s\":%.4f,\"min_margin_tilt_rate_rad_s\":%.4f}}",
+           c.ref_aware ? "true" : "false", c.ref_aware_rate ? "true" : "false", c.unstable_hard_tilt_rad, c.ref_dev_rad, c.ref_dev_min_tilt_rad, c.ref_dev_growth_rad_s, c.ref_max_age_s, c.unstable_tilt_rad, c.unstable_soft_tilt_rad, c.unstable_gyro_rad_s,
            c.unstable_tilt_rate_rad_s, c.unstable_debounce_samples, c.fallen_tilt_rad, n, nr, std::max(a.max_tilt, m.max_tilt), nr ? mrt : -1.0, nr ? mdev : -1.0, nr ? mex : -999.0,
-           mm_dev < 1e8 ? mm_dev : 999.0, mm_hard < 1e8 ? mm_hard : 999.0, mm_lim < 1e8 ? mm_lim : 999.0);
+           mm_dev < 1e8 ? mm_dev : 999.0, mm_hard < 1e8 ? mm_hard : 999.0, mm_lim < 1e8 ? mm_lim : 999.0, nr ? mrr : -1.0, mm_rate < 1e8 ? mm_rate : 999.0);
   return b;
 }
 

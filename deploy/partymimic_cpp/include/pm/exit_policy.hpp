@@ -31,6 +31,11 @@ struct ExitConfig {
   double unstable_soft_tilt_rad = 0.30;   // above this AND (gyro or tilt-rate criterion) -> unstable
   double unstable_gyro_rad_s = 8.0;       // |gyro_xy| (roll/pitch rate) criterion
   double unstable_tilt_rate_rad_s = 3.0;  // d(tilt)/dt criterion (0 = off)
+  // V2.11: while a VALID, fresh reference exists the rate criterion is REFERENCE-RELATIVE: tilt_rate - ref_tilt_rate > unstable_tilt_rate_rad_s (the reference
+  // pelvis rotating fast while the robot rotates with it is the dance, not a fall; 2026-12-04 diy_full: tilt rate 3.48 > 3.0 fired on a fast torso motion).
+  // Independent of the reference and always kept: tilt > unstable_tilt_rad AND absolute tilt_rate > the limit (the old rule above 0.40 rad), the gyro criterion,
+  // the hard cap and the fall level. No valid reference = the old absolute rule. false = legacy behaviour.
+  bool ref_aware_rate = true;
   int unstable_debounce_samples = 2;      // consecutive DISTINCT lowstate samples that must agree
   // ---- V1.6 A1: reference-aware instability (the DIY dance itself leans the pelvis to 0.50 rad; a fixed 0.40 tilt limit fired on the dance, not on a fall).
   //   While a VALID, fresh reference is available the fixed `unstable_tilt_rad` is replaced by "the robot's gravity direction deviates from the REFERENCE pelvis gravity direction"
@@ -96,7 +101,7 @@ const char* tilt_rule_name(TiltRule r);
 struct TiltTrigger {  // everything the next log needs at a glance
   TiltRule rule = TiltRule::NONE;
   bool ref_used = false;           // a valid fresh reference was in force at that sample
-  double tilt = 0, ref_tilt = NAN, dev = NAN, dev_rate = NAN, gyro_xy = 0, tilt_rate = 0, ref_age_s = NAN, arrival = 0;
+  double tilt = 0, ref_tilt = NAN, dev = NAN, dev_rate = NAN, gyro_xy = 0, tilt_rate = 0, ref_tilt_rate = 0, ref_age_s = NAN, arrival = 0;
 };
 
 class StabilityMonitor {
@@ -108,15 +113,17 @@ class StabilityMonitor {
   const TiltTrigger& trigger() const { return trig_; }          // the sample that made the level non-OK (valid once level() != OK)
   std::string trigger_json() const;                              // structured version of detail(): rule, measured/reference tilt, gravity error, every limit (events.jsonl `tilt_judge_trigger`)
   double tilt = 0, gyro_xy = 0, tilt_rate = 0;
+  double ref_tilt_rate = NAN;                                        // V2.11: d(reference tilt)/dt over the same window (NAN = no valid reference)
   double max_tilt = 0, max_gyro_xy = 0;  // P5.3: extremes over EVERY sample this monitor saw (including the one that triggered the exit, which never becomes a trace row)
   // V1.6 A1 statistics (run_report.json tilt_judge): over every sample this monitor saw
   double dev = NAN, ref_tilt = NAN, dev_rate = 0;               // current
   bool ref_used = false;
   long n_samples = 0, n_ref_used = 0;
-  double max_dev = 0, max_ref_tilt = 0, max_excess = -10;       // max gravity error / reference tilt / (tilt - reference tilt) while a valid reference was used
+  double max_dev = 0, max_ref_tilt = 0, max_excess = -10, max_ref_tilt_rate = 0;  // max gravity error / reference tilt / (tilt - reference tilt) / reference tilt rate while a valid reference was used
   double min_margin_dev = 1e9;                                   // min of (ref_dev_rad - dev) while the reference was used AND tilt > ref_dev_min_tilt_rad (<0 = would have tripped, ignoring growth/debounce)
   double min_margin_hard = 1e9;                                  // min of (unstable_hard_tilt_rad - tilt), every sample
   double min_margin_limit = 1e9;                                 // min of (unstable_tilt_rad - tilt) while NO valid reference (the old fixed limit)
+  double min_margin_rate = 1e9;                                  // V2.11: min of (unstable_tilt_rate_rad_s - rate criterion actually applied), every sample with tilt > soft
  private:
   ExitConfig c_;
   const RefChannel* ref_;
@@ -128,6 +135,7 @@ class StabilityMonitor {
   TiltTrigger trig_;
   std::deque<std::pair<double, double>> hist_;   // (arrival, tilt)
   std::deque<std::pair<double, double>> dhist_;  // (arrival, gravity error vs reference)
+  std::deque<std::pair<double, double>> rhist_;  // (arrival, reference tilt)  V2.11: reference tilt rate
 };
 std::string tilt_judge_json(const ExitConfig& c, const StabilityMonitor& a, const StabilityMonitor& b);  // config + merged statistics of the two monitors (run_report.json / manifest)
 

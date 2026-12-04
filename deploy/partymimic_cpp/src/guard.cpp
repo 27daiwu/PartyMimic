@@ -36,13 +36,153 @@ bool validate(const GuardConfig& c, std::string& err) {
   if (!(c.diverge_rad >= 0.3 && c.diverge_rad <= 3.0)) return bad("diverge_rad", c.diverge_rad, "[0.3, 3.0]");
   if (!(c.diverge_ticks >= 2 && c.diverge_ticks <= 50)) return bad("diverge_ticks", c.diverge_ticks, "[2, 50]");
   if (!(c.loop_overrun_factor >= 1.5 && c.loop_overrun_factor <= 5.0)) return bad("loop_overrun_factor", c.loop_overrun_factor, "[1.5, 5.0]");
+  // ---- V2.11 reference-aware NO_RESPONSE: every new condition can be switched off (>= 1e6) which restores the legacy single-condition rule
+  auto off_or = [](double v, double lo, double hi) { return v >= NoRespDetector::OFF || (v >= lo && v <= hi); };
+  if (!(c.noresp_err_rad >= 0.3 && c.noresp_err_rad <= 3.0)) return bad("noresp_err_rad", c.noresp_err_rad, "[0.3, 3.0]");
+  if (!off_or(c.noresp_approach_rad_s, 0.05, 5.0)) return bad("noresp_approach_rad_s", c.noresp_approach_rad_s, "[0.05, 5.0] or >= 1e6 (= off, legacy)");
+  if (!off_or(c.noresp_cmd_step_rad, 0.05, 1.0)) return bad("noresp_cmd_step_rad", c.noresp_cmd_step_rad, "[0.05, 1.0] rad per tick or >= 1e6 (= off, legacy)");
+  if (!off_or(c.noresp_ref_speed_rad_s, 1.0, 30.0)) return bad("noresp_ref_speed_rad_s", c.noresp_ref_speed_rad_s, "[1.0, 30.0] rad/s or >= 1e6 (= off, legacy)");
+  if (!off_or(c.noresp_ref_err_rad, 0.1, 3.0)) return bad("noresp_ref_err_rad", c.noresp_ref_err_rad, "[0.1, 3.0] rad or >= 1e6 (= off, legacy)");
+  if (!(c.noresp_hard_rad >= 1.0 && c.noresp_hard_rad <= 4.0)) return bad("noresp_hard_rad", c.noresp_hard_rad, "[1.0, 4.0]");
+  if (!(c.noresp_hard_rad >= c.noresp_err_rad)) return bad("noresp_hard_rad", c.noresp_hard_rad, ">= noresp_err_rad / diverge_rad (the absolute emergency is the outer threshold)");
+  if (!off_or(c.noresp_track_err_rad, 0.3, 3.0)) return bad("noresp_track_err_rad", c.noresp_track_err_rad, "[0.3, 3.0] rad or >= 1e6 (= off)");
+  if (!off_or(c.noresp_track_rms_rad, 0.2, 3.0)) return bad("noresp_track_rms_rad", c.noresp_track_rms_rad, "[0.2, 3.0] rad or >= 1e6 (= off)");
+  // ---- V2.11 JOINT_LIMIT fault tolerance per joint group (the hardware limits themselves are never changed by this)
+  if (!(c.limit_fault_tol_waist_rad >= 0 && c.limit_fault_tol_waist_rad <= 0.2)) return bad("limit_fault_tol_waist_rad", c.limit_fault_tol_waist_rad, "[0, 0.2] (waist_roll / waist_pitch only)");
   return true;
 }
 
 SafetyGuard::SafetyGuard(const Params& p, const GuardConfig& c) : p_(p), c_(c) {
   for (int i = 0; i < N; i++) speed_lim_[i] = p.vel_known[i] ? p.vel_lim[i] : c.unknown_speed_limit;
+  for (int i = 0; i < N; i++) limit_tol_[i] = is_waist_joint(p.names[i]) ? c.limit_fault_tol_waist_rad : c.limit_fault_tol_rad;  // V2.11: tolerance per joint group
   kp_cap_ = p.kp;  // never above the frozen yaml gains
   prev_target_.setZero();
+}
+
+// V2.11: the two waist joints whose MEASURED position may overshoot the hard limit by limit_fault_tol_waist_rad (waist_yaw keeps the general tolerance)
+bool is_waist_joint(const std::string& n) { return n == "waist_roll_joint" || n == "waist_pitch_joint" || n == "waist_roll" || n == "waist_pitch"; }
+
+static double sgn0(double x) { return x > 0 ? 1.0 : x < 0 ? -1.0 : 0.0; }
+static std::string f2s(double v) { if (!std::isfinite(v)) return "nan"; char b[32]; snprintf(b, sizeof b, "%.2f", v); return b; }
+
+// ------------------------------------------------------------------ V2.11 reference-aware NO_RESPONSE detector
+NoRespDetector::NoRespDetector(const GuardConfig& c, const std::vector<std::string>& names) : c_(c), names_(names) {
+  noresp_err_rad = c.noresp_err_rad;
+  for (int i = 0; i < N && i < (int)names.size(); i++) {  // arm joints (shoulder / elbow / wrist) are excluded from the per-joint fallback
+    const std::string& n = names[i];
+    track_joint_[i] = !(n.find("shoulder") != std::string::npos || n.find("elbow") != std::string::npos || n.find("wrist") != std::string::npos);
+  }
+  reset();
+}
+
+void NoRespDetector::reset() {
+  cnt_.fill(0); tcnt_.fill(0); hard_cnt_ = 0; rms_cnt_ = 0; worst_ = -1; worst_err_ = 0; rms_ = NAN;
+  err_.fill(0); dq_.fill(0); appr_.fill(0); step_.fill(0); ref_.fill(0); referr_.fill(NAN);
+}
+
+NoRespVerdict NoRespDetector::update(const Vec& q, const Vec& dq, const Vec& cmd, const Vec& cmd_prev, const std::array<float, N>& ref_speed, const std::array<float, N>* ref_jp, bool force) {
+  NoRespVerdict v;
+  // ---- per-joint numbers of this tick (kept for the reason string)
+  double dv = -1; int hj = -1;
+  for (int i = 0; i < N; i++) {
+    const double e = std::fabs(q[i] - cmd[i]);  // NaN (no finite command for that joint) never counts: every comparison below is false
+    err_[i] = e; dq_[i] = dq[i]; appr_[i] = dq[i] * sgn0(cmd[i] - q[i]); step_[i] = std::fabs(cmd[i] - cmd_prev[i]); ref_[i] = ref_speed[i];
+    if (std::isfinite(e)) max_err = std::max(max_err, e);
+    if (e > dv) { dv = e; hj = i; }
+  }
+  // ---- ABSOLUTE emergency: the legacy rule at the outer threshold, no approach / slew / reference exemptions
+  hard_cnt_ = (dv > c_.noresp_hard_rad) ? hard_cnt_ + 1 : 0;
+  if (hard_cnt_ >= c_.diverge_ticks) {
+    worst_ = hj; worst_err_ = dv;
+    v.fault = true; v.hard = true; v.joint = hj; v.ticks = hard_cnt_;
+    return v;
+  }
+  // ---- reference error (only while a valid dance reference exists): condition (e) of the dynamic rule + the TRACKING_LOST fallback
+  bool have_ref = ref_jp != nullptr;
+  rms_ = NAN;
+  if (have_ref) {
+    double sq = 0;
+    for (int i = 0; i < N; i++) {
+      referr_[i] = std::fabs(q[i] - (*ref_jp)[i]);
+      sq += referr_[i] * referr_[i];
+      max_ref_err = std::max(max_ref_err, std::isfinite(referr_[i]) ? referr_[i] : 0.0);
+      tcnt_[i] = (track_joint_[i] && referr_[i] > c_.noresp_track_err_rad) ? tcnt_[i] + 1 : 0;
+      max_track_streak = std::max(max_track_streak, tcnt_[i]);
+    }
+    rms_ = std::sqrt(sq / N);
+    max_ref_rms = std::max(max_ref_rms, rms_);
+    rms_cnt_ = rms_ > c_.noresp_track_rms_rad ? rms_cnt_ + 1 : 0;
+    max_track_streak = std::max(max_track_streak, rms_cnt_);
+  } else {
+    referr_.fill(NAN); tcnt_.fill(0); rms_cnt_ = 0;
+  }
+  // ---- dynamic, per-joint rule (a) AND (b) AND (c) AND (d) AND (e); the streak of a joint resets as soon as ANY condition fails
+  int best = -1;
+  double best_err = -1;
+  for (int i = 0; i < N; i++) {
+    bool ok = force || (err_[i] > noresp_err_rad && appr_[i] < c_.noresp_approach_rad_s && step_[i] < c_.noresp_cmd_step_rad && ref_[i] < c_.noresp_ref_speed_rad_s &&
+                        (!have_ref || referr_[i] > c_.noresp_ref_err_rad));
+    cnt_[i] = ok ? cnt_[i] + 1 : 0;
+    if (cnt_[i] > max_streak) max_streak = cnt_[i];
+    if (ok && (best < 0 || cnt_[i] > cnt_[best] || (cnt_[i] == cnt_[best] && err_[i] > best_err))) { best = i; best_err = err_[i]; }
+  }
+  if (best >= 0 && cnt_[best] >= c_.diverge_ticks) {
+    v.fault = true; v.joint = best; v.ticks = cnt_[best]; v.forced = force;
+    return v;
+  }
+  // ---- fallback: the joint(s) left the REFERENCE for diverge_ticks ticks although the command error rule did not fire
+  if (have_ref) {
+    int tb = -1;
+    for (int i = 0; i < N; i++) if (tcnt_[i] >= c_.diverge_ticks && (tb < 0 || referr_[i] > referr_[tb])) tb = i;
+    if (tb >= 0) { v.fault = true; v.tracking_lost = true; v.joint = tb; v.ticks = tcnt_[tb]; return v; }
+    if (rms_cnt_ >= c_.diverge_ticks) {
+      tb = 0;
+      for (int i = 1; i < N; i++) if (referr_[i] > referr_[tb]) tb = i;
+      v.fault = true; v.tracking_lost = true; v.rms = true; v.joint = tb; v.ticks = rms_cnt_;
+      return v;
+    }
+  }
+  v.joint = best;
+  v.ticks = best >= 0 ? cnt_[best] : 0;
+  return v;
+}
+
+std::string NoRespDetector::counters_text(int n) const {
+  // the n joints with the longest streaks (ties: the larger error), every one with the numbers of its last evaluation
+  std::vector<int> idx;
+  for (int i = 0; i < N; i++) idx.push_back(i);
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt_[a] != cnt_[b] ? cnt_[a] > cnt_[b] : err_[a] > err_[b]; });
+  std::string s;
+  for (int k = 0; k < n && k < (int)idx.size(); k++) {
+    const int i = idx[k];
+    char b[200];
+    snprintf(b, sizeof b, "%s%s err %s dq %s appr %s cmd_step %s ref_spd %s ref_err %s cnt %d", k ? " | " : "", names_[i].c_str(), f2s(err_[i]).c_str(), f2s(dq_[i]).c_str(), f2s(appr_[i]).c_str(),
+             f2s(step_[i]).c_str(), f2s(ref_[i]).c_str(), f2s(referr_[i]).c_str(), cnt_[i]);
+    s += b;
+  }
+  return s;
+}
+
+std::string NoRespDetector::reason(const NoRespVerdict& v) const {
+  const int i = v.joint >= 0 ? v.joint : 0;
+  char b[220];
+  if (v.tracking_lost) {
+    snprintf(b, sizeof b, "|q - ref_jp| %s rad > %.2g for %d ticks while the reference was valid (robot stopped following the dance)", v.rms ? f2s(rms_).c_str() : f2s(referr_[i]).c_str(),
+             v.rms ? c_.noresp_track_rms_rad : c_.noresp_track_err_rad, v.ticks);
+    std::string s = std::string("TRACKING_LOST: ") + (v.rms ? std::string("RMS over the joints ") : "joint " + names_[i] + " ") + b;
+    if (!v.rms) { snprintf(b, sizeof b, " [limits: one joint > %.2g, RMS > %.2g, ticks=%d]", c_.noresp_track_err_rad, c_.noresp_track_rms_rad, c_.diverge_ticks); s += b; }
+    else { snprintf(b, sizeof b, " [worst %s %s rad]", names_[i].c_str(), f2s(referr_[i]).c_str()); s += b; }
+    return s;
+  }
+  const double e = v.hard ? worst_err_ : err_[i];
+  const std::string head = "|q - q_cmd| " + f2s(e) + " rad > " + f2s(v.hard ? c_.noresp_hard_rad : noresp_err_rad) + " for " + std::to_string(v.ticks) + " ticks (command not followed)";
+  std::string why;
+  if (v.hard) why = " ABSOLUTE emergency (no approach / slew / reference exemption); worst joint " + (worst_ >= 0 ? names_[worst_] : std::string("?")) + " err " + f2s(worst_err_) + " rad";
+  else if (v.forced) why = " SIM INJECT (forced)";
+  else why = "; joint " + names_[i] + " not approaching the command (dq*sign(q_cmd-q) < " + f2s(c_.noresp_approach_rad_s) + " rad/s), static command (step < " + f2s(c_.noresp_cmd_step_rad) +
+            " rad/tick), reference not in a fast transition (< " + f2s(c_.noresp_ref_speed_rad_s) + " rad/s), away from the reference (> " + f2s(c_.noresp_ref_err_rad) + " rad)";
+  snprintf(b, sizeof b, " [limits err>%.2g hard>%.2g ticks=%d]", noresp_err_rad, c_.noresp_hard_rad, c_.diverge_ticks);
+  return head + why + b + "; per-joint (err dq approach cmd_step ref_speed ref_err streak): " + counters_text(3);
 }
 
 Fault SafetyGuard::trip(Fault f, const std::string& detail, double t) {
@@ -74,12 +214,17 @@ Fault SafetyGuard::check_state(const Vec& q, const Vec& dq, const Vec& tau, cons
   double qn = std::sqrt(quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]);
   if (!(qn > 0.9 && qn < 1.1)) { snprintf(b, sizeof b, "IMU quaternion norm %.3f", qn); return trip(Fault::STATE_INVALID, b, t); }
   double qx = quat[1] / qn, qy = quat[2] / qn;
-  // joint position beyond the hard limit (+tol)
-  double worst = -1e9; int wi = 0;
-  for (int i = 0; i < N; i++) { double w = std::max(p_.pos_lo[i] - q[i], q[i] - p_.pos_hi[i]); if (w > worst) { worst = w; wi = i; } }
-  stats.min_q_margin = std::min(stats.min_q_margin, -worst);
-  if (worst > c_.limit_fault_tol_rad) {
-    snprintf(b, sizeof b, "%s q=%.3f outside [%.3f,%.3f] by %.3f", p_.names[wi].c_str(), q[wi], p_.pos_lo[wi], p_.pos_hi[wi], worst);
+  // joint position beyond the hard limit (+tol). V2.11: the tolerance is per joint group (waist_roll / waist_pitch: limit_fault_tol_waist_rad, the G1 waist
+  // overshoots its stop by ~0.08 rad under load); pos_lo / pos_hi themselves (the hardware limits, the command clip) are untouched.
+  double worst = -1e9, worst_over = -1e9; int wi = 0;
+  for (int i = 0; i < N; i++) {
+    const double w = std::max(p_.pos_lo[i] - q[i], q[i] - p_.pos_hi[i]);
+    if (w > worst) { worst = w; wi = i; }
+    stats.min_q_margin = std::min(stats.min_q_margin, -w);
+    worst_over = std::max(worst_over, w - limit_tol_[i]);
+  }
+  if (worst_over > 0) {
+    snprintf(b, sizeof b, "%s q=%.3f outside [%.3f,%.3f] by %.3f (tolerance %.3f)", p_.names[wi].c_str(), q[wi], p_.pos_lo[wi], p_.pos_hi[wi], worst, limit_tol_[wi]);
     return trip(Fault::JOINT_LIMIT, b, t);
   }
   double rmax = 0; int ri = 0;
