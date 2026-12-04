@@ -433,9 +433,9 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 | tym_1 | feasible | **1.00 / 1.00** | **20.5 mm** | 40000 收敛 / PASS | `tym_1_exp_ppfeasible`（R1+B，it30000） |
 | KUN crop | dynfeas | **1.00 / 1.00**（原参考对照到 6000 仍 0.00，到达 0.597） | 45.2 → 44.5 mm | 20000 收敛 / PASS | `kun_v2_exp_ppdynfeas`（L2+A，it20000） |
 | KUN crop | refined_dyn（+mapcheck） | **1.00 / 1.00** | 45.0 → 44.6 mm | 20000 收敛 / PASS | `kun_v2_exp_pprefined_dyn`（R1+Y，it20000） |
-| shuo_ai_ni_full | feasible | 见 TRAINING.md | | | |
+| shuo_ai_ni_full | feasible（rootdyn 裁到 156 s） | **1.00 / 1.00** | 55.4 → **50.2 mm** | 40000 收敛 / PASS（Sim2Sim 15 工况全部 1.00） | `shuo_ai_ni_full_exp_ppfeasible`（L2+X，it40000） |
 
-- **最新 AV 部署包**：`results/_v211/deliver/partymimic_multi_v211_av.zip`（9 支：原 5 支 + tym_1 / TYT / KUN×2；325 MB；EXPERIMENTAL；开发机 check + selfcheck PASS，zip 校验 PASS；sha256 见同名 `.sha256`），只允许进入有保护的真机试验，尚无真机结论。单舞蹈包在各自 `results/<舞蹈>/runs/<run>/deploy/`。
+- **最新 AV 部署包**：`results/_v211/deliver/partymimic_multi_v211_av.zip`（**10 支**：原 5 支 + tym_1 / TYT / KUN×2 / shuo_ai_ni_full；360.6 MB；EXPERIMENTAL；开发机 x86 check + selfcheck PASS（49/0/0），zip 校验 PASS；sha256 `b90923262f08c9926a5c9ed0f277e114fdbecb5ed673c1801532ee20688df507`，同名 `.sha256` / `.admission.json` / `.info.md` / `.size.md` 在旁），只允许进入有保护的真机试验，尚无真机结论。单舞蹈包在各自 `results/<舞蹈>/runs/<run>/deploy/`。五个新模型均已登记到舞蹈库（`./partymimic.sh list`，共 10 条）。
 - **代价与边界**：dynfeas 包播放的是"落地版"舞蹈——TYT 包在自己的参考上 4 工况全部成功（CPU 部署链 MPJPE 38–39 mm、足底穿透 11–14 mm），在原始旋风脚参考上到达 0.553 即停；原重定向的旋风脚 / 抱膝跳对 G1 仍不可达。mapcheck 对 KUN 的存活与 MPJPE 无可测差异（参考层修复：反折 6→0、上臂不一致 51→9 帧）。
 - **是否默认启用精修（结论）**：**不进入默认流水线**。理由：(1) 自碰撞重构有闭环正收益但仅限本来就能跳完的舞蹈（DIY），且 45 mm 变体在 WBST 上有害；(2) dynfeas 以牺牲还原度为代价换取完整执行，只在"稳定完整执行优先"的场景按舞蹈显式启用；(3) balance 无闭环收益，mapcheck 只有参考层证据。默认配方与部署模板保持不变，以上全部为 opt-in EXPERIMENTAL。
 
