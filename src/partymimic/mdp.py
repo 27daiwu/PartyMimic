@@ -63,6 +63,24 @@ class RewardCfg:
     hard joint limits (less target_margin): the deployed guard clamps those targets, so the torque they promise is never sent."""
     target_margin: float = 0.005
     """--wrist_kernel: extra position kernel w_wrist exp(-e / wrist_std^2) on the wrists (e: mean squared error)."""
+    # ---- V2.12 reward ablations (research/v211/real: PD targets 0.5-1.8 rad ahead of the measured joints at 5-10 Hz; wrists 0.6-1.0 rad off) ----
+    # all OFF by default: with these weights at 0 the reward and the terms dict are bit-identical to robust_d_v1.
+    w_target_lead: float = 0.0
+    """V2.12 (a): penalty (NEGATIVE, x dt) w * mean_j |q_target - q| in rad, q_target = default_q + action_alpha * a = the PD setpoint the policy
+    commands in THIS tick and q the measured joint position of the same tick. L1 (not squared) by choice: linear in the 0.5-1.8 rad leads of the
+    real-robot logs, so the gradient does not vanish for the small leads and a constant offset is not ignored."""
+    w_target_lead_rate: float = 0.0
+    """V2.12 (a): penalty (NEGATIVE, x dt) w * mean_j (d lead)^2 on the lead's first difference over one control tick,
+    d lead = action_alpha * (a - a_prev) - qd * CONTROL_DT (q_t - q_{t-1} ~ qd_t * dt: the trainer's reward call has no q_{t-1});
+    i.e. the action-rate term minus the joint's own motion, so a target jump the joint follows is free, a jump it cannot follow is not."""
+    w_wrist_ori: float = 0.0
+    """V2.12 (c): kernel w * exp(-e / wrist_ori_std^2) (x dt) on the two wrist links (tracked bodies with '_wrist_' in the name), e = mean squared
+    SO(3) log error |log(R_ref^T R_sim)|^2 of their orientation vs the re-anchored reference body orientation."""
+    wrist_ori_std: float = 0.3
+    w_wrist_joint: float = 0.0
+    """V2.12 (c): kernel w * exp(-e / wrist_joint_std^2) (x dt) on the 6 wrist joint angles (roll / pitch / yaw of each arm: the joints driving the
+    bodies named *wrist*), e = mean squared error vs the reference joint positions motion.q[f]."""
+    wrist_joint_std: float = 0.3
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -116,6 +134,9 @@ class MDP:
         self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
         self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
         assert cfg.w_wrist == 0 or len(self.wrists) == 2, self.wrists
+        assert cfg.w_wrist_ori == 0 or len(self.wrists) == 2, self.wrists
+        self.wrist_j = sorted({kin.joint_idx[i] for i in range(kin.num_bodies) if "wrist" in kin.body_names[i]})  # V2.12 (c): joints driving the *wrist* bodies
+        assert cfg.w_wrist_joint == 0 or len(self.wrist_j) == 6, self.wrist_j
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
         self.action_alpha: torch.Tensor | None = None  # action scale per joint (rad); set by the trainer for --w_target_limit
@@ -210,6 +231,26 @@ class MDP:
             tgt = self.default_q + self.action_alpha * a
             r_tl = (torch.relu(tgt - (self.kin.q_hi - c.target_margin)) + torch.relu((self.kin.q_lo + c.target_margin) - tgt)).sum(-1)
             r = r + c.w_target_limit * r_tl * CONTROL_DT
+        x12 = {}  # V2.12 opt-in terms; reported in the terms dict only when their weight is on (the default dict stays bit-identical to robust_d_v1)
+        if c.w_target_lead != 0.0 or c.w_target_lead_rate != 0.0:  # (a) PD-target lead of the SAME tick: q_target = default_q + alpha * a vs the measured q
+            lead = (self.default_q + self.action_alpha * a) - q
+            if c.w_target_lead != 0.0:
+                e_lead = lead.abs().mean(-1)  # L1 [rad], mean over joints
+                r = r + c.w_target_lead * e_lead * CONTROL_DT
+                x12["target_lead"] = e_lead
+            if c.w_target_lead_rate != 0.0:
+                e_dlead = ((self.action_alpha * (a - a_prev) - qd * CONTROL_DT) ** 2).mean(-1)  # (d lead / tick)^2, mean over joints
+                r = r + c.w_target_lead_rate * e_dlead * CONTROL_DT
+                x12["target_lead_rate"] = e_dlead
+        if c.w_wrist_ori > 0 or c.w_wrist_joint > 0:  # (c) wrist kernels: the body-position kernel barely sees wrist roll / yaw
+            if c.w_wrist_ori > 0:
+                e_wo = rot_angle_sq(ref_bR[..., self.wrists, :, :], bR[..., self.wrists, :, :]).mean(-1)  # squared SO(3) log error of the two wrist links
+                r = r + c.w_wrist_ori * torch.exp(-e_wo / c.wrist_ori_std**2) * CONTROL_DT
+                x12["e_wrist_ori"] = e_wo
+            if c.w_wrist_joint > 0:
+                e_wj = ((m.q[f][..., self.wrist_j] - q[..., self.wrist_j]) ** 2).mean(-1)  # 6 wrist roll / pitch / yaw angles vs the reference
+                r = r + c.w_wrist_joint * torch.exp(-e_wj / c.wrist_joint_std**2) * CONTROL_DT
+                x12["e_wrist_joint"] = e_wj
         if w_contact > 0:
             fz, rz = bp[..., self.feet, 2], m.body_p[f][..., self.feet, 2]
             rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
@@ -262,7 +303,7 @@ class MDP:
                 "e_root_pos": e_rp,
                 "action_rate": r_rate,
                 "joint_limit": r_lim,
-            }
+            } | x12
         return r
 
     def _pa_track(self, S, f, B, zs2) -> torch.Tensor:

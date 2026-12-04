@@ -74,6 +74,20 @@ parser.add_argument("--std_scale", type=float, default=0.6,
                          "(evaluation keeps SuperMimic's reward)")
 parser.add_argument("--w_target_limit", type=float, default=0.0,
                     help="YTHN: weight (NEGATIVE = penalty, like w_joint_limit) per rad on the PD target beyond the hard joint limits (deployment guard clamps it); 0 = off")
+# ---- V2.12 reward ablations (research/v211/real: PD targets lead the measured joints by 0.5-1.8 rad at 5-10 Hz; wrists 0.6-1.0 rad off the reference).
+# All OFF by default (RewardCfg defaults): robust_d_v1 is bit-identical. Ablation configs: pipeline/configs/train/v12_{lead,rate,rate_hi,wrist}.yaml.
+parser.add_argument("--w_action_rate", type=float, default=-0.1,  # RewardCfg().w_action_rate (the dataclass is imported after the parser)
+                    help="weight (NEGATIVE = penalty) on sum_j (a - a_prev)^2 per tick; -0.1 = the robust_d_v1 value (V2.12 (b) ablation: -0.3 / -1.0)")
+parser.add_argument("--w_target_lead", type=float, default=0.0,
+                    help="V2.12 (a): NEGATIVE penalty weight on the PD-target lead mean_j |default_q + alpha*a - q| [rad] of the same tick; 0 = off")
+parser.add_argument("--w_target_lead_rate", type=float, default=0.0,
+                    help="V2.12 (a): NEGATIVE penalty weight on the lead's first difference per tick mean_j (alpha*(a - a_prev) - qd*dt)^2; 0 = off")
+parser.add_argument("--w_wrist_ori", type=float, default=0.0,
+                    help="V2.12 (c): weight of a wrist ORIENTATION kernel exp(-e / --wrist_ori_std^2) on the two wrist links (squared SO(3) log error vs the reference); 0 = off")
+parser.add_argument("--wrist_ori_std", type=float, default=0.3, help="--w_wrist_ori kernel width [rad]")
+parser.add_argument("--w_wrist_joint", type=float, default=0.0,
+                    help="V2.12 (c): weight of a wrist JOINT-ANGLE kernel exp(-e / --wrist_joint_std^2) on the 6 wrist roll / pitch / yaw joints vs the reference joint positions; 0 = off")
+parser.add_argument("--wrist_joint_std", type=float, default=0.3, help="--w_wrist_joint kernel width [rad]")
 parser.add_argument("--contact_reward", type=float, default=0.25,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
 parser.add_argument("--contact_source", type=str, default="legacy", choices=["legacy", "refine"],
@@ -276,7 +290,9 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
                     w_wrist=args.wrist_kernel, wrist_std=_rc.body_pos_std * _s * args.wrist_std_mult,
-                    w_target_limit=args.w_target_limit))
+                    w_target_limit=args.w_target_limit, w_action_rate=args.w_action_rate,
+                    w_target_lead=args.w_target_lead, w_target_lead_rate=args.w_target_lead_rate,
+                    w_wrist_ori=args.w_wrist_ori, wrist_ori_std=args.wrist_ori_std, w_wrist_joint=args.w_wrist_joint, wrist_joint_std=args.wrist_joint_std))
 mdp.action_alpha = torch.tensor(robot.action_scale_list(), device=dev)
 PA = None
 if PA_CFG.any:  # V2.8: static per-frame tables (hold frames of --pa_sample need no labels); attached to the MDP here, to the simulator after it is built
