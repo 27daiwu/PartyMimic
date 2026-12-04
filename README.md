@@ -447,6 +447,14 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 - **V2.12 指标（仅诊断 / 选模，不新增安全门）**：`pmpipe.metrics12` 全局根路径比、鞋底贴地 / 悬空 / 支撑 P/R、摆动离地、支撑滑移、q_cmd 高频振荡、目标超前量；接入统一验证的 "V2.12 诊断" 段与 `python -m pmpipe.metrics12 --trace <真机 run>`。
 - **筛选 → 40000 队列（无人值守、可断点续跑）**：`research/v212/train/`（tmux `pm_v212_gpuwait` 等待 GPU 恢复后自动运行）：8 个臂先各 2000 轮 + CPU 统一验证，按显式规则（nominal ≥ 0.90 且不低于对照 −0.10，robust 不低于对照 −0.05）决定是否进入 6000 / 20000 / 40000，收敛臂 select → export → Sim2Sim → register → 打包 `partymimic_multi_v212_av`。**GPU 自 2026-12-04 00:13 驱动不匹配，训练尚未开始。**
 
+**V2.12 周末无人值守研究（2026-12-04 晚起；`research/v212/REPORT.md` §8、`STATE.md`）**
+- **关节映射链全链审计：无映射错误**（URDF == mjlab MJCF == GMR xml 轴/零位；SDK 枚举 == npz == policy_params；C++ 直读 SDK 索引；真机腕通道与自身参考相关性最高）。修复两处后处理缺陷：mapcheck 手臂 IK 包络改为同时受**源模型（GMR）范围**约束（此前用 URDF 范围把 KUN 右肩 pitch 绕到 +152°，源最大 +66°）；肘反折修复阈值 88°→80°。`tools/check_joint_mapping.py` 的轴测试改为"子连杆旋转 + 杠杆臂位移"（原测试比较子连杆原点，恒为 0，是空测试）。
+- **shuo_ai_ni_full 5 s 失稳根因**：参考腰部 roll 以 3–4 Hz / 6.7 rad/s 扭摆 + 右肩 23 rad/s 甩臂 → 腰跟踪滞后 → 倾斜 → 晃动（非手臂/映射）。新增 `--pp-smooth-waist SIGMA`（腰/肩参考低通，σ=4：6.7→3.2 rad/s，RMS 0.03 rad）。
+- **diy_full 全片修复**：101 事件/1342 帧；mapcheck 新增 `wide_detect` 预设（逐手可达 0.15 m、胶囊 <10 mm）与**合法编舞交叉免碰撞**（人手也交叉的帧不分离），修复后 IK 再钳制；修复链（wide → contactret → 32 个快窗口 ×1.5 拉伸）作为独立舞蹈 `diy_repair`（QA FAIL，实验臂 `--allow-qa-fail`）。
+- **TYT**：contactret 把跳变成单腿蹲；低跳候选落地倾斜 17°不可训；**C3**（contactret + 帧 60–150 ×1.5 + dynfeas ground yaw 2.5，无腾空，ω_z 3.04）作为独立舞蹈 `tyt_c3`，2000/6000 轮筛选通过（部署的 y6 策略在 C3 上摔倒而新臂存活）。
+- **指标公平性**：对照策略零样本跑在新参考上再比较（`research/v212/metrics/control_on_ref.py`）；根路径改为 |log 比| + 净位移方向余弦（原路径长度比无法区分"过冲"与"跟随更短的原地参考"）。首轮"mpjpe 回退"为跨参考伪影。
+- **筛选结论**：tym_1 / kun_v2 / TYT 接触重定向臂均 CONTINUE；40000 轮 + 多种子（`seed1`/`seed2` 配置）仅对 6000 轮确认的臂执行；部署的 kun_v2_exp_ppdynfeas 基线冻结（library `frozen`），始终在包内。
+
 #### V2.11 实机问题闭环（2026-12-04 首次真机验证 9 组运行；`research/v211/real/`，不入库）
 - **关节映射：无错误**。`tools/check_joint_mapping.py`（+ `pipeline/tests/test_joint_mapping.py`）逐通道核对：npz 关节顺序 == 训练 MJCF == URDF == `policy_params`；URDF FK 与 MJCF FK 在全部 29 通道上一致（零位 < 2 mm，+0.3 rad 位移差 < 2 mm）；限位 URDF == MJCF == 硬件 yaml == `policy_params`；`motion.bin` 的 jp / 根位置 / 根姿态 == padded npz（fp16）；观测布局 1442。真机 9 组运行的前导段中 29 个通道全部朝参考方向运动。"手臂 90° 弯曲"是重定向约定（G1 肘零位 = 前臂水平，人肘屈曲 70–75° 映射到肘 0.2–0.5 rad，肩 roll 外展 30–52°），KUN / KUN v2 / DIY 的手臂对参考误差仅 0.06 / 0.07 / 0.11 rad；TYT、shuo_ai_ni_full 的手腕偏 0.6–1.0 rad 是策略自身输出（训练奖励几乎不约束腕部姿态），不是控制映射错误。
 - **真实部署缺陷（已修复）**：`pipeline/sim2sim/g1_robot.py` 的髋 Roll 为 88 N·m / 32 rad/s（髋 pitch 的值），而 URDF / 硬件 yaml / 训练常量为 **139 N·m / 20 rad/s**，腰 roll/pitch 没有速度限位——C++ 因此把髋 Roll 力矩压低 36 %（每次真机故障时髋 Roll 力矩比 0.88–1.01 已饱和），却允许 60 % 超额速度。已对齐 URDF；10 个库模型的 `policy_params.txt` 用 `tools/patch_params_limits.py` 重写（与重新导出的文件逐字节一致，ONNX / motion.bin 不变）；Sim2Sim 用新限位重新准入：`research/v211/real/readmit/SUMMARY.md`。
