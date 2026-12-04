@@ -34,10 +34,30 @@ JID = dict(pelvis=0, Lhip=1, Rhip=2, spine1=3, Lknee=4, Rknee=5, spine2=6, Lankl
 SMPL_TO_ROBOT = [2, 0, 1]      # SMPL-X body frame: y up / x left / z forward -> robot pelvis frame: x forward / y left / z up
 
 
+# source retarget envelope (GMR g1_mocap_29dof.xml joint ranges, rad; +0.05 margin): tighter than the URDF on shoulder pitch / yaw and the elbow
+_SOURCE_RANGES = {"shoulder_pitch_joint": (-3.0892, 1.149), "shoulder_roll_joint": None, "shoulder_yaw_joint": (-2.0, 2.0), "elbow_joint": (-1.0472, 1.7), "wrist_roll_joint": (-1.97222, 1.97222), "wrist_pitch_joint": (-1.61443, 1.61443), "wrist_yaw_joint": (-1.61443, 1.61443)}
+SOURCE_MARGIN = 0.05
+
+
+def SOURCE_RANGE_ARMS(lo, hi, names=None):
+    """clamp the arm entries of an IK envelope to the source model ranges (+margin); other joints untouched. `lo`/`hi` are (29,) tensors in G1_JOINT_NAMES order."""
+    from pmpipe import motion_fk as MF
+    names = names or MF.G1_JOINT_NAMES; lo = lo.clone(); hi = hi.clone()
+    for i, n in enumerate(names):
+        key = n.replace("left_", "").replace("right_", "")
+        r = _SOURCE_RANGES.get(key)
+        if r is None:
+            continue
+        if key == "shoulder_yaw_joint":                        # left: [-1.4, 2.0], right: [-2.0, 1.4]
+            r = (-1.4, 2.0) if n.startswith("left") else (-2.0, 1.4)
+        lo[i] = torch.maximum(lo[i], torch.tensor(r[0] - SOURCE_MARGIN)); hi[i] = torch.minimum(hi[i], torch.tensor(r[1] + SOURCE_MARGIN))
+    return lo, hi
+
+
 @dataclass
 class MapParams:
     elbow_backfold_deg: float = 95.0       # robot elbow beyond this = folded back (the straight arm is at ~90 deg for the G1 elbow zero convention)
-    elbow_repair_deg: float = 88.0         # backfold repair: compress to <= this
+    elbow_repair_deg: float = 80.0         # backfold repair: compress to <= this (V2.12 audit: 88 left 33-387 frames at 85-93 deg in the references; 80 -> 0)
     limit_margin_deg: float = 2.0          # "at limit" band
     limit_min_frames: int = 3
     jump_deg: float = 45.0
@@ -287,6 +307,10 @@ def repair(M: dict, det: dict, p: MapParams | None = None, log=print) -> dict:
             hu_dir = torch.as_tensor(np.einsum("tij,tkj->tki", Rr[ca:cb], hu_dir)); hf_dir = torch.as_tensor(np.einsum("tij,tkj->tki", Rr[ca:cb], hf_dir))      # human limb directions in the world frame
             wt = torch.as_tensor(ramp)[:, None]
             lo_ = torch.minimum(lo, Q0.min(0).values); hi_ = torch.maximum(hi, Q0.max(0).values)
+            # V2.12 audit: the IK envelope is also bounded by the SOURCE retarget model (GMR g1_mocap_29dof.xml: shoulder pitch <= +1.149, yaw <= 2.0 / 1.4 rad,
+            # elbow <= 1.7): with the URDF limits alone the repair wound the right shoulder pitch to +152 deg on KUN (the source never exceeds +66 deg)
+            src_lo, src_hi = SOURCE_RANGE_ARMS(lo_, hi_)
+            lo_ = torch.maximum(lo_, src_lo); hi_ = torch.minimum(hi_, src_hi)
             x = torch.zeros(Wc - 2, 14, requires_grad=True)
 
             def full(d):

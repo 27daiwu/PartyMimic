@@ -100,16 +100,21 @@ def main():
     # ---- 2. axis / zero: URDF FK vs MJCF FK
     qadr = np.array([m.jnt_qposadr[i] for i in range(1, m.njnt)]); d = mujoco.MjData(m)
     def mj_fk(q):
-        d.qpos[:] = 0; d.qpos[3] = 1.0; d.qpos[qadr] = q; mujoco.mj_kinematics(m, d); return {mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, i): d.xpos[i].copy() for i in range(1, m.nbody)}
+        d.qpos[:] = 0; d.qpos[3] = 1.0; d.qpos[qadr] = q; mujoco.mj_kinematics(m, d)
+        return {mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, i): (d.xmat[i].reshape(3, 3).copy(), d.xpos[i].copy()) for i in range(1, m.nbody)}
     maxdev0 = maxdev = 0.0; worst = None
+    # V2.12 (audit): a revolute joint's child-link ORIGIN lies on its axis and never moves -> a position test on it is vacuous. The axis / sign test uses the
+    # child frame ROTATION at +0.3 rad (URDF vs MJCF, after aligning the zero pose) and the displacement of a point 10 cm out along the child x axis.
     for k, n in enumerate(MF.G1_JOINT_NAMES):
-        q = np.zeros(29); q[k] = 0.3
-        up = urdf_fk(U, {n: 0.3})[U[n]["child"]][1]; up0 = urdf_fk(U, {})[U[n]["child"]][1]
-        mp = mj_fk(q)[U[n]["child"]]; mp0 = mj_fk(np.zeros(29))[U[n]["child"]]
-        dev0 = np.linalg.norm(up0 - mp0); dev = np.linalg.norm((up - up0) - (mp - mp0))
-        maxdev0 = max(maxdev0, dev0); 
-        if dev > maxdev: maxdev, worst = dev, n
-        rows.append((f"channel {k:2d} {n:28s}", "PASS" if dev < 2e-3 and dev0 < 2e-3 else "FAIL", f"zero-pose link offset {dev0 * 1e3:.2f} mm, +0.3 rad displacement difference {dev * 1e3:.2f} mm"))
+        q = np.zeros(29); q[k] = 0.3; ch = U[n]["child"]
+        Ru, pu = urdf_fk(U, {n: 0.3})[ch]; Ru0, pu0 = urdf_fk(U, {})[ch]
+        (Rm, mp), (Rm0, mp0) = mj_fk(q)[ch], mj_fk(np.zeros(29))[ch]
+        dev0 = np.linalg.norm(pu0 - mp0) + np.linalg.norm(Ru0 - Rm0)
+        rot = np.linalg.norm((Ru @ Ru0.T) - (Rm @ Rm0.T))                                   # same rotation (axis + sign + magnitude) -> ~0
+        dev = np.linalg.norm((Ru @ np.array([0.1, 0, 0])) - (Rm @ np.array([0.1, 0, 0])))    # where a point 10 cm along the child x axis ends up
+        maxdev0 = max(maxdev0, dev0)
+        if max(dev, rot) > maxdev: maxdev, worst = max(dev, rot), n
+        rows.append((f"channel {k:2d} {n:28s}", "PASS" if dev < 2e-3 and rot < 2e-3 and dev0 < 4e-3 else "FAIL", f"zero-pose offset {dev0 * 1e3:.2f} mm, +0.3 rad child-frame rotation diff {rot:.1e}, lever-arm displacement diff {dev * 1e3:.2f} mm"))
         if dev >= 2e-3 or dev0 >= 2e-3: fails.append(f"channel {n}: zero {dev0 * 1e3:.1f} mm / axis {dev * 1e3:.1f} mm")
     chk(maxdev < 2e-3 and maxdev0 < 2e-3, "axis / zero: URDF (real robot) vs MJCF (training) FK agree on all 29 channels", f"max zero-pose offset {maxdev0 * 1e3:.2f} mm, max displacement difference {maxdev * 1e3:.2f} mm ({worst})")
     # ---- 3. limits

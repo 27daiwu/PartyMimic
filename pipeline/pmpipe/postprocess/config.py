@@ -81,6 +81,8 @@ class Plan:
     smooth_k: float = 10.0             # spike threshold = max(k * robust sigma of the median-5 residual, smooth_floor_rad)
     smooth_floor_rad: float = 0.05
     smooth_joints: str = "upper"       # upper = waist/arms/wrists (legs are never smoothed: they carry the contacts)
+    smooth_waist_sigma: float = 0.0    # V2.12 (frames at 50 Hz; 0 = off): Gaussian low-pass of the reference waist yaw/roll/pitch + shoulder pitch before the velocity step
+                                       # (shuo_ai_ni_full: a +-0.45 rad waist-roll twist at 3-4 Hz / 6.7 rad/s made the real robot wobble at ~5 s; sigma 4 -> 3.2 rad/s, RMS change 0.03 rad)
     selfcol_clearance_mm: float | None = None   # V2.10 selfcol: one base target clearance for every pair class (None = profile value or the 30 mm default)
     selfcol_adaptive: bool = True               # V2.10 selfcol: per-frame / per-pair target raised for fast approaches (cap 45 mm), relaxed where unreachable (floor 10 mm)
     # ---- V2.11 mapcheck (step `mapcheck`)
@@ -115,7 +117,7 @@ class Plan:
         return dict(steps=list(self.steps), profile=self.profile, status=self.status, experimental_reasons=self.experimental_reasons, ankle_margin=self.ankle_margin, ankle_knee=self.ankle_knee,
                     vel_ratio=self.vel_ratio, root_mode=self.root_mode, ground_mode=self.ground_mode, smooth=dict(sigma=self.smooth_sigma, k=self.smooth_k, floor_rad=self.smooth_floor_rad, joints=self.smooth_joints),
                     selfcol_clearance_mm=self.selfcol_clearance_mm, selfcol_adaptive=self.selfcol_adaptive,
-                    contactret=dict(mode=self.cr_mode, reach_m=self.cr_reach), dyn=dict(mode=self.dyn_mode, vz=self.dyn_vz, tilt_deg=self.dyn_tilt, swing=self.dyn_swing, yaw_rate_cap=self.dyn_yaw), mapcheck=dict(repair=self.map_repair, dir_cos_min=self.map_dir_cos),
+                    contactret=dict(mode=self.cr_mode, reach_m=self.cr_reach), smooth_waist_sigma=self.smooth_waist_sigma, dyn=dict(mode=self.dyn_mode, vz=self.dyn_vz, tilt_deg=self.dyn_tilt, swing=self.dyn_swing, yaw_rate_cap=self.dyn_yaw), mapcheck=dict(repair=self.map_repair, dir_cos_min=self.map_dir_cos),
                     tag=self.tag, notes=self.notes)
 
 
@@ -164,7 +166,9 @@ def default_tag(plan: Plan) -> str:
     if "selfcol" in plan.steps and not plan.selfcol_adaptive:
         base += "-fixed"
     if "contactret" in plan.steps and plan.cr_mode != "feet":
-        plan.tag += "-crref"
+        base += "-crref"
+    if plan.smooth_waist_sigma > 0:
+        base += f"-sw{plan.smooth_waist_sigma:g}"
     if "dynfeas" in plan.steps:   # V2.11: non-default dynfeas parameters get their own tag (profile `dynfeas` with --pp-dyn-* overrides must not collide with the default output)
         if plan.profile == "custom":
             base += f"-{plan.dyn_mode}"
@@ -207,6 +211,7 @@ def add_flags(p, default_profile_note=True):
     p.add_argument("--pp-dyn-tilt", type=float, default=None, metavar="DEG", help="V2.11 `dynfeas`: pelvis tilt cap (default 30)")
     p.add_argument("--pp-dyn-swing", type=float, default=None, metavar="A", help="V2.11 `dynfeas` ground: swing-leg excursion towards its stance pose (default 0.5)")
     p.add_argument("--pp-dyn-yaw", type=float, default=None, metavar="RAD/S", help="V2.11 `dynfeas`: pelvis yaw-rate cap, 0 = off (default 0)")
+    p.add_argument("--pp-smooth-waist", type=float, default=None, metavar="SIGMA", help="V2.12: Gaussian low-pass (frames) of the reference waist yaw/roll/pitch + shoulder pitch before the velocity step (shuo_ai_ni_full 5 s wobble; 0 = off)")
     p.add_argument("--pp-cr-mode", default=None, choices=["feet", "reference"], help="V2.12 `contactret`: feet = pelvis where the human's feet are (SMPL-X world-root glide removed, default) | reference = keep the reference root path")
 
 
@@ -217,7 +222,7 @@ def plan_from_args(a) -> "Plan | None":
         return None
     try:
         over = dict(root_mode=getattr(a, "pp_root_mode", "xyz") or "xyz", selfcol_clearance_mm=getattr(a, "pp_selfcol_clearance", None), selfcol_adaptive=not getattr(a, "pp_selfcol_fixed", False))
-        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw"), ("map_dir_cos", "pp_map_dir_cos"), ("cr_mode", "pp_cr_mode")):
+        for k, arg in (("dyn_mode", "pp_dyn_mode"), ("dyn_vz", "pp_dyn_vz"), ("dyn_tilt", "pp_dyn_tilt"), ("dyn_swing", "pp_dyn_swing"), ("dyn_yaw", "pp_dyn_yaw"), ("map_dir_cos", "pp_map_dir_cos"), ("cr_mode", "pp_cr_mode"), ("smooth_waist_sigma", "pp_smooth_waist")):
             if getattr(a, arg, None) is not None:
                 over[k] = getattr(a, arg)
         if getattr(a, "pp_map_detect_only", False):

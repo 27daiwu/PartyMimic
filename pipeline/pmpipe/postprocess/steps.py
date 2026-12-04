@@ -100,6 +100,14 @@ def process(M0: dict, plan: Plan, params: str | None = None, log=print, src_path
             log(f"[postprocess] mapcheck: repaired {len(Rm['info']['windows'])} arm window(s), backfold frames {Rm['info']['backfold'].get('changed_frames', 0)}, changed frames {Rm['info']['changed_frames']}")
         else:
             log("[postprocess] mapcheck: nothing to repair" if plan.map_repair else "[postprocess] mapcheck: detection only")
+    if plan.smooth_waist_sigma > 0 and "velocity" in S:
+        from scipy.ndimage import gaussian_filter1d
+        sel = [i for i, n in enumerate(names) if n in ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint", "left_shoulder_pitch_joint", "right_shoulder_pitch_joint")]
+        qb = M["q"].copy(); qs = qb.copy(); qs[:, sel] = gaussian_filter1d(qb[:, sel], plan.smooth_waist_sigma, axis=0, mode="nearest")
+        wr = [names.index("waist_roll_joint")]
+        info["smooth_waist"] = dict(sigma=plan.smooth_waist_sigma, rms_change_rad=float(np.sqrt(((qs - qb) ** 2).mean())), waist_roll_rate_max_before=float(np.abs(np.diff(qb[:, wr], axis=0)).max() * fps), waist_roll_rate_max_after=float(np.abs(np.diff(qs[:, wr], axis=0)).max() * fps))
+        M = with_joints(M, q=qs); touched = True
+        log(f"[postprocess] smooth-waist (sigma {plan.smooth_waist_sigma:g}): waist roll rate max {info['smooth_waist']['waist_roll_rate_max_before']:.1f} -> {info['smooth_waist']['waist_roll_rate_max_after']:.1f} rad/s, RMS change {info['smooth_waist']['rms_change_rad']:.3f} rad")
     if "velocity" in S:
         q, i = VE.limit(M["q"], fps, vlim, plan.vel_ratio, names); M = with_joints(M, q=q); info["velocity"] = i
         log(f"[postprocess] velocity: frames over {plan.vel_ratio}x limit {i['frames_over_before']} -> {i['frames_over_after']} (new {i['new_exceed_frames']}), max change {i['max_change_rad']:.3f} rad")
