@@ -426,6 +426,15 @@ def reconstruct(M: dict, p: DynParams | None = None, col_C=None, log=print) -> d
         info["per_window"].append(info_w)
         log(f"[dynfeas] window {s}-{e} air {info_w.get('air')} ({p.mode}): tilt {info_w['tilt_max_deg'][0]:.1f} -> {info_w['tilt_max_deg'][1]:.1f} deg, pelvis z max {info_w['pelvis_z_max'][0]:.3f} -> {info_w['pelvis_z_max'][1]:.3f} m, "
             f"airborne frames {info_w['airborne_frames'][0]} -> {info_w['airborne_frames'][1]}, max|dq| {info_w['max_dq_deg']:.1f} deg, min clearance {info_w['min_clearance_mm'][0]:.1f} -> {info_w['min_clearance_mm'][1]:.1f} mm, {info_w['seconds']} s")
+    # ---- yaw-rate cap, verified on the OUTPUT (V2.11 real-robot loop): the cap is applied to the source orientation before the windows, but un-tilting a leaned
+    # pelvis (the tilt cap) changes its apparent heading, so the final pelvis yaw rate can exceed the cap (TYT: cap 6 -> 7.9 rad/s).  Re-apply the cap on the solved
+    # root until the output rate is within tolerance (the transform only rotates about world z, so tilt / heights / joints are untouched).
+    yaw_after = float(np.abs(np.gradient(yaw_of(Rn), 1.0 / fps)).max()) if T > 2 else 0.0
+    if p.yaw_rate_cap > 0 and yaw_after > p.yaw_rate_cap * 1.05 + 0.1:
+        rpn, rq_post, ypost = yaw_cap_transform(rpn, mat_to_quat_wxyz(Rn), fps, p.yaw_rate_cap); Rn = SC.quat_wxyz_to_R(rq_post)
+        yinfo["post_pass"] = dict(yaw_rate_max_before=yaw_after, yaw_rate_max_after=float(np.abs(np.gradient(yaw_of(Rn), 1.0 / fps)).max()) if T > 2 else 0.0, offset_final_deg=ypost.get("offset_final_deg"))
+        yaw_after = yinfo["post_pass"]["yaw_rate_max_after"]
+    info["yaw_rate_max"] = [float(np.abs(np.gradient(yaw_of(R0), 1.0 / fps)).max()) if T > 2 else 0.0, yaw_after, p.yaw_rate_cap]
     rq = mat_to_quat_wxyz(Rn)
     info["seconds"] = round(time.time() - t0, 1); info["tilt_max_deg"] = [float(tilt_deg(R0).max()), float(tilt_deg(Rn).max())]
     info["root_orientation_change_deg"] = float(np.degrees(np.arccos(np.clip((np.einsum("tij,tij->ti", Rn, R0).sum(1) - 1) / 2, -1, 1))).max()) if T else 0.0

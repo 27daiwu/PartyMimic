@@ -97,6 +97,17 @@ class TestReconstruct(unittest.TestCase):
         sf = w["runs"][0]["support_foot"]; self.assertIn(sf, (0, 1))
         self.assertLess(np.abs(np.diff(R["root_p"][s:e, 2])).max(), 0.08)  # smooth root height (no bounce): < 8 cm per frame
 
+    def test_yaw_cap_holds_on_the_output(self):
+        # V2.11 real-robot loop: the cap is applied to the source, but the tilt cap re-adds apparent yaw; the output rate must still respect the cap
+        T = 300; t = np.arange(T) / FPS; q = self.M["q"][:1].repeat(T, 0)
+        from scipy.spatial.transform import Rotation as Rot
+        yaw = np.radians(400.0) * (t / t[-1]) ** 2; R = Rot.from_euler("z", yaw[:, None]).as_matrix(); rq = Rot.from_matrix(R).as_quat()[:, [3, 0, 1, 2]]
+        tilt = np.radians(60) * np.clip((np.arange(T) - 100) / 20, 0, 1) * np.clip((250 - np.arange(T)) / 20, 0, 1); R2 = np.einsum("tij,tjk->tik", Rot.from_euler("y", tilt[:, None]).as_matrix(), R)
+        T = min(T, len(self.M["q"])); R2 = R2[:T]; M2 = dict(self.M, root_q=Rot.from_matrix(R2).as_quat()[:, [3, 0, 1, 2]], root_p=self.M["root_p"][:T], q=self.M["q"][:T], jv=self.M["jv"][:T])
+        p = DF.DynParams(yaw_rate_cap=4.0); Rr = DF.reconstruct(M2, p, log=lambda *a: None)
+        y1 = DF.yaw_of(DF.SC.quat_wxyz_to_R(Rr["root_q"])); rate = float(np.abs(np.gradient(y1, 1.0 / FPS)).max())
+        self.assertLessEqual(rate, 4.0 * 1.05 + 0.1, rate); self.assertLessEqual(DF.tilt_deg(DF.SC.quat_wxyz_to_R(Rr["root_q"])).max(), p.tilt_cap_deg + 1.5)
+
     def test_lowjump_mode(self):
         p = DF.DynParams(mode="lowjump", vz_cap=0.8); R = DF.reconstruct(self.M, p, log=lambda *a: None)
         w = R["info"]["per_window"][0]; run = w["runs"][0]; as_, ae = run["air"]
