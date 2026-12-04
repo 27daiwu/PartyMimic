@@ -99,7 +99,8 @@ def simulate(job):
     R = dict(root_p=np.zeros((steps, 3)), root_q=np.zeros((steps, 4)), q=np.zeros((steps, 29)), body=np.zeros((steps, 14, 3)), tilt=np.zeros(steps),
              sat=np.zeros((steps, 29)), tau_peak=np.zeros((steps, 29)), guard_dev=np.zeros(steps),
              pen_a=np.zeros((steps, 4)), pen_b=np.zeros((steps, 4)), clr=np.zeros((steps, 4, 14), np.float32), pxy=np.zeros((steps, 4, 14, 2), np.float32),
-             clr50=np.zeros((steps, 14), np.float32), pxy50=np.zeros((steps, 14, 2), np.float32))
+             clr50=np.zeros((steps, 14), np.float32), pxy50=np.zeros((steps, 14, 2), np.float32),
+             qcmd=np.zeros((steps, 29)), qt=np.zeros((steps, 29)), qref=np.zeros((steps, 29)), q0=np.zeros((steps, 29)))   # V2.12 diagnostics (pmpipe.metrics12): guard-filtered cmd, policy target, ref jp of the tick, measured q at tick start
     rt = None
     if job.get("rel"):   # V2.8 opt-in: phase-aware relative-to-reference fell rule (pmpipe.evalpa) replaces the absolute one as the STOP criterion; the legacy fall time is still recorded
         from pmpipe import evalpa as EPA
@@ -116,6 +117,7 @@ def simulate(job):
         qc = q_hold + S.smoothstep(t / 0.1) * (qt - q_hold)
         qf = Gd.filt(qc, q, dq, 0.02)
         R["guard_dev"][k] = float(np.abs(qf - qc).max())
+        R["qcmd"][k] = qf; R["qt"][k] = qt; R["q0"][k] = q; R["qref"][k] = M["jp"][min(k + 1, T - 1)]   # Stack.tick plays frame k+1 at tick k (same index as run_metrics F = k + 1)
         satk = np.zeros(29); tpk = np.zeros(29)
         for sub in range(4):
             pipe.append(qf); qcur = pipe.pop(0)

@@ -119,6 +119,12 @@ def run_metrics(rec: dict, R: dict, meta: dict, ref: dict, rel: dict | None = No
     rec.update(sat_frac_mean=float(sat.mean()), sat_frac_ankle=float(sat[:, ank].mean()), sat_frac_hip_roll=float(sat[:, hr].mean()), sat_top_joint=names[int(sat.mean(0).argmax())],
                sat_top_joint_frac=float(sat.mean(0).max()), tau_peak_ratio_max=float(tp.max()), tau_peak_ratio_p99=float(np.percentile(tp.max(1), 99)),
                guard_rewrite_share=float((R["guard_dev"][idx] > 1e-6).mean()), guard_dev_max_rad=float(R["guard_dev"][idx].max()))
+    # V2.12 DIAGNOSTIC block (global root path / sole flatness / stance agreement / slip / command oscillation / target lead): report + model selection only, never a gate
+    try:
+        from . import metrics12 as M12
+        rec["m12"] = M12.compute(R, ref, idx, f, meta=meta, names=meta.get("joint_names"))
+    except Exception as e:  # must never break the run record (the admission gate reads scores / survival only)
+        rec["m12"] = dict(missing=[f"m12: {e!r}"])
     return rec
 
 
@@ -147,7 +153,17 @@ def agg(runs: list[dict]) -> dict:
     if ph:
         from . import evalpa as EPA
         out["phase_aware"] = EPA.aggregate(ph)
+    out["m12"] = agg_m12(v)
     return out
+
+
+def agg_m12(valid_runs: list[dict]) -> dict | None:
+    """V2.12 diagnostic block aggregated like KEYS (mean / p95 / worst over the VALID runs of the group); None when no run carries an m12 block."""
+    from . import metrics12 as M12
+    fl = [M12.flatten(r["m12"]) for r in valid_runs if isinstance(r.get("m12"), dict)]
+    if not fl:
+        return None
+    return {k: (lambda x: dict(mean=float(x.mean()), p95=float(np.percentile(x, 95)), worst=float(x.max()), n=int(len(x))) if len(x) else None)(np.array([d[k] for d in fl if k in d], float)) for k in M12.KEYS}
 
 
 def aggregate(runs: list[dict], conds: dict) -> dict:
@@ -202,13 +218,38 @@ def render_md(res: dict) -> str:
         from .evalpa import render_md as _rmd
         L += ["", _rmd(f"相对参考的分相位评价（V2.8，`存活`列已按相对参考判据；旧判据见 survived_legacy）", pa)]
     at = sorted([r["attrib"] for r in res["runs"] if r.get("attrib") and r["attrib"].get("in_dance")], key=lambda x: -x["pen_mm"])
+    L += render_m12(C, G)
     if at:
         from collections import Counter
         L += ["", "## 穿透归因（每次运行最深一次；足 / 脚底胶囊 1..7）", "", f"最深: {at[0]}", "分布（前 30）: " + str(dict(Counter((x['foot'], x['capsule']) for x in at[:30])))]
     if res.get("gpu_crosscheck"):
         L += ["", "## 与 GPU 硬复评交叉核对", "", json.dumps(res["gpu_crosscheck"], ensure_ascii=False)]
     L += ["", "## 口径", ""] + [f"- `{k}`: {d}" for k, d in DEFS.items()]
+    from .metrics12 import DEFS as DEFS12
+    L += [f"- `{k}`: {d}" for k, d in DEFS12.items()]
     return "\n".join(L) + "\n"
+
+
+M12_COLS = [("root_path_ratio", "路径比"), ("root_end_xy_err_m", "末端XY误差 m"), ("root_yaw_path_ratio", "偏航路径比"), ("contact_flat_frac", "足底平整率"), ("contact_floating_p50_mm", "抬浮 p50 mm"),
+            ("stance_precision", "站立精确率"), ("stance_recall", "站立召回率"), ("swing_clear_p50_mm", "摆动离地 p50 mm"), ("swing_clear_p95_mm", "p95 mm"), ("slip_mean_mps", "滑移 m/s"),
+            ("hf_cmd_d2_rms_mean", "HF d2rms 均"), ("hf_cmd_d2_rms_worst", "最差"), ("hf_cmd_frac_mean", ">5Hz 功率占比 均"), ("hf_cmd_frac_worst", "最差"), ("hf_tgt_d2_rms_mean", "qt d2rms"),
+            ("lead_rms_rad", "lead RMS rad"), ("lead_max_rad", "max rad"), ("lead_gt1rad_frac", "lead>1rad 占比"), ("policy_ref_rms_rad", "策略-参考 RMS rad")]
+
+
+def render_m12(by_c: dict, by_g: dict) -> list[str]:
+    """'V2.12 诊断' section: one row per condition group (each condition + the by_group aggregates), m12 means over the valid runs (worst for the max-type columns)."""
+    rows = [(c, a) for c, a in by_c.items()] + [(f"group:{g}", a) for g, a in by_g.items()]
+    rows = [(c, a) for c, a in rows if a.get("m12")]
+    if not rows:
+        return ["", "## V2.12 诊断", "", "（无数据：运行记录不含 m12 块）"]
+    g = lambda a, k, s="mean", d=3: "-" if not a["m12"].get(k) else f"{a['m12'][k][s]:.{d}f}"
+    L = ["", "## V2.12 诊断（DIAGNOSTIC / 模型选择用，不进入任何闸门或退出规则）", "",
+         "每行一个条件组，列 = 有效运行的均值（HF d2rms / >5Hz 占比 / lead max 为最差一次运行）。参考根轨迹与仿真根轨迹按起点刚体对齐；足底角在骨盆航向系；站立掩码 = 最低足底点 < 2 cm（机器人与参考同一 FK、同一阈值，参考地面 = 其自身最低点 5% 分位）。",
+         "", "| 组 | n | " + " | ".join(h for _, h in M12_COLS) + " |", "|---|---|" + "---|" * len(M12_COLS)]
+    worst_cols = {"hf_cmd_d2_rms_worst", "hf_cmd_frac_worst", "lead_max_rad", "slip_p95_mps"}
+    for c, a in rows:
+        L.append(f"| {c} | {a['n_valid']} | " + " | ".join(g(a, k, "worst" if k in worst_cols else "mean") for k, _ in M12_COLS) + " |")
+    return L
 
 
 def expand_conditions(cfg: dict, which: str = "all") -> dict:
