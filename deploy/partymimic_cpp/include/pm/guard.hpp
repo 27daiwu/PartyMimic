@@ -32,7 +32,13 @@ struct GuardConfig {  // defaults = the audited values (SAFETY_AUDIT.md); every 
   double max_gyro_rad_s = 15.0;
   // ---- command filter: relaxed from "clip the Policy" to "stay inside the hardware" (hardware limits themselves unchanged)
   double pos_margin_rad = 0.005;         // was 0.02
-  double target_speed_frac = 1.00;       // was 0.60 of the hardware speed limit
+  // V2.13 E1/E10: 1.00 -> 0.80. At 1.00 the guard may command a joint at the hardware speed limit (knee 20 rad/s) while
+  // JOINT_SPEED aborts at 0.90 x that (18 rad/s): the guard could command its own fault. Closed-loop (e10/REPORT.md) the
+  // DIY diy_repair knee peaks at 18.31-18.60 rad/s (the real robot hit 18.36) and 0.80 brings it to 16.06-16.11 with 0
+  // crossings of 0.9 x vel_lim; tracking cost +0.02..0.65 mrad, tilt unchanged. 0.90 still lets 18.3 rad/s through.
+  // NOTE: the trainer has NO slew stage, so this widens the command-vs-training gap on 5-14 % of ticks (audit M4);
+  // the follow-up is to emulate the same slew in training, not to relax it back.
+  double target_speed_frac = 0.80;
   double torque_cmd_frac = 1.00;         // was 0.85 of the hardware effort limit
   // ---- runner loop protections (kept, now configurable)
   double diverge_rad = 1.5;              // |q - q_cmd| above this for diverge_ticks ticks = NO_RESPONSE
@@ -46,8 +52,14 @@ struct GuardConfig {  // defaults = the audited values (SAFETY_AUDIT.md); every 
   //   (e) while the reference is valid: |q_i - ref_jp_i| > noresp_ref_err_rad (a joint far from its command but still NEAR THE REFERENCE is the policy's
   //       normal "lead target" style (0.5-1.6 rad by design), not a lost joint; the field faults had the joint leaving the reference as well)
   //  diverge_ticks consecutive qualifying ticks of ONE joint = fault. Legacy behaviour = the "off" values (>= 1e6): only (a) remains.
-  //  FALLBACK on the reference error alone (reference valid): one joint |q_i - ref_jp_i| > noresp_track_err_rad, or RMS over all joints > noresp_track_rms_rad,
-  //  for diverge_ticks ticks -> the same NO_RESPONSE exit with a "TRACKING_LOST" reason (a robot that stopped following the dance while its commands are still followed).
+  //  FALLBACK on the reference error alone (reference valid): one LEG/WAIST joint |q_i - ref_jp_i| > noresp_track_err_rad, or the RMS over the 15 LEG/WAIST joints
+  //  > noresp_track_rms_rad, for diverge_ticks ticks -> the same NO_RESPONSE exit with a "TRACKING_LOST" reason (a robot that stopped following the dance while
+  //  its commands are still followed).
+  //  V2.13 (E5): the RMS is over the SAME 15 leg+waist joints as the per-joint rule, not over all 29. On the 2026-12-07 logs RMS29 was carried by the six wrist
+  //  channels (59-81 % of the squared error) and fired the abort in 3 runs whose body tracking was fine (body RMS 0.17-0.35, no leg/waist joint > 1.01 rad);
+  //  replaying the detector with the 15-joint RMS reproduces all 3 as "no fire" while the 2 genuine body faults (JOINT_SPEED / JOINT_LIMIT) are untouched.
+  //  The all-29 RMS is still computed and logged (`max_ref_rms`) so the old number stays available; an arm/wrist joint beyond noresp_wrist_warn_rad for
+  //  noresp_wrist_warn_ticks only sets a WARN flag (never a fault): a wrist really stuck is caught by the |q - q_cmd| rules.
   double noresp_err_rad = 1.5;             // (a); site.conf: `noresp_err_rad`, otherwise the value of diverge_rad (the same threshold, the old key stays valid)
   double noresp_approach_rad_s = 0.5;      // (b); >= 1e6 = off
   double noresp_cmd_step_rad = 0.25;       // (c) rad per control tick; >= 1e6 = off
@@ -55,7 +67,9 @@ struct GuardConfig {  // defaults = the audited values (SAFETY_AUDIT.md); every 
   double noresp_ref_err_rad = 0.6;         // (e) rad; >= 1e6 = off
   double noresp_hard_rad = 2.5;            // ABSOLUTE emergency: |q - q_cmd| > this for diverge_ticks ticks, regardless of (b)-(e)
   double noresp_track_err_rad = 1.2;       // fallback TRACKING_LOST: one LEG/WAIST joint this far from the reference; >= 1e6 = off (arm joints: the policy does not track the wrist reference by design: tyt/diy wrists are 1.3-2.5 rad off in normal dancing)
-  double noresp_track_rms_rad = 0.6;       // fallback TRACKING_LOST: RMS over the 29 joints; >= 1e6 = off. 0.6: the two TYT real stumbles peak at 0.72, the completed ssb / tym_1 runs stay at 0.26 / 0.08
+  double noresp_track_rms_rad = 0.6;       // fallback TRACKING_LOST: RMS over the 15 LEG/WAIST joints (V2.13 E5; was all 29); >= 1e6 = off
+  double noresp_wrist_warn_rad = 2.5;      // WARN only (never a fault): an arm/wrist joint this far from the reference for noresp_wrist_warn_ticks is logged
+  int noresp_wrist_warn_ticks = 25;
   // ---- V2.11 JOINT_LIMIT fault tolerance per joint group. The HARDWARE limits (pos_lo / pos_hi) are never widened and the command clip is unchanged; only how
   // far the MEASURED q may overshoot a hard limit (under load, the joint itself is already at its mechanical stop) before it counts as a fault differs:
   // waist_roll / waist_pitch overshoot ~0.08 rad on the G1 (2026-12-04: -0.598 vs -0.52 while the policy target was clamped inside).
@@ -141,7 +155,9 @@ class NoRespDetector {
   std::string counters_text(int n = 3) const;
   const GuardConfig& cfg() const { return c_; }
   double max_err = 0;                   // statistics over the run: largest |q - q_cmd|, largest |q - ref_jp| / RMS, longest streaks seen
-  double max_ref_err = 0, max_ref_rms = 0;
+  double max_ref_err = 0, max_ref_rms = 0;   // max_ref_rms = the ALL-29 RMS (diagnostic, back-compat); max_ref_rms_body = the 15-joint one the rule uses
+  double max_ref_rms_body = 0;
+  int wrist_warn_ticks = 0;              // consecutive ticks with an arm/wrist joint beyond noresp_wrist_warn_rad (WARN only)
   int max_streak = 0, max_track_streak = 0;
   double noresp_err_rad = 0;            // effective (a) threshold (config noresp_err_rad / CLI --diverge-rad)
 

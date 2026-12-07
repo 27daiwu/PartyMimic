@@ -9,8 +9,9 @@ import mujoco
 from pm_stack import Stack, load_params, load_motion, quat_to_mat, N, PKG
 
 _MODEL = None
+_PRIS = None   # pristine friction/mass/inertia of the cached model (V2.13: conditions must not leak)
 def get_model():
-    global _MODEL
+    global _MODEL, _PRIS
     if _MODEL is None:
         import g1_robot
         m = g1_robot.load_sim_model()
@@ -19,6 +20,10 @@ def get_model():
         for i in range(29):
             m.actuator_ctrlrange[i] = (-eff[i], eff[i]); m.actuator_forcerange[i] = (-eff[i], eff[i])
         _MODEL = (m, [m.joint(n).qposadr[0] for n in g1_robot.JOINT_NAMES], [m.joint(n).dofadr[0] for n in g1_robot.JOINT_NAMES], list(g1_robot.JOINT_NAMES))
+        # V2.13: pristine physics snapshot. Conditions used to mutate the CACHED model (friction, mass,
+        # inertia) and never restore it, so every later run in the same process inherited them
+        # (research/v213/REPORT.md §21.3). run() now restores from this snapshot at entry.
+        _PRIS = dict(friction=m.geom_friction.copy(), mass=m.body_mass.copy(), inertia=m.body_inertia.copy())
     return _MODEL
 
 def settle_height(m, d, z0=1.2):
@@ -47,7 +52,9 @@ def tilt_of(quat):
 class Guard:
     """Port of SafetyGuard::filter_command with the new (relaxed) or old (frozen) numbers."""
     OLD = dict(pos_margin=0.02, target_speed_frac=0.60, torque_cmd_frac=0.85)
-    NEW = dict(pos_margin=0.005, target_speed_frac=1.0, torque_cmd_frac=1.0)
+    # V2.13: target_speed_frac 1.0 -> 0.8, mirroring deploy/partymimic_cpp/include/pm/guard.hpp (E1/E10). Keep the two in
+    # step: the guard is part of the deployment chain, so a Sim2Sim run must use the shipped value.
+    NEW = dict(pos_margin=0.005, target_speed_frac=0.8, torque_cmd_frac=1.0)
     def __init__(self, P, mode="old"):
         c = dict(self.OLD if mode == "old" else self.NEW) if mode in ("old", "new") else dict(pos_margin=0, target_speed_frac=1e9, torque_cmd_frac=1e9)
         self.c, self.P = c, P
@@ -66,12 +73,14 @@ class Guard:
 def smoothstep(x):
     x = min(max(x, 0.0), 1.0); return x * x * x * (10 + x * (-15 + 6 * x))
 
-def run(onnx, init, authority=0.3, ramp_s=0.1, run_s=1.0, ref_mode="paused", guard="old", delay_substeps=0, seed=0, push=None,
+def run(onnx, init, authority=0.3, ramp_s=0.3, run_s=1.0, ref_mode="paused", guard="old", delay_substeps=0, seed=0, push=None,
         friction=None, kp_scale=1.0, record=True, fall_tilt=1.0, q_hold_mode="init", freeze_at=None, ref_override=None, stack=None, tail_hold_s=0.0, noise=0.0, rel=None):
     """init: dict(q, dq, quat, gyro). Returns dict with traces + summary. Control tick 50 Hz, physics 200 Hz.
     rel (V2.8, opt-in, default None = nothing changes): dict(sidecar=<padded X.phase.npz>, criteria={...}) -> additionally judges the run against the reference with the phase-aware
     relative criteria of pmpipe.evalpa (needs the padded reference, i.e. ref_override): adds fell_t_rel / success_rel / fail_* keys; fell_t / max_tilt / the legacy success inputs are unchanged."""
     m, qadr, vadr, names = get_model(); d = mujoco.MjData(m); P = load_params()
+    if _PRIS is not None:   # V2.13: start every run from the pristine model (no condition leakage)
+        m.geom_friction[:] = _PRIS['friction']; m.body_mass[:] = _PRIS['mass']; m.body_inertia[:] = _PRIS['inertia']
     if friction is not None:
         for g in range(m.ngeom): m.geom_friction[g, 0] = friction
     rng = np.random.default_rng(seed)

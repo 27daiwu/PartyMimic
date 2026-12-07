@@ -22,6 +22,9 @@ def fresh_sim_model(S):
     return S.get_model()
 
 
+RAMP_S = 0.3   # V2.13 M3: the shipped authority ramp (s); was hard-coded 0.1 in the loop below
+
+
 def simulate(job):
     """Closed loop of one (condition, start). Returns (raw arrays R, meta). Pure simulation + raw logging, no metrics."""
     import mujoco, pm_stack
@@ -114,7 +117,9 @@ def simulate(job):
         t = k * 0.02
         q, dq, gyro, quat = read()
         a, qt = st.tick(q, dq, gyro, quat)
-        qc = q_hold + S.smoothstep(t / 0.1) * (qt - q_hold)
+        # V2.13 M3: 0.3 s = the shipped runner (recovered from the real logs, research/v213/replay/authority_check.py);
+        # this line used to hard-code 0.1 and made every unieval/E2/E8 probe disagree with the robot's first 300 ms.
+        qc = q_hold + S.smoothstep(t / RAMP_S) * (qt - q_hold)
         qf = Gd.filt(qc, q, dq, 0.02)
         R["guard_dev"][k] = float(np.abs(qf - qc).max())
         R["qcmd"][k] = qf; R["qt"][k] = qt; R["q0"][k] = q; R["qref"][k] = M["jp"][min(k + 1, T - 1)]   # Stack.tick plays frame k+1 at tick k (same index as run_metrics F = k + 1)

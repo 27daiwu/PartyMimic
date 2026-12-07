@@ -554,6 +554,28 @@ pipeline/ref_data/      真机站姿与难度缓存       assets/oem_poses.json 
 - 历史训练结果与旧部署包已由使用者主动清理，不再保留；旧的研究代码可从 Git 历史找回（提交 `64b13fd`、标签 `v2.4-frozen`），不重写历史。
 - 已删除的阶段性工具（A/B 对照、V1.6 ftcompare/v16-export、V1.7 标签消融、硬件审计、限幅对比、V1.9 B1/B2 研究脚本与消融配置等）保留在 Git 历史中（提交 `64b13fd`），不重写历史。
 
+
+## V2.13 — 全身动力学与 Sim2Real 稳定性（2026-12-07，最终封存）
+
+V2.13 只做**诊断 + 控制/日志一致性**，不改奖励、不重训（除一次 2000 轮对照实验）、不连真机。
+
+### 部署侧（`partymimic_multi_v213a_av` → `partymimic_multi_v213_final`）
+- **E1**：`GuardConfig::target_speed_frac` 1.00 → **0.80**。1.00 时守卫可以把关节按硬件限速（膝 20 rad/s）发令，而 JOINT_SPEED 在 18 rad/s 就退出——守卫能命令自己的故障。闭环实测：DIY 膝峰速 18.4 → **16.1 rad/s**，越过 0.9×限速的样本 3 → 0。
+- **E5**：TRACKING_LOST 的 RMS 从全 29 关节改为 **15 个腿+腰关节**（与单关节规则同一集合）；全 29 的 RMS 仍记录为诊断；腕部超过 2.5 rad 连续 25 tick 只发 WARN。实机日志回放：3 次腕部触发的退出不再触发，A 类（JOINT_SPEED / JOINT_LIMIT）不受影响；故障注入回归 17/17。
+- **日志**：compact 模式**默认保留 50 Hz `trace.csv`**（以前 `finalize` 会删掉它，导致整段逐帧分析做不了）；`PM_DROP_TRACE50=1` 恢复旧行为。
+- 无插值、无新增运行时门、接管/退出/握手流程未改。
+
+### 训练/Sim2Sim 一致性
+- `pipeline/sim2sim`：hip_pitch / wrist armature 修正为训练值、参数表默认指向 shipped 表、authority ramp 默认 0.3 s；每个评估产物新增 `effective` 块记录实际生效参数。
+- `src/partymimic/deploy_guard.py`：部署守卫（POS→SLEW→TORQUE→POS2）的训练侧复刻，**2642 条实机命令逐行对拍，最大误差 1.9e-8 rad**。默认关闭（`DomainRandCfg.deploy_slew = None`），实验变体 `g1mj_ythn_slew` 才打开。
+- `pipeline/sim2sim/sim2sim_deploy.py`：条件（摩擦/质量/惯量）不再泄漏到后续 run。
+
+### 结论（详见 `research/v213/REPORT.md`）
+- 9 次实机运行里，**只有 2 次是全身动力学失稳**（DIY 左膝 18.36 rad/s、TYT 接管右踝越限），另外 3 次是**腕部还原误差**触发了 TRACKING_LOST（腕部占平方跟踪误差 59–81%）。
+- 训练侧同样是 50 Hz 目标 + 20 ms 保持，**"命令阶梯"不是 Sim2Real 缺口**；插值是行为变更，需重训。
+- 2000 轮 slew 开关对照：还原度 +0.08 mm、滑移/穿透/漂移小幅改善、τ 峰比略差，均在单 seed 噪声内 → **不进入阶梯训练**。
+
+---
 ## Attribution and license
 
 PartyMimic is derived from [BlinkMimic](https://github.com/fuyichen0725/blinkmimic), which builds on

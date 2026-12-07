@@ -9,6 +9,7 @@
 |---|---|---|
 | `manifest.json` | 程序版本/编译时间、**可执行文件、policy.onnx、policy_params、motion.bin、fk_chain、config.yaml runtime、modes.conf 的 sha256**，与冻结值是否一致，运行参数（模式、run_s、authority、ramp、ref_mode、命令行），kp/kd/default/action_scale/限位/力矩限，安全门阈值，obs 布局 | CHECKING 阶段写一次 |
 | `trace.csv` | **每个控制 tick 一行**（见 §2） | 异步 |
+| | **V2.13：compact 模式默认保留 `trace.csv`**（以前 `finalize` 会删掉它，2026-12-07 的归档因此只剩 10 Hz 的 `trace_compact.csv`，整段逐帧分析做不了——见 `research/v213/REPORT.md` §1）。compact 仍不写 `obs.bin` / `state_stream.bin`，所以这个包 = 10 Hz 速览 + 50 Hz 全量 + 故障快照 + 裁剪明细，无 1 kHz 冗余。体积：约 5 KB/tick（155 s 的 DIY 约 17 MB，其余多为 2–9 MB）。**要省空间**：`PM_DROP_TRACE50=1` 恢复旧行为（删掉）；`PM_KEEP_TRACE50=1` 仍可显式保留（现在是默认）。 |
 | `obs.bin` | 每个 tick 送入 ONNX 的**原始 4 个输入**（float32，逐位）→ 逐 tick 回放 | 异步 |
 | `state_stream.bin` | **每个 rt/lowstate 样本**（真机实测约 1 kHz，G1 `tick` 是毫秒计数；dev 回环 500 Hz）：接管前 5 s（pre-roll）+ 运行 + 退出确认后 2 s | 异步 |
 | `exit_frames.csv` | 不在 trace 里的下发帧：接管握手帧 `ACQUIRE`、退出期 `HOLD`/`DAMP`（100 Hz），含实测 q 与下发 q/kp/kd | 异步 |

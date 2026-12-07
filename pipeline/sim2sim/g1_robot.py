@@ -64,17 +64,24 @@ def _reflected_inertia(rotor, gear):
 _A5020 = _reflected_inertia((0.139e-4, 0.017e-4, 0.169e-4), (1, 1 + (46 / 18), 1 + (56 / 16)))
 _A7520_14 = _reflected_inertia((0.489e-4, 0.098e-4, 0.533e-4), (1, 4.5, 1 + (48 / 22)))
 _A7520_22 = _reflected_inertia((0.489e-4, 0.109e-4, 0.738e-4), (1, 4.5, 5))
-_A5010 = _reflected_inertia((0.084e-4, 0.015e-4, 0.068e-4), (1, 4, 4))
+_A5010 = _reflected_inertia((0.084e-4, 0.015e-4, 0.068e-4), (1, 4, 4))  # kept for reference
+# V2.13 M1: the wrist pitch/yaw motor in the TRAINED model is the 4010 (mjlab ARMATURE_4010 =
+# 0.00425, see src/partymimic/g1/g1_constants.py:28), not the 5010. The 5010 value above is
+# 0.0021812 and made wrist_pitch/yaw 2x too fast and over-damped in Sim2Sim. The kp/kd shipped in
+# policy_params.txt are exact for the 4010 (16.778 = 0.00425*(2*pi*10)^2).
+_A4010 = 0.00425
 
 
 def _armature():
     a = {}
     for s in ("left", "right"):
-        a[f"{s}_hip_pitch_joint"] = _A7520_22; a[f"{s}_hip_roll_joint"] = _A7520_22; a[f"{s}_hip_yaw_joint"] = _A7520_14; a[f"{s}_knee_joint"] = _A7520_22
+        # V2.13 M1: hip_pitch is the 7520-14 (0.010178, mjlab/src g1_constants ARMATURE_7520_14), not the
+        # 7520-22 (0.025102) the file used before; hip_roll/knee keep the 22 and hip_yaw the 14 (audited equal).
+        a[f"{s}_hip_pitch_joint"] = _A7520_14; a[f"{s}_hip_roll_joint"] = _A7520_22; a[f"{s}_hip_yaw_joint"] = _A7520_14; a[f"{s}_knee_joint"] = _A7520_22
         a[f"{s}_ankle_pitch_joint"] = 2.0 * _A5020; a[f"{s}_ankle_roll_joint"] = 2.0 * _A5020
         for j in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll"):
             a[f"{s}_{j}_joint"] = _A5020
-        a[f"{s}_wrist_pitch_joint"] = _A5010; a[f"{s}_wrist_yaw_joint"] = _A5010
+        a[f"{s}_wrist_pitch_joint"] = _A4010; a[f"{s}_wrist_yaw_joint"] = _A4010   # V2.13 M1: was _A5010 (0.51x)
     a["waist_yaw_joint"] = _A7520_14; a["waist_roll_joint"] = 2.0 * _A5020; a["waist_pitch_joint"] = 2.0 * _A5020
     return a
 

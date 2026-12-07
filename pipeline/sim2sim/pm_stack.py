@@ -6,7 +6,41 @@ PM = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".
 PKG = PM + "/deploy/partymimic_cpp/assets/ssb"  # the example dance of the dev tree (defaults only: every real run passes its own params / motion)
 N = 29
 
-def load_params(path=PKG + "/policy_params.txt"):
+# V2.13 M2: the dev-tree example `deploy/partymimic_cpp/assets/ssb/policy_params.txt` is a STALE V2.10
+# table (hip_roll effort 88 vs the shipped 139 N.m, hip_roll vel 32 vs 20, waist vel "unknown"->20 vs 37;
+# research/v213/audit/CONSISTENCY.md M2). Any run that relied on this default was validated against the
+# wrong robot. Resolution order now is: explicit argument > $PM_PARAMS > library/ssb (the shipped table)
+# > the dev-tree example (with a loud warning). Use `resolved_params_path()` to record which one applied.
+_WARNED = False
+
+def resolved_params_path(path=None) -> str:
+    if path:
+        return path
+    env = os.environ.get("PM_PARAMS")
+    if env:
+        return env
+    shipped = PM + "/library/ssb/policy_params.txt"
+    if os.path.exists(shipped):
+        return shipped
+    global _WARNED
+    if not _WARNED:
+        _WARNED = True
+        import sys as _sys
+        print("WARNING: pm_stack.load_params() fell back to the STALE dev-tree table "
+              + PKG + "/policy_params.txt (V2.13 audit M2); pass an explicit path or set $PM_PARAMS",
+              file=_sys.stderr)
+    return PKG + "/policy_params.txt"
+
+def params_digest(path) -> dict:
+    """provenance for the run artefact: which table was used and what is in it."""
+    import hashlib
+    raw = open(path, "rb").read()
+    P = load_params(path)
+    return dict(params_path=os.path.relpath(os.path.abspath(path), PM), params_sha256=hashlib.sha256(raw).hexdigest()[:16],
+                effort_lim=[float(x) for x in P["effort_lim"]], vel_lim=[float(x) for x in P["vel_lim"]])
+
+def load_params(path=None):
+    path = resolved_params_path(path)
     d = {}
     for line in open(path):
         if line.startswith("#") or not line.strip(): continue

@@ -20,6 +20,7 @@ from mjlab.terrains import TerrainEntityCfg
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
+from .deploy_guard import g1_actuator_table, guard_step_from_vel   # V2.13 B-line (no-op when deploy_slew is None)
 from .robot import RobotSpec
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .sensing import ObsPipeline
@@ -133,6 +134,16 @@ class TrackingSim:
         # P4: per-env command delay (physics substeps, set by DomainRandomizer.startup) and the previous control step's target
         self.cmd_delay = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.prev_target = self.default_q.unsqueeze(0).repeat(self.N, 1).clone()
+        # V2.13 B-line: deployment guard replication (None = off, nothing below runs)
+        self.deploy_slew = robot.dr.deploy_slew
+        if self.deploy_slew is not None:
+            kp, kd, eff, vel = g1_actuator_table(robot.joint_names)
+            self._g_kp = torch.tensor(kp, device=dev, dtype=torch.float32)
+            self._g_kd = torch.tensor(kd, device=dev, dtype=torch.float32)
+            self._g_eff = torch.tensor(eff, device=dev, dtype=torch.float32)
+            self._g_vel = torch.tensor(vel, device=dev, dtype=torch.float32)
+            # guard.cpp:286 -- the slew seed is the MEASURED q on taking control; refreshed at every reset
+            self.prev_guard_target = self.default_q.unsqueeze(0).repeat(self.N, 1).clone()
 
         # ---- sim context xi (layout in partymimic.dr; paper setup: friction, joint offsets, com offset) ----
         self.layout = XiLayout(robot, dev)
@@ -294,6 +305,8 @@ class TrackingSim:
         q, oem = self._oem_start(q, frames)
         p = p - torch.stack([torch.zeros_like(p[:, 0]), torch.zeros_like(p[:, 0]), 0.06 * oem.float()], -1)  # OEM stance is lower than the SSB start
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        if self.deploy_slew is not None:
+            self.prev_guard_target[env_ids] = q.clone()          # guard.cpp:286 at take-over == episode start
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -467,6 +480,16 @@ class TrackingSim:
         if self.spec.dr.target_clip is not None:  # deployment guard semantics: the target never leaves the hard joint limits
             m_ = self.spec.dr.target_clip
             target = torch.clamp(target, self.mdp.kin.q_lo + m_, self.mdp.kin.q_hi - m_)
+        if self.deploy_slew is not None:  # V2.13 B-line: POS (above) -> SLEW -> TORQUE -> POS2, exactly as the deployed guard
+            frac, tfrac = self.deploy_slew
+            g_out, _, _ = guard_step_from_vel(
+                target, self.robot.data.joint_pos, self.robot.data.joint_vel, self.prev_guard_target,
+                self._g_vel, self._g_kp, self._g_kd, self._g_eff, self.mdp.kin.q_lo, self.mdp.kin.q_hi,
+                CONTROL_DT, speed_frac=frac, pos_margin=0.005, torque_frac=tfrac, with_mask=False)
+            # CUDA-graph safe: copy into the PRE-ALLOCATED state instead of rebinding a tensor that was
+            # allocated inside the capture (that variant produced an illegal memory access at 4096 envs).
+            self.prev_guard_target.copy_(g_out)
+            target = g_out
         use_delay = self.spec.dr.cmd_delay[1] > 0
         prev_t = self.prev_target.clone() if use_delay else None
         if not use_delay:

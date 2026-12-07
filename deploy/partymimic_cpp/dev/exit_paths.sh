@@ -1168,6 +1168,12 @@ scn_noresp() {
   done
   check "[noresp_stuck] dynamic rule fired: static command (1.7 rad off), joint not approaching, streak 8" 'R=$(ls -d /tmp/pm_logs_nr_noresp_stuck/runs/*/ | tail -1); grep -q "not approaching the command" "${R}run_report.json" && grep -q "right_hip_yaw_joint err 1.70 dq 0.00 appr 0.00 cmd_step 0.00 ref_spd 0.00 .* cnt 8" "${R}run_report.json"'
   check "[noresp_hard] absolute emergency fired although the joint was approaching (dynamic streak stayed 0): 2.8 rad > 2.5" 'R=$(ls -d /tmp/pm_logs_nr_noresp_hard/runs/*/ | tail -1); grep -q "ABSOLUTE emergency" "${R}run_report.json" && grep -q "appr 5.00 .* cnt 0" "${R}run_report.json"'
+  # V2.13 E5: a WRIST-ONLY reference error must no longer trip TRACKING_LOST (the rule now uses the 15 leg+waist joints)
+  export PM_SIM_INJECT="noresp_wrist:60"; export PM_SIM_INJECT_JOINT=8
+  go_run nr_wrist -- --run-s 4.0 --ref-mode paused
+  unset PM_SIM_INJECT PM_SIM_INJECT_JOINT
+  check "[noresp_wrist] V2.13 E5: six wrist joints 2.8 rad off the reference -> all-29 RMS > 0.6 but leg+waist RMS 0 -> run COMPLETED, no fault (the old rule would have fired TRACKING_LOST)" 'waitfor "$LG/service.log" "RUN FINISHED rc=0" 40 && sleep 1 && [ "$(rj .summary.result)" = COMPLETED ] && [ "$(rj .summary.fault)" = NONE ] && jq -e ".noresp_stats.max_ref_rms_rad > 0.6 and .noresp_stats.max_ref_rms_body_rad < 0.1" "$(latest_report)/run_report.json" >/dev/null'
+  check "[noresp_wrist] the wrist WARN counter reached its 25-tick window (WARN only, never a fault)" 'jq -e ".noresp_stats.wrist_warn_ticks >= 25" "$(latest_report)/run_report.json" >/dev/null'
   for kind in noresp_slewcmd noresp_slewref noresp_approach noresp_reflead; do
     export PM_SIM_INJECT="$kind:60"; export PM_SIM_INJECT_JOINT=8
     go_run nr_$kind -- --run-s 4.0 --ref-mode paused

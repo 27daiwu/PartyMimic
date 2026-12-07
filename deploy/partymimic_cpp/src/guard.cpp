@@ -101,20 +101,27 @@ NoRespVerdict NoRespDetector::update(const Vec& q, const Vec& dq, const Vec& cmd
   bool have_ref = ref_jp != nullptr;
   rms_ = NAN;
   if (have_ref) {
-    double sq = 0;
+    double sq = 0, sq_body = 0;
+    int n_body = 0;
+    bool wrist_far = false;
     for (int i = 0; i < N; i++) {
       referr_[i] = std::fabs(q[i] - (*ref_jp)[i]);
       sq += referr_[i] * referr_[i];
+      if (track_joint_[i]) { sq_body += referr_[i] * referr_[i]; n_body++; }
+      else if (referr_[i] > c_.noresp_wrist_warn_rad) wrist_far = true;   // V2.13 E5: WARN only, never a fault
       max_ref_err = std::max(max_ref_err, std::isfinite(referr_[i]) ? referr_[i] : 0.0);
       tcnt_[i] = (track_joint_[i] && referr_[i] > c_.noresp_track_err_rad) ? tcnt_[i] + 1 : 0;
       max_track_streak = std::max(max_track_streak, tcnt_[i]);
     }
-    rms_ = std::sqrt(sq / N);
+    rms_ = std::sqrt(sq / N);                                        // diagnostic (all 29), logged as max_ref_rms
+    const double rms_body = n_body > 0 ? std::sqrt(sq_body / n_body) : 0.0;   // V2.13 E5: the rule uses the 15 leg+waist joints
     max_ref_rms = std::max(max_ref_rms, rms_);
-    rms_cnt_ = rms_ > c_.noresp_track_rms_rad ? rms_cnt_ + 1 : 0;
+    max_ref_rms_body = std::max(max_ref_rms_body, rms_body);
+    rms_cnt_ = rms_body > c_.noresp_track_rms_rad ? rms_cnt_ + 1 : 0;
     max_track_streak = std::max(max_track_streak, rms_cnt_);
+    wrist_warn_ticks = wrist_far ? wrist_warn_ticks + 1 : 0;
   } else {
-    referr_.fill(NAN); tcnt_.fill(0); rms_cnt_ = 0;
+    referr_.fill(NAN); tcnt_.fill(0); rms_cnt_ = 0; wrist_warn_ticks = 0;
   }
   // ---- dynamic, per-joint rule (a) AND (b) AND (c) AND (d) AND (e); the streak of a joint resets as soon as ANY condition fails
   int best = -1;
@@ -169,7 +176,7 @@ std::string NoRespDetector::reason(const NoRespVerdict& v) const {
   if (v.tracking_lost) {
     snprintf(b, sizeof b, "|q - ref_jp| %s rad > %.2g for %d ticks while the reference was valid (robot stopped following the dance)", v.rms ? f2s(rms_).c_str() : f2s(referr_[i]).c_str(),
              v.rms ? c_.noresp_track_rms_rad : c_.noresp_track_err_rad, v.ticks);
-    std::string s = std::string("TRACKING_LOST: ") + (v.rms ? std::string("RMS over the joints ") : "joint " + names_[i] + " ") + b;
+    std::string s = std::string("TRACKING_LOST: ") + (v.rms ? std::string("RMS over the leg+waist joints ") : "joint " + names_[i] + " ") + b;
     if (!v.rms) { snprintf(b, sizeof b, " [limits: one joint > %.2g, RMS > %.2g, ticks=%d]", c_.noresp_track_err_rad, c_.noresp_track_rms_rad, c_.diverge_ticks); s += b; }
     else { snprintf(b, sizeof b, " [worst %s %s rad]", names_[i].c_str(), f2s(referr_[i]).c_str()); s += b; }
     return s;

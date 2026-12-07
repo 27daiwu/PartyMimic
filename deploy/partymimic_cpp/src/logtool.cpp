@@ -978,7 +978,16 @@ FinalizeResult finalize_run(const std::string& dir, const std::string& base_repo
     write_atomic(dir + "/anomaly_summary.txt", at);
   }
   write_atomic(dir + "/field_summary.txt", FS.text);
-  if (compact && !getenv("PM_KEEP_TRACE50") && file_exists(dir + "/trace_compact.csv") && file_exists(dir + "/trace.csv")) ::unlink((dir + "/trace.csv").c_str());   // the transient 50 Hz stream was only needed for the numbers above
+  // V2.13: KEEP the 50 Hz trace by default. It used to be deleted here, which is why the 2026-12-07
+  // archive shipped only the 10 Hz compact trace and whole-run frame-by-frame analysis was impossible
+  // (research/v213/REPORT.md §1). The compact bundle is still non-redundant: no obs.bin / state_stream.bin
+  // is written in compact mode, so this adds the 50 Hz tick record without the 1 kHz streams.
+  //   PM_DROP_TRACE50=1 -> delete it again (old behaviour, for a size-constrained copy)
+  //   PM_KEEP_TRACE50=1 -> explicit keep (kept for backward compatibility; now the default)
+  if (compact && getenv("PM_DROP_TRACE50") && file_exists(dir + "/trace_compact.csv") && file_exists(dir + "/trace.csv"))
+    ::unlink((dir + "/trace.csv").c_str());
+  else if (compact && file_exists(dir + "/trace.csv"))
+    printf("[logtool] kept the 50 Hz trace: %s/trace.csv (PM_DROP_TRACE50=1 to drop it)\n", dir.c_str());
   R.report = out;
   R.text = at;
   return R;
@@ -1021,7 +1030,7 @@ int logtool_check(const std::string& dir, bool quiet_pass) {
   }
   std::string lmode;
   jstring(manifest, "log_mode", lmode);
-  if (lmode == "compact") {   // V2.6 compact layout: trace_compact.csv (+ fault_snapshot.json); no obs.bin / state_stream.bin / 50 Hz trace
+  if (lmode == "compact") {   // V2.6 compact layout: trace_compact.csv (+ fault_snapshot.json + the 50 Hz trace.csv since V2.13); no obs.bin / state_stream.bin
     Csv ct;
     const bool hc = ct.load(dir + "/trace_compact.csv");
     C.ok(hc && !ct.rows.empty(), "trace_compact.csv", hc ? std::to_string(ct.rows.size()) + " rows, " + std::to_string(ct.hdr.size()) + " columns" : "missing");

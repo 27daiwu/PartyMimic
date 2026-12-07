@@ -788,6 +788,15 @@ int run_runner(int argc, char** argv, const Paths& P0) {
             if (inject_kind == "noresp_reflead") { ce[j] = qf + 1.7; cpe[j] = ce[j]; rj_syn[j] = (float)qf; }       // far from the command, AT the reference -> (e): must NOT fault
             else { ce[j] = qf; cpe[j] = ce[j]; rj_syn[j] = (float)(qf - 1.4); }     // command followed, 1.4 rad off the reference -> TRACKING_LOST (+8 ticks)
             rjp = &rj_syn;
+          } else if (inject_kind == "noresp_wrist") {
+            // V2.13 E5 regression: ALL SIX wrist joints 1.4 rad off the reference with the command followed.
+            //   all-29 RMS = sqrt(6*2.8^2/29) = 1.27 > 0.6  -> the OLD fallback fires TRACKING_LOST
+            //   leg+waist RMS = 0                          -> the V2.13 fallback must NOT fire (WARN only)
+            for (int i = 0; i < N; i++) { rj_syn[i] = (float)qe[i]; ce[i] = qe[i]; cpe[i] = ce[i]; }
+            for (int i = 19; i <= 21; i++) rj_syn[i] = (float)(qe[i] - 2.8);   // left wrist roll/pitch/yaw
+            for (int i = 26; i <= 28; i++) rj_syn[i] = (float)(qe[i] - 2.8);   // right wrist roll/pitch/yaw
+            qe[j] = qf;
+            rjp = &rj_syn;
           } else if (inject_kind == "noresp_hard") { qe[j] = qf; dqe[j] = 5.0; ce[j] = qf + 2.8; cpe[j] = ce[j]; }   // approaching (dynamic rule never counts) but 2.8 rad off -> ABSOLUTE emergency (+8 ticks)
         }
         const NoRespVerdict nv = noresp.update(qe, dqe, ce, cpe, rs, rjp, force);
@@ -955,7 +964,7 @@ int run_runner(int argc, char** argv, const Paths& P0) {
          "\"t_mono\":{" + jnum("runner_start", t_start_mono) + "," + jnum("report", mono()) + "," + jnum("wall_minus_mono", wall() - mono()) + "},";
   rep += "\"fault_events\":" + fev + ",\"admission\":" + items_json(items) + "," + jnum("frames_sent", (double)sess.n_sent()) + "," + jnum("control_ticks", n_ticks) + "," + jnum("first_cmd_step_rad", first_cmd_step) + "," +
          jnum("first_cmd_authority", first_cmd_auth) + "," +
-         "\"noresp_stats\":{" + jnum("max_cmd_err_rad", noresp.max_err) + "," + jnum("max_streak_ticks", noresp.max_streak) + "," + jnum("max_ref_err_rad", noresp.max_ref_err) + "," + jnum("max_ref_rms_rad", noresp.max_ref_rms) + "," + jnum("max_track_streak_ticks", noresp.max_track_streak) + "}," +
+         "\"noresp_stats\":{" + jnum("max_cmd_err_rad", noresp.max_err) + "," + jnum("max_streak_ticks", noresp.max_streak) + "," + jnum("max_ref_err_rad", noresp.max_ref_err) + "," + jnum("max_ref_rms_rad", noresp.max_ref_rms) + "," + jnum("max_ref_rms_body_rad", noresp.max_ref_rms_body) + "," + jnum("wrist_warn_ticks", noresp.wrist_warn_ticks) + "," + jnum("max_track_streak_ticks", noresp.max_track_streak) + "}," +
          "\"guard_stats\":{" + jnum("cmds", (double)guard.stats.cmds) + "," + jnum("pos_clipped", (double)guard.stats.pos_clipped) + "," + jnum("slew_clipped", (double)guard.stats.slew_clipped) + "," + jnum("torque_clipped", (double)guard.stats.torque_clipped) + "," +
          jnum("max_dq_ratio", guard.stats.max_dq_ratio) + "," + jnum("max_tau_ratio", guard.stats.max_tau_ratio) + "," + jnum("max_tilt", std::max(guard.stats.max_tilt, sess.max_tilt_seen())) + "," + jnum("max_tilt_ticks_only", guard.stats.max_tilt) + "," + jnum("max_gyro", std::max(guard.stats.max_gyro, sess.max_gyro_xy_seen())) + "," + jnum("max_gyro_ticks_only", guard.stats.max_gyro) + "," + jnum("min_q_margin", guard.stats.min_q_margin) + "},\"tilt_judge\":" + sess.tilt_judge_json() + "}";  // V1.6 A1: tilt_judge = limits in force + max gravity error / min margins of the run
   write_atomic(run_dir + "/run_report.json", rep);  // first version: the service announces the result from it at once (voice does not wait for the post-exit recording)

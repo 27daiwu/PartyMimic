@@ -84,6 +84,12 @@ class DomainRandCfg:
     torque saturation of the real drive (a policy that leans on the full 50 Nm ankle saturation falls when it is not there)."""
     mass_scale: tuple[float, float] | None = None
     """One scale of every body mass (and inertia) of the robot per env (battery / cable / payload mismatch); xi gets it."""
+    deploy_slew: tuple[float, float] | None = None
+    """V2.13 B-line: replicate the deployment guard SLEW+TORQUE stages in training.
+    (target_speed_frac, torque_cmd_frac); None = off (bit-identical to the previous training). With it on, the
+    command chain is POS -> SLEW -> TORQUE -> POS2 exactly as deploy/partymimic_cpp/src/guard.cpp, using the
+    previous tick's FINAL target as the slew seed (seeded with q at every reset) and the same gains/limits as the
+    robot (verified bit-identical, src/partymimic/deploy_guard.py:g1_actuator_table)."""
     target_clip: float | None = None
     """Deployment-guard semantics: the PD target is clamped to [hard lo + margin, hard hi - margin] (rad) before it reaches the
     actuator, as the C++ runner's guard does (None: the policy's target is passed through unclamped, as in training so far)."""

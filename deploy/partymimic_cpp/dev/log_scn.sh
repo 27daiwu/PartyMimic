@@ -98,13 +98,13 @@ scn_logc_oldfull() {   # the V2.5 crash / kill -9 / async-writer scenarios asser
   export PM_ROOT="$OLD"
 }
 scn_logc_crash() {
-  echo "== S56 compact mode: runner SIGSEGV / kill -9 in control -> CRASH marker, salvaged run_report, trace_compact rows up to the crash, finalize leaves no 50 Hz leftovers"
+  echo "== S56 compact mode: runner SIGSEGV / kill -9 in control -> CRASH marker, salvaged run_report, trace_compact rows up to the crash, finalize keeps the 50 Hz trace (V2.13)"
   export PM_SIM_INJECT="segv:30"
   go_run logcsegv -- --run-s 8.0 --ref-mode paused
   unset PM_SIM_INJECT
   check "service salvaged the run report (guardian took over)" 'waitfor "$LG/service.log" "salvaged run_report.json" 40'
   sleep 5; R=$(latest_report); R=${R%/}
-  check "CRASH marker in events.jsonl; trace_compact.csv has the ticks up to the crash (the 50 Hz transient is folded away by finalize)" '[ "$(ev_count "$R" CRASH)" -ge 1 ] && n=$(( $(wc -l < "$R/trace_compact.csv") - 1 )) && [ "$n" -ge 4 ] && [ ! -e "$R/trace.csv" ]'
+  check "CRASH marker in events.jsonl; trace_compact.csv has the ticks up to the crash; finalize KEEPS the 50 Hz trace (V2.13 default, PM_DROP_TRACE50=1 to drop it)" '[ "$(ev_count "$R" CRASH)" -ge 1 ] && n=$(( $(wc -l < "$R/trace_compact.csv") - 1 )) && [ "$n" -ge 4 ] && [ -s "$R/trace.csv" ]'
   check "run_report.json: CRASH_NO_REPORT reconstructed from the logs; anomaly section present; logtool check reports only the (expected) crash marker" '[ "$(jq -r .result "$R/run_report.json")" = CRASH_NO_REPORT ] && [ "$(jq -r .reconstructed_from_logs "$R/run_report.json")" = true ] && jq -e ".anomaly.level" "$R/run_report.json" >/dev/null && ltool check "$R" > "$LG/check.out" 2>&1; [ "$(grep -c "^\[FAIL\]" "$LG/check.out")" = 1 ] && grep -q "FAIL.*no_crash_marker" "$LG/check.out"'
   stop_env
 }

@@ -53,7 +53,7 @@ def _job(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--onnx", required=True); ap.add_argument("--out", required=True); ap.add_argument("--n", type=int, default=20)
-    ap.add_argument("--auth", type=float, default=1.0); ap.add_argument("--ramp", type=float, default=0.1)
+    ap.add_argument("--auth", type=float, default=1.0); ap.add_argument("--ramp", type=float, default=0.3, help="authority ramp (s); 0.3 = the shipped runner (V2.13 M3), 0.1 was the harness default")
     ap.add_argument("--mode", default="running"); ap.add_argument("--run_s", type=float, default=7.0); ap.add_argument("--guard", default="new")
     ap.add_argument("--conds", default="nominal"); ap.add_argument("--procs", type=int, default=24); ap.add_argument("--padded", action="store_true"); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--rel-sidecar", default=None, help="V2.8 opt-in: padded X.phase.npz -> also report success_rel (phase-aware, relative-to-reference criteria of pmpipe.evalpa); needs --padded")
@@ -73,7 +73,13 @@ def main():
         summ[c] = dict(**rel_, n=len(r), success=float(np.mean(ok)), max_tilt_med=float(np.median([x["max_tilt"] for x in r])), max_tilt_p95=float(np.percentile([x["max_tilt"] for x in r], 95)),
                        mae_med=float(np.median([x["mae"] for x in r if x["mae"] is not None])) if any(x["mae"] is not None for x in r) else None,
                        tau_ratio_p95=float(np.percentile([x["tau_ratio"] for x in r], 95)), dq_ratio_p95=float(np.percentile([x["dq_ratio"] for x in r], 95)), act_max_p95=float(np.percentile([x["max_abs_action"] for x in r], 95)))
-    json.dump(dict(args=vars(a), summary=summ, runs=res), open(a.out, "w"), indent=1, default=float)
+    import pm_stack, g1_robot
+    eff = dict(ramp_s=a.ramp, authority=a.auth, guard=a.guard, mode=a.mode,
+               params=pm_stack.params_digest(pm_stack.resolved_params_path()),
+               armature={k: float(v) for k, v in sorted(g1_robot.ARMATURE.items()) if k.endswith(("hip_pitch_joint", "wrist_pitch_joint", "knee_joint"))},
+               frictionloss=float(next(iter(g1_robot.FRICTIONLOSS.values()))),
+               integrator="Euler", physics_dt=0.005, policy_hz=50.0)
+    json.dump(dict(args=vars(a), effective=eff, summary=summ, runs=res), open(a.out, "w"), indent=1, default=float)
     print(os.path.basename(a.onnx), a.mode, "auth", a.auth, "ramp", a.ramp)
     for c, s in summ.items(): print("  %-8s n=%d succ=%.2f tilt med/p95 %.2f/%.2f mae %s tau95 %.2f dq95 %.2f act95 %.1f" % (c, s["n"], s["success"], s["max_tilt_med"], s["max_tilt_p95"], ("%.3f" % s["mae_med"]) if s["mae_med"] is not None else "-", s["tau_ratio_p95"], s["dq_ratio_p95"], s["act_max_p95"]))
 if __name__ == "__main__": main()
