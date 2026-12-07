@@ -44,6 +44,110 @@ tmux attach -t pm1c-kun                                     # 进入后台会话
 ```
 产物都在 `results/<舞蹈>/`（git 忽略）：部署包 `results/<舞蹈>/runs/<run>/deploy/*.zip`（正式包 / `_EXPERIMENTAL` 实验包，见下）、选模与 Sim2Sim 报告 `reports/SELECTION_REPORT.md`、独立验证 `reports/UNIFIED_EVAL.md`。训练约 1.5 小时（RTX 4090，36.9 s 舞蹈）。**离线结论不等于真机结论。**
 
+## 日常使用：新舞蹈从 MP4 到部署包（V2.13 冻结版，`v2.13-frozen`）
+
+下面每条命令都取自冻结版本的 `--help` 与实际运行，**全程离线**（不连真机），默认不开动作精修、不改算法。
+
+### 1. 输入：先转成原生 NPZ
+
+```bash
+./video2robot.sh input.mp4        # Video2Robot 侧：MP4 -> <项目>/partymimic/<n>/<n>.npz（50 Hz）
+```
+流水线接受四种输入（`./partymimic.sh inspect <输入>` 可先看它会识别到什么）：
+
+| 输入 | 说明 |
+|---|---|
+| `/home/unitree/motion_datasets/video/<舞蹈名>` | 数据集根（`PM_DATASETS` 可改），最常用 |
+| `<项目目录>` | Video2Robot 项目目录（含 `partymimic/`） |
+| `<...>/partymimic/<n>/` | 该舞蹈的 `partymimic/` 目录本身 |
+| `xxx.npz` | 单个原生 NPZ |
+
+- 目录布局：`partymimic/<n>/<n>.npz`（原始）、`<n>_crop/`（`./video2robot.sh crop` 裁剪版）、`<n>_padded/`（前后各 1 s 保持）。
+- 有裁剪版会自动用裁剪版（`--use raw` 强制原始版）；**非 50 Hz 直接拒绝**，需回 Video2Robot 重导。
+
+### 2. 一条命令：导入 → 训练 → 选模 → ONNX → Sim2Sim → 打包
+
+```bash
+./partymimic.sh run <舞蹈名>              # = ./partymimic.sh <舞蹈名>
+```
+- 默认配方：训练 `robust_d_v1`（40000 轮、自适应短程闸门）、部署 `cpp_g1_v4`、评估 `unified_v1`；tmux 后台。
+- 阶段：`import → train → select → export → sim2sim → package → report`（`./partymimic.sh stages` 可列）。
+- 产物：`results/<舞蹈>/runs/<run>/`（部署包在 `deploy/*.zip`），报告 `reports/SELECTION_REPORT.md`、`reports/UNIFIED_EVAL.md`。
+- 参考耗时：约 1.5 h / 36.9 s 舞蹈（RTX 4090）。
+
+### 3. 分阶段（只做其中一段）
+
+```bash
+./partymimic.sh <舞蹈> --from sim2sim                 # 只做 sim2sim 之后
+./partymimic.sh <舞蹈> --only export                  # 只做 export
+./partymimic.sh <舞蹈> --stages train,select,export   # 指定几段
+./partymimic.sh <舞蹈> --smoke                        # 100 轮冒烟（只验流程）
+```
+| 阶段 | 内容 | 对应 `./pm` |
+|---|---|---|
+| import | NPZ 识别 + 运动学 QA（FAIL 阻断训练） | `pm prepare <舞蹈> --source <npz/项目>` |
+| train | 训练 + 短程闸门 + 周期评估 | `pm train <舞蹈> [--iters N]` |
+| select | 硬复评 + 平衡优先选模 | `pm eval <舞蹈> --select` |
+| export | ONNX + PyTorch 一致性校验 + 部署资产 | `pm export <舞蹈>` |
+| sim2sim | 15 工况 × 24 初态闭环 + 离线准入 | `pm sim2sim <舞蹈>` |
+| package | C++ 部署包（准入 PASS 才出） | `pm package <舞蹈>` |
+| report | 训练分析 + 质量/回放报告 | `pm analyze` / `pm quality` |
+
+### 4. 独立验证（不影响准入）
+
+```bash
+./pm validate <舞蹈> --run-id <run> --it <迭代>                    # 全工况（15 条件 × 24 初态，CPU）
+./pm validate <舞蹈> --run-id <run> --it <迭代> --conds nominal --n-ref 8 --n-real 8 --procs 8   # 快速子集
+```
+输出 `reports/UNIFIED_EVAL.md`：锚定 14-link MPJPE、全局误差、倾角、穿透、滑移、根漂移、力矩饱和 + V2.12 诊断（lead / 高频 / 足底平整 / 抬浮）。
+
+### 5. 动作精修（可选，默认全关）
+
+```bash
+./partymimic.sh postprocess <舞蹈> --profile contactret     # 只生成新参考，不训练
+./partymimic.sh <舞蹈> --postprocess contactret             # 用精修参考训练（→ 实验包）
+```
+| profile | 内容 |
+|---|---|
+| `conservative` | 速度限幅 + 踝 roll 软限位（唯一"非实验"档） |
+| `ground` / `contact` / `full` | + 地面标定 / contact_refine / 全部步骤 |
+| `feasible` / `feasible_safe` / `feasible_dyn` | + 自碰撞重建（30 mm / 45 mm）/ + 平衡 |
+| `refined` / `refined_dyn` | + mapcheck 关节映射修复 / + dynfeas 腾空改写 |
+| `dynfeas` / `dynfeas_jump` / `contactret` | 腾空改地面 / 低跳 / V2.12 接触一致重定向 |
+常用覆盖：`--pp-smooth-waist <帧>`（腰部低通）、`--pp-cr-mode feet|reference`、`--pp-selfcol-clearance <mm>`、`--pp-dyn-mode ground|lowjump`、`--pp-root-mode xy|xyz|repair|pin-ik`。
+
+### 6. 断点恢复
+
+```bash
+./partymimic.sh stop <舞蹈>          # 优雅停止，保留 last.pt
+./partymimic.sh <舞蹈>               # 重跑同一命令 = 幂等恢复（已完成阶段不重做，训练从 last.pt 续）
+./pm resume <舞蹈> --iters 60000     # 或调大总轮次续训
+./partymimic.sh repack <舞蹈>        # 不重训不重评，只重新打包
+```
+`--iters`/`--num-envs` 偏离默认值、或用了 `--postprocess`/`--smoke`/`--no-gate` → 自动用独立 run 名 `exp_*`，**不会污染正式 run**。
+
+### 7. 多舞蹈打包（新舞蹈 + 现有四支正式）
+
+```bash
+./partymimic.sh list                                   # 舞蹈库（准入后自动登记）
+./partymimic.sh pack --dances shuo_ai_ni,diy,kun,ssb,<新舞蹈>          # 1..16 支，自动分配组合键
+./partymimic.sh pack --dances a,b,c --chords a:L1+A,b:L1+B,c:L1+X      # 手工指定键位
+./partymimic.sh pack-info results/_v211/deliver/<包>.zip               # 不解压查看等级/键位/哈希/体积
+```
+- 第一个舞蹈 = 默认（F1+F3 后直接触发）；其余各自一个组合键。
+- **往已装好的包里加一支**（不重编译、不重发整包）：
+  ```bash
+  ./pm dance-entry <新舞蹈> --config <解压包>/partymimic_cpp/config.yaml          # 打印 YAML 块 + 拷贝命令
+  ./pm dance-entry <新舞蹈> --apply <解压包>/partymimic_cpp                        # 直接改包目录
+  ```
+- 当前四支正式集 = `shuo_ai_ni` L1+A、`diy` L1+B、`kun` L1+X、`ssb` L1+Y。
+
+### 8. 正式 vs 实验
+
+包等级 = 成员里最差的那个。一支舞蹈被判 EXPERIMENTAL 的三个典型原因（`library/<名>/meta.json:grade_reasons`）：**训练轮数 ≠ 默认 40000**、**自适应短程闸门未通过**、**参考经过后处理**。`--experimental`/`--allow-unadmitted` 可显式放宽打包，但等级仍如实标注。
+
+> **离线结论 ≠ 真机结论。** 包内 `start.sh --list` 给出键位；上机前按 `deploy/partymimic_cpp/README.md` 做 `check` 与 `selfcheck`。
+
 ## Results on held-out motions
 
 Body position error (mm, lower is better), scored by the
