@@ -580,7 +580,7 @@ project-page recipe (`std_scale 0.35`); retrain for the new defaults.
 | 训练 | `train` / `resume` / `stop` / `status`（tmux + 自动续训监督器 + 评估守护 + TensorBoard）、`finetune` / `ftstatus`（基于已训练 run 的 resume 式微调） |
 | 评估/导出 | `eval [--select]`、`export`、`sim2sim`（失败则不准入）、`quality` / `replay`（动作质量、闭环回放、四宫格视频）、`snapshot`（复现快照，`--verify` 校验） |
 | 部署 | `register`（已准入模型 → 舞蹈库）、`pack`（舞蹈库 → 多舞蹈部署包，`bundle` 为别名）、`package`（= register + 单舞蹈 bundle；准入 PASS 才出包；部署配置 `cpp_g1_v4`）、`analyze --logs <真机日志>` |
-| A 线（片段包） | `python -m pmpipe.clippack --dance D --parent <run> --tag T --start S --end E`：从已准入模型 + 舞蹈参考生成连续片段部署包；`python -m pmpipe.clip` 单独构造片段；`pmpipe/clipsim.py` 做带完整指标的 Sim2Sim |
+| A 线（片段包） | `python -m pmpipe.clippack --dance D --parent <run> --tag T --start S --end E`：从已准入模型 + 舞蹈参考生成连续片段部署包；`python -m pmpipe.clip` 单独构造片段；`pmpipe/clipsim.py` 做带完整指标的 Sim2Sim；V2.14：同时裁出该片段的**音频**（`--audio-src` 可指定来源，`--no-audio` 关闭），随包进 `audio/` |
 
 同一舞蹈可有多个 run：加 `--run-id <名>`。产物按舞蹈隔离在 `results/<舞蹈>/`（可用环境变量 `PM_RESULTS` 指向别处，例如仓库外的归档目录）。
 
@@ -633,7 +633,7 @@ sha256sum -c <包>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q <
 - 组合键要求 ≥ 2 键、不含 START、不含 L2+B、互不包含；`config.yaml` 违反即拒绝启动并给出原因。
 - **组合键与原厂遥控器的冲突未在真机上验证**：仅 `L1+A` 已知原厂也能看到；其余组合在原厂 WalkRun 下是否会触发原厂动作，只能上机确认。不确定时可先用 `./start.sh --keytest`（可选调试：只监听并记录识别到的组合，永不武装）逐个试。
 - 语音时长：开始舞蹈的播报按每字 0.30 s 估算（约 3.9 s），播完再等 `announce_wait_s`（默认 0.5 s）才接管；真机上的实际时长未验证，嫌慢可缩短提示语。
-- 音乐与灯光（V2.6.1）：每个舞蹈 `config.yaml` 的 `audio:`（`music / pcm / offset_s / volume，默认 60`）+ 包内 `audio/` 目录；跳舞期间灯带粉红 RGB(255,105,180)，任何结束方式都停音乐并恢复待机色；音频或灯光故障只写日志，不影响舞蹈。`pack --music 舞蹈=文件.pcm`（或把 `music.pcm` 放进 `library/<舞蹈>/`；都没有时自动取 `~/motion_datasets/audio/<舞蹈名>.pcm|wav`，环境变量 `PM_AUDIO_DIR` 可改目录）自动带入并写 `music: true`。细节见 `deploy/partymimic_cpp/README.md`。
+- 音乐与灯光（V2.6.1）：**音频与动作同一条时间轴**（V2.14，见下文「V2.14 — 动作裁剪/变速后的音频同步」）：裁剪 / 局部变速过的动作，包里带的是裁好、变速好的音乐，不是整首歌；每个舞蹈 `config.yaml` 的 `audio:`（`music / pcm / offset_s / volume，默认 60`）+ 包内 `audio/` 目录；跳舞期间灯带粉红 RGB(255,105,180)，任何结束方式都停音乐并恢复待机色；音频或灯光故障只写日志，不影响舞蹈。`pack --music 舞蹈=文件.pcm`（或把 `music.pcm` 放进 `library/<舞蹈>/`；都没有时自动取 `~/motion_datasets/audio/<舞蹈名>.pcm|wav`，环境变量 `PM_AUDIO_DIR` 可改目录）自动带入并写 `music: true`。细节见 `deploy/partymimic_cpp/README.md`。
 - **开机自启动**：`./start.sh --autostart`（可同时带 `--iface eth0`、`--no-audio` 等启动选项，原样写进服务）安装并启用用户级 systemd 服务 `partymimic`（`~/.config/systemd/user/partymimic.service`，并自动 `enable-linger`，开机无需登录即启动；服务只监听，遥控器按键后才动，网络/lowstate 没就绪时每 5 s 自动重试）。`--stop` / `--restart` / `--estop` 对自启动服务同样有效（`--stop` 只停当前这次，下次开机仍启动）；`./start.sh --autostart off` 停止并移除；`--autostart status` 或 `--status` 查看。服务指向安装时所在的目录，换目录后重新执行一次即可。日志：`journalctl --user -u partymimic` 或 `logs/service.log`。
 - 日志：精简（默认 `log_mode: compact`）：`logs/service.log` + 轮转，`logs/runs/<时间>/` 里只有 `run_report.json`（含准入明细）、`field_summary.txt` 一页摘要、`manifest.json`、`events.jsonl`（状态切换与异常，运行期服务事件合并其中，音乐/灯光事件 `audio_*` 也在这里）、`trace_compact.csv`（10 Hz 轨迹，故障/限位裁剪等关键 tick 总是记录）、`safety_clips.csv`、`console.log`、`dance_t0.json`（音乐同步时刻）、故障时的 `fault_snapshot.json`；`log_mode: full` 才保留 50 Hz `trace.csv` / `obs.bin` / `state_stream.bin`（回放/Sim2Sim 初态用）。`./start.sh --export-logs` 打包；回传 tar.gz + 现象备注（按了什么键 / 语音 / 机器人表现）；PC 上 `./pm analyze <舞蹈> --run-id <run> --logs <tar.gz>`。
 - **机载加舞蹈（不重新编译）**：`./partymimic.sh dance-entry <库名> [--load L1+Y] [--config <机载 config.yaml 的拷贝>]` 打印 YAML 块（模型默认路径、不含 sha256；库里有 `music.pcm|wav` 或 `~/motion_datasets/audio/<库名>` 时一并带入），并检查组合键冲突和 `max_run_s`；`--apply <解压的包目录>` 直接写入（同时更新 `assets/manifest.sha256`、拷贝音乐）；机载 `./build/partymimic check && ./start.sh --restart`（运行中改 `config.yaml` 会被拒绝加载，需重启服务）。
@@ -658,6 +658,24 @@ pipeline/ref_data/      真机站姿与难度缓存       assets/oem_poses.json 
 - 历史训练结果与旧部署包已由使用者主动清理，不再保留；旧的研究代码可从 Git 历史找回（提交 `64b13fd`、标签 `v2.4-frozen`），不重写历史。
 - 已删除的阶段性工具（A/B 对照、V1.6 ftcompare/v16-export、V1.7 标签消融、硬件审计、限幅对比、V1.9 B1/B2 研究脚本与消融配置等）保留在 Git 历史中（提交 `64b13fd`），不重写历史。
 
+
+## V2.14 — 动作裁剪/变速后的音频同步（2026-12-10）
+
+问题：音乐的 0 秒对齐的是**舞蹈参考的 0 帧**。一旦对动作做裁剪（`pmpipe.clip` / `clippack`：保留 [a,b) 帧 + 前后 min-jerk 混合帧）或局部时间变速（`research/v211/real/tyt/stretch.py`：窗口 [a,b) × s），原来那整首歌就与画面错位；精修类后处理（`--postprocess`、`motionproc refine`）不改时间轴，音频本不该变。
+
+做法：每个动作文件带一张**时间轴计划**（`output frame -> source frame` 的分段线性映射，`null` = 静音，JSON，落在动作旁边的 `<名>.audio.json`，并随 `library/<名>/meta.json` 进包）：
+
+| 情形 | 计划 | 音频结果 |
+|---|---|---|
+| 裁剪 | `[0, blend_in)` 静音 → `[blend_in, +clip)` 复制源 `[a,b)` → 尾部静音 | 只含该时间段的音乐，前后补帧静音，与动作逐帧对齐 |
+| 局部加速/减速/拉伸 | 窗口内 `源帧 = a + (x-a)/s`，其余不变 | 同步变速，**WSOLA 保持原音调**（不是重采样，频谱不变） |
+| 精修 / 后处理（时间轴不变） | 恒等 | **逐位复制原音频**，一个采样都不改（源文件比动作长也不截断） |
+| padded 训练片段 | 前后保持帧 = 静音 | 保持段没有音乐 |
+
+- 来源（`pmpipe.audio.find_sources`）：`--audio-src 文件` > `$PM_AUDIO_DIR/<舞蹈>.pcm|wav` > `library/<舞蹈>/music.pcm|wav` > `<数据集>/<舞蹈>/original.mp4`（ffmpeg 解码 44.1 kHz 立体声 → 16 kHz 单声道 s16le）。**静音音轨会被跳过**（有的 mp4 音频流是空的），全都没有时只告警，不影响动作本身。
+- 输出格式即模板要求的 `16 kHz 单声道 16-bit PCM`；`<名>.audio.json` 记录来源、计划、sha256、覆盖性检查（`covers_motion` / `delta_samples` / 峰值 dBFS / 静音段实测峰值）。
+- **集成（无额外人工操作）**：`clippack` / `clip build` 生成动作时顺手生成音频 → `./pm package` 登记模型时把音频复制成 `library/<名>/music.pcm`（`meta.json.audio` 记录计划）→ 打包器照旧发现 `music.pcm`，写 `config.yaml` 的 `audio:` 与 `audio/<名>.pcm`，并把时长/覆盖性写进 `<包>.admission.json`；`pack-info` 增加「音乐比动作短」检查，自家渲染的音频（裁剪/变速）不覆盖动作直接拒绝打包。`./pm audio <舞蹈>` 只查看（`--build` 重算，`--src` 换来源）；**修音频不需要重新训练**，控制策略、ONNX、动作数据都不动。
+- 离线回归：`pipeline/tests/test_audio.py`（27 项：计划几何、裁剪逐位对齐、变速时长/音调/包络、padded 静音、mp4 解码、静音源跳过、身份复制逐位一致、注册→打包→zip→`pack-info` 完整性、C++ `check` 报告音乐时长）；整套 `./pm-test` 全绿。
 
 ## V2.13 — 全身动力学与 Sim2Real 稳定性（2026-12-07，最终封存）
 

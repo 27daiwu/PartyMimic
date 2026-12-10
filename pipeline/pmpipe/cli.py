@@ -446,6 +446,35 @@ def cmd_package(a):
     print(f"[pm] package: {out['zip']}\n     sha256 {out['sha256']}  {out['size'] / 1e6:.1f} MB  admitted={out['admitted']}  dev-selfcheck={out['selfcheck']}")
 
 
+def cmd_audio(a):
+    """V2.14: inspect / rebuild the timeline-aware audio of a dance's motion (V2.14). No training, no robot: the joint curves and the ONNX are untouched - only the music is rebuilt."""
+    from . import audio as AU
+    d = _dance(a)
+    npz = Path(a.npz) if getattr(a, "npz", None) else (d.run(a.run_id).motion_npz if (getattr(a, "run_id", None) or d.index().get("default_run")) else d.npz)
+    plan = AU.plan_from_npz(npz)
+    s = AU.summarize(plan)
+    print(f"[pm] audio timeline of {npz}: {s['kind']}  {s['frames']} frames / {s['seconds']:.2f} s  (lead silence {s['lead_silence_frames']:g} frames, tail {s['tail_silence_frames']:g}, {len(s['scaled_segments'])} time-scaled segment(s))")
+    if a.json:
+        print(json.dumps(dict(plan=plan, summary=s), indent=1))
+    if a.build or not npz.with_suffix(".pcm").is_file():
+        try:
+            found = AU.find_source(d.name, a.src) or {}
+            print(f"[pm] music source: {found.get('kind', '-')} {found.get('path', '-')}")
+            info = AU.build_for_npz(npz, d.name, a.src, a.out)
+        except AU.AudioError as e:
+            die(f"no audio for {d.name}: {e}", 6)
+        c = info["check"]
+        print(f"[pm] wrote {info['output']['path']}  {c['seconds']:.2f} s  peak {c['peak_dbfs']} dBFS  lead silence {c['lead_silence_samples']} samples  check {'OK' if c['ok'] else 'FAIL'}")
+        if not c["ok"]:
+            sys.exit(3)
+        return
+    meta = npz.with_suffix(".audio.json")
+    if meta.is_file():
+        m = json.loads(meta.read_text())
+        print(f"[pm] existing {m['output']['path']}  {m['output']['seconds']:.2f} s  sha256 {m['output']['sha256'][:12]}  source {m.get('source', {}).get('kind', '-')}  ({m.get('copy', '-')})")
+        print(f"     plan {m['plan_sha256'][:12]}  check {'OK' if (m.get('check') or {}).get('ok') else 'FAIL'}   (rebuild: ./pm audio {d.name} --build)")
+
+
 def cmd_register(a):
     """V2.3: copy the admitted final model of a run into the dance library (library/<name>/) for template packages."""
     from . import registry as REG
@@ -1227,6 +1256,9 @@ def build_parser():
     s.add_argument("--load", default=None, help="加载键，如 F3+X（默认取第一个不冲突的）"); s.add_argument("--config", default=None, help="现有 config.yaml（检查按键冲突 / max_run_s / 机器人级参数一致）"); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)
     s = sub.add_parser("pack-info", help="V2.5：不解压查看部署包 zip（等级 / 舞蹈 / 按键 / sha256 校验 / 精确体积表）"); s.add_argument("zip"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_pack_info)
     s = add("package", cmd_package, "生成 C++ Sim2Real 部署包 zip（Sim2Sim 未通过则拒绝）"); s.add_argument("--deploy-cfg", default=None, help="默认 cpp_g1_v4（V2.3 固定模板 + config.yaml）"); s.add_argument("--compare-to", default=None, help="与哪个旧包 zip 比较框架/模型差异（默认=deploy/latest.json 的 zip）"); s.add_argument("--allow-unadmitted", action="store_true", help="仅供离线检查：产出带 UNADMITTED 标记的包"); s.add_argument("--no-build-check", action="store_true"); s.add_argument("--experimental", action="store_true", help="V2.1：强制标记为实验包（默认：满足正式包全部条件才是正式包，见 README）")
+    s = add("audio", cmd_audio, "V2.14：动作音频（裁剪/变速/精修后的时间轴）→ motions/<名>/<名>.pcm + <名>.audio.json；默认只查看，--build 重算；不需要重新训练")
+    s.add_argument("--npz", default=None, help="指定动作 npz（默认用该舞蹈默认 run 的 motion_npz）"); s.add_argument("--src", default=None, help="音乐来源（pcm / wav / original.mp4）；默认 $PM_AUDIO_DIR -> library -> <数据集>/original.mp4")
+    s.add_argument("--out", default=None, help="输出 pcm 路径（默认 <npz>.pcm）"); s.add_argument("--build", action="store_true", help="重新渲染（默认只在没有 pcm 时渲染）"); s.add_argument("--json", action="store_true", help="打印完整时间轴 plan")
     s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（library/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
     s.add_argument("--force", action="store_true"); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--deploy-cfg", default=None)
     for nm in ("pack", "bundle"):

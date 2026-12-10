@@ -124,6 +124,11 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
     if old and not force:
         if all(old.get(k) == v for k, v in new_hashes.items()) and old.get("grade") == grade and old.get("admitted") == ok:
             (log or say)(f"[registry] '{nm}' already registered with identical files: unchanged")
+            if not (model_dir(nm) / "music.pcm").is_file():   # V2.14: an entry registered before the audio chain existed gets its music filled in (no re-registration, no retraining)
+                au = _copy_audio(run, model_dir(nm), old, log or say)
+                if au:
+                    old["audio"] = au; write_json(model_dir(nm) / "meta.json", old)
+                    (log or say)(f"[registry] music '{nm}': {au['kind']} plan, {au['seconds']:.2f} s -> {model_dir(nm) / 'music.pcm'}")
             return load(nm)
         die(f"registry already holds a different model named '{nm}' (run {old.get('run')} it{old.get('iteration')}, grade {old.get('grade')}); give --name or --force", 6)
     shutil.rmtree(d, ignore_errors=True)
@@ -134,6 +139,30 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
                 frames=frames, fps=fps, dance_s=frames / fps, window_s=ceil1(frames / fps), clip=run.meta.get("clip"), registered=now(), source_assets=str(A), **new_hashes,
                 admission=dict(real_robot_admission=adm.get("real_robot_admission"), sim2sim=adm.get("sim2sim"), onnx_parity=adm.get("onnx_parity"), eval_gate=adm.get("eval_gate"),
                                provenance=adm.get("provenance"), selection=adm.get("selection")))
+    meta["audio"] = _copy_audio(run, d, meta, log or say)   # V2.14: the model's music (clip-cropped / time-stretched if the motion was) travels with the entry
     write_json(d / "meta.json", meta)
     (log or say)(f"[registry] registered '{nm}' <- {run.dance.name}/{run.id} it{fin['iteration']} ({grade}, admitted={ok}) -> {d}")
+    if meta["audio"]:
+        (log or say)(f"[registry] music '{nm}': {meta['audio']['kind']} plan, {meta['audio']['seconds']:.2f} s -> {d / 'music.pcm'}")
     return load(nm)
+
+
+def _copy_audio(run: "Run", d: Path, meta: dict, log) -> dict | None:
+    """V2.14: render / copy the motion's timeline-aware audio into the library entry as `music.pcm` (the name `package.music_source` already looks for).
+    Never fatal: a dance without audio stays a dance without music, exactly as before. No retraining is involved - only the shipped music changes."""
+    from . import audio as AU
+    try:
+        info = AU.ensure_for_npz(run.motion_npz, dance=run.dance.name)
+        if not info:
+            return None
+        src = Path(info["output"]["path"])
+        if not src.is_file():
+            return None
+        shutil.copy2(src, d / "music.pcm")
+        plan = info["plan"]
+        return dict(kind=plan["kind"], file="music.pcm", seconds=info["output"]["seconds"], samples=info["output"]["samples"], sha256=sha256(d / "music.pcm"),
+                    plan_sha256=info["plan_sha256"], plan_summary=info["plan_summary"], source=info.get("source"), motion_seconds=info["motion"]["seconds"],
+                    timing=AU.audio_timing(info["output"]["seconds"], meta["dance_s"], meta["window_s"], 0.0), check=info.get("check"), generated=now())
+    except Exception as e:   # audio is a nice-to-have: never let it block a registration
+        log(f"[registry] WARNING: no music for '{meta['name']}' ({type(e).__name__}: {e})")
+        return None

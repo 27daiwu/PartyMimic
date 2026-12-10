@@ -4,6 +4,7 @@
   python -m pmpipe.clippack --dance shuo_ai_ni --parent robust_d_v1 --tag m55 --start 5.5 --end 9.5 [--blend-in S] [--blend-out S] [--ankle-margin 0.08] [--vel-frac 0.8]
 
  1. builds the clip (pmpipe.clip: contiguous dance frames + min-jerk blend from / back to the dance's first frame, optional ankle-roll soft limit / velocity limit) -> results/<dance>/motions/<dance>_clip_<tag>{,_padded}/
+    + the CLIP'S OWN AUDIO (V2.14: the dance's track cropped to the same time span, blend frames silent) -> <dance>_clip_<tag>/<name>.pcm
  2. creates a PSEUDO run `v19_clip_<tag>` (NOT registered in pm/index.json: the default run of the dance is untouched) that points at the clip as its motion and re-uses the parent's model byte for byte
  3. regenerates the deploy assets from (parent ONNX + parent yaml + clip) and checks policy.onnx / policy_params.txt are identical to the parent's (only motion.bin differs)
  4. runs the pipeline's own Sim2Sim (15 conditions x 24 initial states, same gate as every dance) on the clip -> pm/admission.json (hard re-evaluation / ONNX parity are INHERITED from the parent: same checkpoint, same ONNX hash)
@@ -24,7 +25,8 @@ from . import post
 from .core import REPO, Dance, Logger, Run, die, load_cfg, now, read_json, sha256, sh, write_json
 
 
-def build(dance: Dance, tag: str, start: float, end: float, blend_in, blend_out, ankle_margin, vel_frac, soft_joints=None, soft_margin=None):
+def build(dance: Dance, tag: str, start: float, end: float, blend_in, blend_out, ankle_margin, vel_frac, soft_joints=None, soft_margin=None,
+          audio_src=None, no_audio: bool = False):
     M = CL.load_motion(dance.npz)
     bi = blend_in if blend_in is not None else (0.0 if start <= 0 else None)
     sj = CL.auto_joints(M, soft_margin or ankle_margin or 0.08, True, start, end) if soft_joints == 'auto' else ([CL.JOINTS.index(n) for n in soft_joints.split(',')] if soft_joints else None)
@@ -35,6 +37,12 @@ def build(dance: Dance, tag: str, start: float, end: float, blend_in, blend_out,
     shp = CL.make_padded(npz, pad)
     info.update(soft_limit_joints_list=list((info.get('soft_limit_joints') or {}).keys()), source_frames=int(len(M['jp'])), full_dance=bool(info['start_frame'] == 0 and info['end_frame'] == len(M['jp'])), npz=str(npz), padded=str(pad), padded_frames=int(shp[0]), created=now(), source_npz_sha256=sha256(dance.npz), tool="pmpipe.clip")
     write_json(dance.motions / name / f"{name}.clip.json", info)
+    # V2.14: the clip's own audio (the dance track cropped to [start, end), blend frames silent) next to the npz; the packager then ships it as audio/<name>.pcm
+    au = CL.build_audio(npz, dance.name, audio_src, not no_audio)
+    info["audio"] = None if not au else dict(path=au["output"]["path"], seconds=au["output"]["seconds"], kind=au["plan"]["kind"], plan_sha256=au["plan_sha256"],
+                                             source=au["source"]["kind"], check=au["check"], copy=au["copy"])
+    if au:
+        write_json(dance.motions / name / f"{name}.clip.json", info)
     return npz, pad, info
 
 
@@ -89,12 +97,14 @@ def main():
     ap.add_argument("--blend-in", type=float, default=None); ap.add_argument("--blend-out", type=float, default=None)
     ap.add_argument("--ankle-margin", type=float, default=None); ap.add_argument("--vel-frac", type=float, default=None); ap.add_argument("--soft-joints", default=None); ap.add_argument("--soft-margin", type=float, default=None)
     ap.add_argument("--procs", type=int, default=16); ap.add_argument("--no-package", action="store_true"); ap.add_argument("--deploy-cfg", default="cpp_g1_v4"); ap.add_argument("--eval-cfg", default="balance_first_v1")
+    ap.add_argument("--audio-src", default=None, help="V2.14: explicit music source (pcm / wav / original.mp4) for the clip; default $PM_AUDIO_DIR -> library -> <dataset>/original.mp4")
+    ap.add_argument("--no-audio", action="store_true", help="V2.14: do not render the clip's audio")
     ap.add_argument("--risk-note", default=None, help="text of the last line of QUICKSTART.md (offline caveats)")
     ap.add_argument("--compare-to", default=None, help="previous package zip for the framework-diff section")
     a = ap.parse_args()
     dance = Dance(a.dance)
     label = a.label or f"{a.dance} 片段 {a.start:g}–{a.end:g} s"
-    npz, pad, info = build(dance, a.tag, a.start, a.end, a.blend_in, a.blend_out, a.ankle_margin, a.vel_frac, a.soft_joints, a.soft_margin)
+    npz, pad, info = build(dance, a.tag, a.start, a.end, a.blend_in, a.blend_out, a.ankle_margin, a.vel_frac, a.soft_joints, a.soft_margin, a.audio_src, a.no_audio)
     run, parent = clip_run(dance, a.parent, a.tag, label, npz, pad, info, a.risk_note)
     log = Logger(run.logs / "clippack.log")
     ecfg, dcfg = load_cfg("eval", a.eval_cfg), load_cfg("deploy", a.deploy_cfg)

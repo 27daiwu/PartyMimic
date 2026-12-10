@@ -29,6 +29,7 @@ import zipfile
 from pathlib import Path
 
 from . import registry as REG
+from .audio import audio_timing
 from .core import CPP, PY, REPO, Logger, Run, die, now, read_json, sh, sha256, write_json
 
 ORT_PY = REPO / ".venv/lib/python3.12/site-packages/onnxruntime/capi"
@@ -544,6 +545,28 @@ def check_pcm(path: Path) -> dict:
 MANIFEST = "assets/manifest.sha256"
 
 
+def _check_audio_sync(entries: list[dict], audio_info: dict, log) -> None:
+    """V2.14: the music of an AUDIO-SYNCED model (its own clip / time-stretch plan, i.e. a library music.pcm built by the pipeline) must cover the dance, or the tail of the dance would run
+    silently. A hand-provided track (dataset PCM, --music) is only reported: it has always been allowed to be short and a package must not start failing for that. Length is in seconds of
+    16 kHz mono s16le; the dance length is the motion's own frames / fps."""
+    bad = []
+    for e in entries:
+        a = audio_info.get(e["name"])
+        if not a or not a.get("audio_synced"):
+            continue
+        t = a["timing"]
+        if t["ok"]:
+            continue
+        if a.get("plan_kind") == "identity":                 # an unchanged timeline keeps the original track as it is (it may be a little shorter / longer than the dance)
+            continue
+        bad.append(f"{e['name']}: audio/{a['file']} is {t['audio_s']:g} s for a {t['dance_s']:g} s dance (offset {t['offset_s']:+g} s): the music would stop {abs(t['delta_s']):.2f} s early")
+    if bad:
+        die("audio does not cover the motion: " + "; ".join(bad) + " (rebuild it: ./pm audio <dance>)", 6)
+    for n, a in audio_info.items():
+        if a.get("plan_kind") and not a.get("timing", {}).get("ok"):
+            log("audio WARNING: the shipped music of this dance ends before its motion", dance=n, **a["timing"])
+
+
 def manifest_lines(names_and_dirs) -> str:
     """Internal model-integrity list of a package (sha256sum format, paths relative to the package root). Written by the packager, verified by the binary at every start / load; the user never edits it."""
     out = []
@@ -654,12 +677,20 @@ def pack_info(zpath: Path) -> dict:
                 elif hashlib.sha256(zf.read(p)).hexdigest() != want:
                     bad.append(f"{n}: {rel} sha256 differs from {MANIFEST if rel in man else 'config.yaml'}")
             au = d.get("audio") or {}
+            au_s = None
             if au.get("music"):
                 ap = "partymimic_cpp/audio/" + str(au.get("pcm", f"{n}.pcm"))
                 if ap not in names:
                     bad.append(f"{n}: music file audio/{au.get('pcm', n + '.pcm')} missing (the dance would run without music)")
+                else:
+                    data = zf.read(ap)
+                    au_s = (len(data) / 2 / 16000.0) if (len(data) % 2 == 0 and not ap.endswith(".wav")) else None
+                    ref = next((x.get("dance_seconds") for x in (adm.get("dances") or []) if x.get("name") == n), None) or d["run_s"]
+                    if au_s is not None and au_s + float(au.get("offset_s", 0.0)) < float(ref) - 0.25:
+                        bad.append(f"{n}: music audio/{au.get('pcm', n + '.pcm')} is {au_s:.2f} s but the dance is {float(ref):g} s: the music would stop before the dance ends")
             rows.append(dict(name=n, trigger=d.get("trigger"), enabled=d.get("enabled", True), experimental=bool(d.get("experimental")), window_s=d["run_s"], onnx_sha256=man.get(paths["onnx"]) or (d.get("sha256") or {}).get("onnx", "?"),
-                             music=bool(au.get("music")), music_file=au.get("pcm") if au.get("music") else None, music_offset_s=au.get("offset_s", 0.0) if au.get("music") else None, music_volume=au.get("volume", 60) if au.get("music") else None))
+                             music=bool(au.get("music")), music_file=au.get("pcm") if au.get("music") else None, music_offset_s=au.get("offset_s", 0.0) if au.get("music") else None,
+                             music_volume=au.get("volume", 60) if au.get("music") else None, music_seconds=(round(au_s, 3) if au_s is not None else None)))
         unadm = "partymimic_cpp/UNADMITTED_DO_NOT_DEPLOY.txt" in names
     experimental = bool(exp_old) or any(r["experimental"] and r["enabled"] for r in rows) or adm.get("package_grade") == "experimental"
     reasons = exp_old or ("; ".join(adm.get("grade_reasons") or []) or None)
@@ -733,8 +764,14 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
         if mu:
             shutil.copy2(mu["src"], stage / "audio" / mu["file"])
             audio_info[e["name"]] = dict(file=mu["file"], offset_s=mu["offset_s"], volume=mu["volume"], sha256=sha256(stage / "audio" / mu["file"]), **check_pcm(stage / "audio" / mu["file"]))
+            audio_info[e["name"]]["timing"] = audio_timing(audio_info[e["name"]]["seconds"], e.get("dance_s"), e.get("window_s"), mu["offset_s"])
+            rec = (e.get("audio") or {}) if Path(mu["src"]).parent == Path(e.get("dir") or "") else {}   # V2.14: the plan the model's own music was built with
+            audio_info[e["name"]]["audio_synced"] = bool(rec)
+            if rec:
+                audio_info[e["name"]].update(plan_kind=rec.get("kind"), plan_sha256=rec.get("plan_sha256"), plan_summary=rec.get("plan_summary"), motion_seconds=rec.get("motion_seconds"))
     if not audio_info:
         (stage / "audio" / ".keep").write_text("")   # keeps the (empty) directory in the zip: drop <dance>.pcm here and set `music: true` in config.yaml
+    _check_audio_sync(entries, audio_info, log)
     cfg_text, cfginfo = render_config(entries, pname, dcfg.get("site_overrides"), chords=(extra or {}).get("chords"))
     (stage / "config.yaml").write_text(cfg_text)
     (stage / MANIFEST).write_text(manifest_lines((e["name"], stage / "assets" / e["name"]) for e in entries))   # internal model-integrity list (verified by the binary at every start / load)

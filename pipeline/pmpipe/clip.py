@@ -122,6 +122,15 @@ def limit_velocity(jp: np.ndarray, frac: float, fps: float = 50.0, sigma: float 
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- clip
+def _dance_of(src) -> str | None:
+    """results/<dance>/motions/... -> <dance> (the dataset directory of the dance the music comes from)."""
+    p = Path(src).resolve()
+    for q in p.parents:
+        if q.parent.name == "results":
+            return q.name
+    return None
+
+
 def load_motion(npz) -> dict:
     z = np.load(npz, allow_pickle=True)
     bi = [str(b) for b in z["body_names"]].index("pelvis")
@@ -194,6 +203,24 @@ def build_clip(M: dict, start_s: float, end_s: float, blend_in_s: float | None =
     return dict(fps=fps, jp=J, rp=P, rq=Q), info
 
 
+def build_audio(npz, dance: str | None = None, src=None, enabled: bool = True, log=print) -> dict | None:
+    """V2.14: render the clip's own audio next to the npz (`<name>.pcm` + `<name>.audio.json`). The clip's music is the source track cropped to [start_s, end_s) with the blend frames silent,
+    so a clip no longer plays the full song. Never fatal: a dance without any audio source keeps building (the clip simply has no music, as before).
+    Call it AFTER `<name>.clip.json` is written - that sidecar is what tells the renderer the timeline."""
+    if not enabled:
+        return None
+    from . import audio as AU
+    try:
+        info = AU.build_for_npz(npz, dance=dance, src=src)
+    except (AU.AudioError, FileNotFoundError, OSError, ValueError) as e:
+        log(f"[clip] WARNING: no audio for this clip ({e})")
+        return None
+    s = info["plan_summary"]
+    log(f"[clip] audio {info['output']['path']}: {info['output']['seconds']:.2f} s ({s['kind']}), lead silence {s['lead_silence_frames']:g} frames, "
+        f"{info['copy']} from {info['source']['kind']} ({Path(info['source']['path']).name}), check {'OK' if info['check']['ok'] else 'FAIL'}")
+    return info
+
+
 def write_npz(clip: dict, path: str | Path) -> Path:
     """Same layout as `./pm prepare`: velocities with the converter's conventions (np.gradient / central SO3 derivative) and body states from the converter's own FK."""
     from .motion_fk import ResampledMotion, forward_kinematics, load_g1_model, so3_derivative as _so3_derivative
@@ -235,6 +262,8 @@ def main():
     b.add_argument("--blend-in", type=float, default=None, help="s (default: 0 when --start is 0, else auto)"); b.add_argument("--blend-out", type=float, default=None, help="s (default auto; 0 = none)")
     b.add_argument("--ankle-margin", type=float, default=None); b.add_argument("--vel-frac", type=float, default=None)
     b.add_argument("--soft-joints", default=None, help="comma list of joint names (or 'auto' = every joint whose reference comes within --soft-margin of a hard limit, ankle roll excluded: use --ankle-margin) soft-limited at --soft-margin"); b.add_argument("--soft-margin", type=float, default=None)
+    b.add_argument("--dance", default=None, help="dance whose music the clip crops (default: the results/<dance>/... name of --src)"); b.add_argument("--audio-src", default=None, help="explicit music source (pcm / wav / original.mp4); default: $PM_AUDIO_DIR/<dance>.pcm|wav -> library -> <dataset>/<dance>/original.mp4")
+    b.add_argument("--no-audio", action="store_true", help="do not render the clip's audio (the package will then fall back to the full dance track)")
     a = ap.parse_args()
     M = load_motion(a.src)
     bi = a.blend_in if a.blend_in is not None else (0.0 if a.start <= 0 else None)
@@ -243,6 +272,7 @@ def main():
     out = Path(a.out_dir); npz = write_npz(clip, out / a.name / f"{a.name}.npz"); pad = out / f"{a.name}_padded" / f"{a.name}_padded.npz"
     shp = make_padded(npz, pad); info.update(npz=str(npz), padded=str(pad), padded_frames=int(shp[0]))
     (out / a.name / f"{a.name}.clip.json").write_text(json.dumps(info, indent=1))
+    build_audio(npz, a.dance or _dance_of(a.src), a.audio_src, not a.no_audio)
     print(json.dumps({k: v for k, v in info.items() if k not in ("ankle_soft_limit", "vel_limit")}, indent=1))
 
 
