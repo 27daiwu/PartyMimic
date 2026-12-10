@@ -36,7 +36,7 @@ import numpy as np
 
 RATE = 16000                  # template format: 16 kHz mono s16le (pm::PCM_RATE)
 SPS = RATE / 50.0             # samples per dance frame (50 Hz native)
-PLAN_VERSION = 1
+PLAN_VERSION = 2   # 2 (V2.14 acceptance): silence <-> content boundaries are explicit steps, and multi-level plans compose; a cached plan of an older version is recomputed
 AUDIO_EXTS = (".pcm", ".wav")
 CONTAINER_EXTS = (".mp4", ".mov", ".mkv", ".m4a", ".aac", ".mp3", ".flac", ".ogg", ".webm")
 
@@ -47,6 +47,10 @@ SILENT_PEAK = 16              # int16 peak below which a track is treated as sil
 
 class AudioError(RuntimeError):
     """A plan / source / format problem that the caller turns into a pipeline error (never a crash)."""
+
+
+class PlanCycle(AudioError):
+    """A motion/plan chain that refers back to itself (a clip of a clip that contains itself)."""
 
 
 # ============================================================================================================================= plans
@@ -62,10 +66,10 @@ def plan_clip(clip: dict, fps: float = 50.0) -> dict:
     total = int(clip.get("total_frames", nin + (b - a) + nout))
     if total != nin + (b - a) + nout:
         raise AudioError(f"clip timeline is inconsistent: total {total} != blend_in {nin} + clip {b - a} + blend_out {nout}")
-    pts = [[0.0, None]] if nin else []
+    pts = [[0.0, None], [float(nin), None]] if nin else []          # blend-in = silence (a step onto the content at frame `nin`)
     pts += [[float(nin), float(a)], [float(nin + (b - a)), float(b)]]
     if nout:
-        pts += [[float(total), None]]
+        pts += [[float(nin + (b - a)), None], [float(total), None]]  # blend-out = silence (a step off the content)
     return _plan("clip", fps, total, pts, f"source frames [{a}, {b}) of a {fps:g} Hz reference; blend-in {nin} / blend-out {nout} frames = silence")
 
 
@@ -95,48 +99,116 @@ def plan_stretch(plan: dict, window: tuple[int, int], factor: float) -> dict:
     return _plan("stretch", plan["fps"], total, _dedupe(pts), f"frames [{a}, {b}) x {s:g} -> {n_new} frames ({b - a} before); composed on '{plan['kind']}'")
 
 
+def plan_compose(child: dict, parent: dict) -> dict:
+    """Stack two levels: the child plan maps output frame -> a frame of ITS source, and that source has its own plan (a clip of a clip, a stretch of a clip, a clip of a stretch ...).
+    Both axes are piecewise linear, so the composite is exact: the parent's break points are mapped back through each child segment. Silence propagates from either level."""
+    if abs(float(child["fps"]) - float(parent["fps"])) > 1e-9:
+        raise AudioError(f"cannot compose plans at different fps ({child['fps']} vs {parent['fps']})")
+    if child["kind"] == "identity":
+        return parent
+    if parent["kind"] == "identity":
+        return child
+
+    def f(y):
+        return None if y is None else _eval(parent["points"], y)
+
+    pts = []
+    for (x0, y0), (x1, y1) in zip(child["points"], child["points"][1:]):
+        if x1 - x0 < 1e-9:                                  # a silence <-> content step of the child
+            a, b = f(y0), f(y1)
+            pts += ([[x0, a], [x1, b]] if (a is None) != (b is None) or (a is not None and abs(a - b) > 1e-9) else [[x1, b]])
+            continue
+        if _silent(y0, y1):
+            pts += [[x0, None], [x1, None]] if (not pts or abs(pts[-1][0] - x0) > 1e-9) else [[x1, None]]
+            continue
+        span = y1 - y0
+        inner = [[yb, v] for yb, v in _parent_breaks(parent["points"]) if y0 + 1e-9 < yb < y1 - 1e-9]
+        pts += [[x0, f(y0)]] + [[x0 + (yb - y0) * (x1 - x0) / span, v] for yb, v in inner] + [[x1, f(y1)]]
+    out = _plan(f"{child['kind']}>{parent['kind']}", parent["fps"], int(child["frames"]), _dedupe(pts),
+                f"{child['kind']} on {parent['kind']}; output frame -> music frame of the '{parent['kind']}' timeline")
+    if int(out["frames"]) != int(child["frames"]):
+        raise AudioError("composed plan lost frames")
+    return out
+
+
+def _parent_breaks(points):
+    """Break points of a plan collapsed by frame: a silence <-> content step (two points on one frame) counts as its CONTENT value, so a boundary inside a composed segment is not lost."""
+    out = []
+    for x, y in points:
+        if out and abs(out[-1][0] - x) < 1e-9:
+            if y is not None:
+                out[-1] = (x, y)
+        else:
+            out.append((x, y))
+    return [(x, y) for x, y in out if y is not None]
+
+
 def plan_padded(plan: dict, lead: int = PAD_LEAD, tail: int = PAD_TAIL) -> dict:
     """Wrap a core plan in the training / Sim2Sim layout: `lead` + `tail` frozen frames -> silence (no music is played during a hold)."""
     lead, tail = int(lead), int(tail)
     if lead == 0 and tail == 0:
         return plan
     core = int(plan["frames"]); total = lead + core + tail
-    pts = ([[0.0, None]] if lead else []) + [[float(lead) + x, y] for x, y in plan["points"]]
+    pts = ([[0.0, None], [float(lead), None]] if lead else []) + [[float(lead) + x, y] for x, y in plan["points"]]
     if plan["points"][-1][1] is not None:
-        pts.append([float(lead + core), None])       # the tail hold starts where the core's content ends
+        pts.append([float(lead + core), None])       # the tail hold starts where the core's content ends (a step off the content)
     pts.append([float(total), None])
     return _plan(plan["kind"] + "+padded", plan["fps"], total, _dedupe(pts), f"{lead} lead / {tail} tail frozen frames = silence")
 
 
 def _plan(kind: str, fps: float, frames: int, points, note: str = "") -> dict:
-    p = dict(version=PLAN_VERSION, kind=str(kind), fps=float(fps), rate=RATE, frames=int(frames), points=[[float(x), (None if y is None else float(y))] for x, y in points], note=note)
+    pts = _dedupe(_normalize([[float(x), (None if y is None else float(y))] for x, y in points]))
+    p = dict(version=PLAN_VERSION, kind=str(kind), fps=float(fps), rate=RATE, frames=int(frames), points=pts, note=note)
     check_plan(p)
     return p
 
 
-def _dedupe(pts):
+def _normalize(pts):
+    """Turn any silence <-> content boundary into an explicit one-frame STEP, so a segment never mixes a silent and a sounding end (every frame then has exactly one value)."""
     out = []
     for x, y in pts:
-        if out and abs(out[-1][0] - x) < 1e-9:
+        if out:
+            x0, y0 = out[-1]
+            if (y0 is None) != (y is None) and abs(x - x0) > 1e-9:
+                out.append([x, None] if y0 is None else [x0, None])   # step up at x / step down at x0
+        out.append([x, y])
+    return out
+
+
+def _dedupe(pts):
+    """Drop a repeated frame only when it carries the same value; a same-frame step (silence -> content, see `_silent`) is kept."""
+    out = []
+    for x, y in pts:
+        if out and abs(out[-1][0] - x) < 1e-9 and ((out[-1][1] is None) == (y is None) and (y is None or abs(out[-1][1] - y) < 1e-9)):
             continue
         out.append([float(x), (None if y is None else float(y))])
     return out
 
 
+def _silent(a, b) -> bool:
+    """A segment is silence iff BOTH ends are None; a silence <-> content boundary is coded as two points on the same frame (a step), so every frame has one value."""
+    return a is None and b is None
+
+
 def _eval(points, x: float):
-    """Value of the piecewise-linear map at x (None inside a silence segment). A break point belongs to the segment it starts."""
+    """Value of the piecewise-linear map at x (None inside a silence segment). Exact frame hits prefer the content segment (a step's right-hand side)."""
+    hit = None
     for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if abs(x - x0) < 1e-9 and y0 is not None:
+            hit = y0
         if x0 - 1e-9 <= x <= x1 + 1e-9:
             if abs(x - x0) < 1e-9:
-                return y0
+                if y0 is not None:
+                    hit = y0
+                continue
             if abs(x - x1) < 1e-9:
-                return y1
-            if y0 is None or y1 is None:
-                return None
-            if x1 - x0 < 1e-12:
-                return y0
-            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-    return points[-1][1]
+                if y1 is not None:
+                    hit = y1
+                continue
+            if _silent(y0, y1) or y0 is None or y1 is None:
+                continue
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0) if x1 - x0 > 1e-12 else y0
+    return hit
 
 
 def check_plan(p: dict) -> dict:
@@ -150,8 +222,10 @@ def check_plan(p: dict) -> dict:
         raise AudioError(f"plan must start at frame 0 and end at frame {p['frames']} (it starts at {pts[0][0]} and ends at {pts[-1][0]})")
     last_y = None
     for i, (x, y) in enumerate(pts):
-        if i and x <= pts[i - 1][0] - 1e-9:
+        if i and x < pts[i - 1][0] - 1e-9:
             raise AudioError(f"plan: the output axis is not increasing at point {i} ({x} after {pts[i - 1][0]})")
+        if i and abs(x - pts[i - 1][0]) < 1e-9 and (y is None) == (pts[i - 1][1] is None):
+            raise AudioError(f"plan: point {i} repeats frame {x} with the same kind of value (only a silence <-> content step may repeat a frame)")
         if y is not None and (y < -1e-9 or y > 1e9):
             raise AudioError(f"plan: source frame {y} at point {i} is outside the reference")
         if y is not None and last_y is not None and y < last_y - 1e-9:
@@ -167,11 +241,12 @@ def summarize(plan: dict, fps: float | None = None) -> dict:
     pts = plan["points"]; lead = tail = 0.0; scaled = []
     for i in range(len(pts) - 1):
         (x0, y0), (x1, y1) = pts[i], pts[i + 1]
-        if y0 is None or y1 is None:
-            if i == 0:
-                lead = x1 - x0
-            if i == len(pts) - 2:
-                tail = x1 - x0
+        if _silent(y0, y1) or y0 is None or y1 is None:      # silence, or the zero-length step of a silence <-> content boundary
+            if _silent(y0, y1):
+                if i == 0:
+                    lead = x1 - x0
+                if i == len(pts) - 2:
+                    tail = x1 - x0
             continue
         if abs((x1 - x0) - (y1 - y0)) > 1e-6:
             scaled.append(dict(out_frames=[x0, x1], src_frames=[y0, y1], factor=float((x1 - x0) / (y1 - y0))))
@@ -185,10 +260,18 @@ def plan_fingerprint(plan: dict) -> str:
 
 
 # ============================================================================================================================= plans from a motion file
-def plan_from_npz(npz) -> dict:
-    """Timeline plan of a native 50 Hz motion file, from (in this order) its own `<stem>.audio.json`, its `<stem>.clip.json`, the padded sibling's plan, the `postprocess_info` time-stretch
-    record, else identity (the file's own timeline = the reference the music is aligned to)."""
+def plan_from_npz(npz, _seen=None) -> dict:
+    """Timeline plan of a native 50 Hz motion file, from (in this order) its own `<stem>.audio.json`, its `<stem>.clip.json`, the padded sibling's plan, the `postprocess_info`
+    time-stretch record, else identity (the file's own timeline = the reference the music is aligned to).
+
+    MULTI-LEVEL (V2.14 acceptance): a clip of a clip, a stretch of a clip, a clip of a stretch ... are composed automatically - the recorded plan of every level is expressed in that level's
+    own frame domain, so the plan of the source is stacked on top (`plan_compose`). The chain is cycle-guarded."""
     npz = Path(npz)
+    seen = set(_seen or ())
+    key = str(npz.resolve())
+    if key in seen:
+        raise PlanCycle(f"{npz.name}: circular motion/plan chain (a clip / stretch that refers back to itself)")
+    seen.add(key)
     z = np.load(npz, allow_pickle=True)
     frames = int(len(z["joint_pos"])); fps = float(np.ravel(z["fps"])[0])
     side = npz.with_suffix(".audio.json")
@@ -197,7 +280,7 @@ def plan_from_npz(npz) -> dict:
             p = json.loads(side.read_text()).get("plan")
         except Exception:
             p = None
-        if p and int(p.get("frames", -1)) == frames:
+        if p and int(p.get("frames", -1)) == frames and int(p.get("version", 0)) == PLAN_VERSION:
             return check_plan(p)
     clip = npz.with_suffix(".clip.json")
     if clip.is_file():
@@ -205,9 +288,9 @@ def plan_from_npz(npz) -> dict:
             c = json.loads(clip.read_text())
             p = plan_clip(c, fps)
         except Exception:
-            p = None
+            c, p = None, None
         if p and int(p["frames"]) == frames:
-            return p
+            return _with_parent(p, (c or {}).get("src"), seen)
     if npz.stem.endswith("_padded"):                     # training / Sim2Sim layout: the frozen lead / tail holds are silence
         base = npz.stem[: -len("_padded")]
         cands = [npz.with_name(base + ".npz")]
@@ -216,7 +299,7 @@ def plan_from_npz(npz) -> dict:
         for core in cands:
             if core.is_file():
                 try:
-                    p = plan_padded(plan_from_npz(core), PAD_LEAD, PAD_TAIL)
+                    p = plan_padded(plan_from_npz(core, seen), PAD_LEAD, PAD_TAIL)
                     if int(p["frames"]) == frames:
                         return p
                 except (AudioError, ValueError):
@@ -232,7 +315,41 @@ def plan_from_npz(npz) -> dict:
         plan = plan_stretch(plan, win, s)
     if int(plan["frames"]) != frames:
         raise AudioError(f"{npz.name}: the time-stretch record gives {plan['frames']} frames but the file has {frames}")
-    return plan
+    src = _timestretch_source(z)
+    return _with_parent(plan, src, seen) if src else plan
+
+
+def _with_parent(plan: dict, src: str | Path | None, seen: set) -> dict:
+    """Stack the plan of the source motion under `plan` when that source has its own (non-identity) timeline. Missing / unreadable / identity sources leave the plan as it is."""
+    if not src:
+        return plan
+    sp = Path(str(src))
+    if not sp.is_file() or not sp.suffix.lower() == ".npz":
+        return plan
+    try:
+        parent = plan_from_npz(sp, seen)
+    except PlanCycle:
+        raise
+    except (AudioError, ValueError, OSError):
+        return plan
+    if parent["kind"] == "identity" or int(parent["frames"]) < 1:
+        return plan
+    return plan_compose(plan, parent)
+
+
+def _timestretch_source(z) -> str | None:
+    """The motion the time-stretch record was applied to (`postprocess_info.timestretch.source`), when it recorded one."""
+    if "postprocess_info" not in getattr(z, "files", []):
+        return None
+    raw = z["postprocess_info"]
+    try:
+        info = json.loads(str(np.ravel(raw)[0]) if getattr(raw, "ndim", 0) else str(raw))
+    except Exception:
+        return None
+    rec = (info or {}).get("timestretch") or (info or {}).get("timestretches") or []
+    rec = rec if isinstance(rec, list) else [rec]
+    srcs = [r.get("source") for r in rec if isinstance(r, dict) and r.get("source")]
+    return srcs[0] if srcs else None
 
 
 def timestretch_events(z) -> list[tuple[tuple[int, int], float]]:
@@ -425,7 +542,7 @@ def render(plan: dict, x: np.ndarray, fps: float | None = None) -> np.ndarray:
         (x0, y0), (x1, y1) = plan["points"][i], plan["points"][i + 1]
         k0, k1 = int(round(x0 * spf)), int(round(x1 * spf))
         k1 = min(k1, total); k0 = min(k0, total)
-        if k1 <= k0 or y0 is None or y1 is None:
+        if k1 <= k0 or _silent(y0, y1):
             continue
         s0, s1 = int(round(y0 * spf)), int(round(y1 * spf))
         s0, s1 = max(0, min(s0, len(x))), max(0, min(s1, len(x)))
@@ -462,6 +579,15 @@ def verify(pcm: np.ndarray, plan: dict, exact: bool = True) -> dict:
 
 
 # ============================================================================================================================= build
+def playback(plan: dict, audio_s: float, dance_s: float, window_s: float | None = None, offset_s: float = 0.0) -> dict:
+    """Where the music starts and stops relative to the dance (the template starts it at `t_dance0 + offset_s` and stops it at the end of the run):
+    `start_at_s` = the instant of the first SOUND relative to dance frame 0, `stop_at_s` = the instant the track runs out."""
+    lead = float(summarize(plan)["lead_silence_s"])
+    start = float(offset_s) + lead
+    return dict(lead_silence_s=round(lead, 3), start_at_s=round(start, 3), stop_at_s=round(float(offset_s) + float(audio_s), 3), dance_s=round(float(dance_s), 3), window_s=window_s,
+                starts_after_dance0=bool(start > 1e-3), covers_dance=bool(float(offset_s) + float(audio_s) >= float(dance_s) - 0.25))
+
+
 def audio_timing(audio_s: float, dance_s: float | None, window_s: float | None = None, offset_s: float = 0.0, tol: float = 0.25) -> dict:
     """Playback timing of one shipped music file: does it COVER the dance? (`offset_s > 0` starts the music later, so the music must be that much longer; a longer track is fine - the run
     stops it at the end.) `tol` absorbs the 0.1 s window rounding of config.yaml's run_s."""

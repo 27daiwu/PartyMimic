@@ -89,7 +89,7 @@ class TestPlans(Base):
         p = A.plan_clip(info, 50.0)
         s = A.summarize(p)
         self.assertEqual(s["frames"], 155); self.assertEqual(s["lead_silence_frames"], 25); self.assertEqual(s["tail_silence_frames"], 30)
-        self.assertEqual(p["points"], [[0.0, None], [25.0, 100.0], [125.0, 200.0], [155.0, None]])
+        self.assertEqual(p["points"], [[0.0, None], [25.0, None], [25.0, 100.0], [125.0, 200.0], [125.0, None], [155.0, None]])   # the blend frames are silence, the content steps in at frame 25
         self.assertEqual(s["scaled_segments"], [])                       # a clip is a copy, never a time scale
         self.assertFalse(s["identity"])
 
@@ -231,7 +231,7 @@ class TestBuildForNpz(Base):
         (npz.parent / "c.clip.json").write_text(json.dumps(info))
         out = A.build_for_npz(npz, "d")
         self.assertEqual(out["plan"]["kind"], "clip")
-        self.assertEqual(out["plan"]["points"], [[0.0, None], [25.0, 50.0], [125.0, 150.0], [135.0, None]])
+        self.assertEqual(out["plan"]["points"], [[0.0, None], [25.0, None], [25.0, 50.0], [125.0, 150.0], [125.0, None], [135.0, None]])
         y = np.frombuffer(npz.with_suffix(".pcm").read_bytes(), "<i2")
         self.assertAlmostEqual(len(y) / RATE, 135 / 50, places=3)
         self.assertEqual(int(np.abs(y[:25 * 320]).max()), 0)
@@ -343,6 +343,147 @@ class TestVideoSource(Base):
         core.DATASETS = self._datasets
 
 
+# ============================================================================================================================= multi-level timelines
+class TestComposition(Base):
+    """V2.14 acceptance: clip / time-stretch stacks. The plan of every level is expressed in that level's own frames, so the levels must COMPOSE, not overwrite each other."""
+
+    def _clip(self, src=None, a=0, b=None, nin=0, nout=0, name=None):
+        """A clip npz of `src` frames [a,b) + blend frames, with the sidecar `pmpipe.clip` writes."""
+        b = b if b is not None else a + 100
+        total = (b - a) + nin + nout
+        d = self.t / (name or f"c{len(list(self.t.glob('c*')))}")
+        npz = write_npz(d / "x.npz", total)
+        p = npz.parent / "x.clip.json"
+        d = dict(start_frame=a, end_frame=b, blend_in_frames=nin, blend_out_frames=nout, total_frames=total)
+        if src:
+            d["src"] = str(src)
+        p.write_text(json.dumps(d))
+        return npz
+
+    def test_clip_of_a_clip_composes(self):
+        song = write_npz(self.t / "song.npz", 400)                         # the music reference: 400 frames = 8 s
+        c1 = self._clip(song, a=100, b=300, nin=0, nout=0, name="k1")       # clip 1 = song frames [100,300)
+        c2 = self._clip(c1, a=50, b=150, nin=10, nout=10, name="k2")        # clip 2 = clip 1 frames [50,150)
+        p1, p2 = A.plan_from_npz(c1), A.plan_from_npz(c2)
+        self.assertEqual(p1["kind"], "clip")
+        self.assertEqual(p2["kind"], "clip>clip")                          # both levels are in the plan
+        self.assertAlmostEqual(A._eval(p2["points"], 10), 150.0)           # c2 f10 = c1 f50 = song f150
+        self.assertAlmostEqual(A._eval(p2["points"], 60), 200.0)
+        self.assertAlmostEqual(A._eval(p2["points"], 110), 250.0)
+        self.assertIsNone(A._eval(p2["points"], 5))                        # blend frames are still silence
+        self.assertIsNone(A._eval(p2["points"], 115))
+        # and it renders the right music at the right place
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(sine(8.0).tobytes())
+        info = A.build_for_npz(c2, "d")
+        self.assertEqual(info["plan"]["kind"], "clip>clip")
+        y = np.frombuffer(c2.with_suffix(".pcm").read_bytes(), "<i2")
+        self.assertEqual(len(y), 120 * 320)
+        self.assertEqual(int(np.abs(y[:10 * 320]).max()), 0)
+
+    def test_three_levels_and_the_fingerprint_is_stable(self):
+        song = write_npz(self.t / "song.npz", 400)
+        c1 = self._clip(song, a=100, b=300, name="k1")
+        c2 = self._clip(c1, a=50, b=150, nin=10, nout=10, name="k2")
+        c3 = self._clip(c2, a=20, b=100, name="k3")
+        p3 = A.plan_from_npz(c3)
+        self.assertEqual(p3["kind"], "clip>clip>clip")
+        self.assertAlmostEqual(A._eval(p3["points"], 0), 160.0)            # c3 f0 = c2 f20 = c1 f60 = song f160
+        self.assertEqual(A.plan_fingerprint(p3), A.plan_fingerprint(A.plan_from_npz(c3)))   # deterministic
+
+    def test_stretch_of_a_clip_stacks_both_levels(self):
+        song = write_npz(self.t / "song.npz", 400)
+        c1 = self._clip(song, a=100, b=300, name="k1")
+        st = write_npz(self.t / "st" / "st.npz", 250)                      # c1 frames [50,150) x 2.0 -> 250 frames
+        pp = json.dumps(dict(timestretch=dict(window=[50, 150], factor=2.0, source=str(c1))))
+        np.savez(st, fps=np.array([50.0], np.float32), joint_pos=np.zeros((250, 29), np.float32), postprocess_info=np.array(pp))
+        p = A.plan_from_npz(st)
+        self.assertEqual(p["kind"], "stretch>clip")
+        self.assertAlmostEqual(A._eval(p["points"], 50), 150.0)            # c1 f50 = song f150
+        self.assertAlmostEqual(A._eval(p["points"], 250), 250.0)           # 100 stretched frames -> c1 frame 150 = song 250
+        self.assertAlmostEqual(A._eval(p["points"], 150), 200.0)           # half way: c1 frame 100 = song 200
+
+    def test_clip_of_a_stretch_stacks_both_levels(self):
+        song = write_npz(self.t / "song.npz", 400)
+        st = write_npz(self.t / "st" / "st.npz", 250)
+        pp = json.dumps(dict(timestretch=dict(window=[50, 150], factor=2.0, source=str(song))))
+        np.savez(st, fps=np.array([50.0], np.float32), joint_pos=np.zeros((250, 29), np.float32), postprocess_info=np.array(pp))
+        c = self._clip(st, a=50, b=150, name="k4")                          # clip of the stretched file
+        p = A.plan_from_npz(c)
+        self.assertEqual(p["kind"], "clip>stretch")
+        self.assertAlmostEqual(A._eval(p["points"], 0), 50.0)               # st f50  -> song 50 (the window starts here)
+        self.assertAlmostEqual(A._eval(p["points"], 50), 75.0)              # st f100 -> song 100 (2x: half way through the window)
+        self.assertAlmostEqual(A._eval(p["points"], 100), 100.0)            # st f150 -> song 100 (window end)
+
+    def test_identity_source_is_not_renamed(self):
+        song = write_npz(self.t / "song.npz", 200)                          # no sidecar -> identity
+        c = self._clip(song, a=20, b=120, name="k5")
+        self.assertEqual(A.plan_from_npz(c)["kind"], "clip")
+        self.assertTrue(A.summarize(A.plan_from_npz(song))["identity"])
+
+    def test_circular_chain_is_reported(self):
+        a = write_npz(self.t / "a" / "x.npz", 100)
+        b = write_npz(self.t / "b" / "x.npz", 100)
+        (a.parent / "x.clip.json").write_text(json.dumps(dict(src=str(b), start_frame=0, end_frame=100, blend_in_frames=0, blend_out_frames=0, total_frames=100)))
+        (b.parent / "x.clip.json").write_text(json.dumps(dict(src=str(a), start_frame=0, end_frame=100, blend_in_frames=0, blend_out_frames=0, total_frames=100)))
+        with self.assertRaises(A.PlanCycle):
+            A.plan_from_npz(a)
+
+
+# ============================================================================================================================= repeated processing
+class TestIdempotency(Base):
+    """Rendering the same motion twice must not crop twice, shift by a frame or re-encode the audio."""
+
+    def test_clip_build_twice_is_byte_identical(self):
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(burst_signal(6.0, (2.0, 3.0)).tobytes())
+        npz = write_npz(self.t / "c" / "c.npz", 135)
+        (npz.parent / "c.clip.json").write_text(json.dumps(dict(start_frame=50, end_frame=150, blend_in_frames=25, blend_out_frames=10, total_frames=135)))
+        a1 = A.build_for_npz(npz, "d")
+        f1 = npz.with_suffix(".pcm").read_bytes()
+        a2 = A.build_for_npz(npz, "d")                                      # the sidecar now carries the plan
+        self.assertEqual(a2["plan_sha256"], a1["plan_sha256"])
+        self.assertEqual(npz.with_suffix(".pcm").read_bytes(), f1)          # no second crop, not one sample moved
+        self.assertEqual(a2["plan"]["kind"], "clip")
+        self.assertEqual(a2["output"]["seconds"], a1["output"]["seconds"])
+
+    def test_ensure_twice_does_not_reprocess(self):
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(sine(3.0).tobytes())
+        npz = write_npz(self.t / "c" / "c.npz", 135)
+        (npz.parent / "c.clip.json").write_text(json.dumps(dict(start_frame=20, end_frame=120, blend_in_frames=15, blend_out_frames=0, total_frames=135)))
+        a = A.ensure_for_npz(npz, "d"); b = A.ensure_for_npz(npz, "d"); c = A.ensure_for_npz(npz, "d")
+        self.assertEqual(a["output"]["sha256"], c["output"]["sha256"])
+        self.assertEqual(a["plan_sha256"], b["plan_sha256"])
+        self.assertTrue(c["check"]["ok"])
+
+    def test_a_plan_of_an_older_version_is_recomputed(self):
+        """A cached plan written by an older build must not be trusted (the silence <-> content coding changed with V2.14 acceptance)."""
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(sine(4.0).tobytes())
+        npz = write_npz(self.t / "c" / "c.npz", 110)
+        (npz.parent / "c.clip.json").write_text(json.dumps(dict(start_frame=50, end_frame=150, blend_in_frames=10, blend_out_frames=0, total_frames=110)))
+        stale = dict(version=1, kind="clip", fps=50.0, rate=16000, frames=110, points=[[0.0, None], [110.0, None]], note="stale")
+        (npz.parent / "c.audio.json").write_text(json.dumps(dict(plan=stale)))
+        p = A.plan_from_npz(npz)                                          # stale (wrong: all silence) -> ignored
+        self.assertEqual(p["version"], A.PLAN_VERSION)
+        self.assertFalse(A.summarize(p)["identity"])
+        self.assertAlmostEqual(A._eval(p["points"], 10), 50.0)
+
+    def test_stretch_applied_to_a_stretched_file_composes_once_per_level(self):
+        song = write_npz(self.t / "song.npz", 400)
+        pp1 = json.dumps(dict(timestretch=dict(window=[100, 200], factor=1.5, source=str(song))))
+        s1 = write_npz(self.t / "s1" / "s1.npz", 250, extra=dict(postprocess_info=np.array(pp1)))
+        pp2 = json.dumps(dict(timestretch=dict(window=[50, 150], factor=2.0, source=str(s1))))
+        s2 = write_npz(self.t / "s2" / "s2.npz", 350, extra=dict(postprocess_info=np.array(pp2)))
+        p = A.plan_from_npz(s2)
+        self.assertEqual(p["kind"], "stretch>stretch")
+        self.assertAlmostEqual(A._eval(p["points"], 50), 50.0)              # s2 f50 = s1 f50 = song 50 (before both windows)
+        self.assertAlmostEqual(A._eval(p["points"], 150), 100.0)            # s2 f150 = s1 f100 = song 100 (start of the first window)
+        self.assertAlmostEqual(A._eval(p["points"], 250), 100 + (150 - 100) / 1.5)   # s2 f250 = s1 f150 = 133.33 (inside the first window)
+        self.assertEqual(A.plan_fingerprint(p), A.plan_fingerprint(A.plan_from_npz(s2)))
+
+
 # ============================================================================================================================= packaging
 SSB = Path(__file__).resolve().parents[2] / "deploy" / "partymimic_cpp" / "assets" / "ssb"
 
@@ -395,6 +536,56 @@ class TestPackaging(Base):
         res = P.build_package([dict(m, _music=P.music_source(m, None))], {"name": "t", "template": True, "_sha256": "0"}, "pkg2", base, grade="formal", allow_unadmitted=True, build_check=False)
         i = P.pack_info(Path(res["zip"]))
         self.assertTrue(any("music" in p and "stop before" in p for p in i["problems"]), i["problems"])
+
+    def test_historical_model_without_music_gets_it_on_repack(self):
+        """A model registered before V2.14 (no music.pcm, no audio record) must get its music at the next pack - identity timeline, no retraining, no results/ needed."""
+        from pmpipe import package as P, registry as REG
+        d = self._library()                                               # policy + motion.bin + meta.json only
+        self.assertFalse((d / "music.pcm").is_file())
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        src = sine(2.7)
+        (self.t / "audio" / "d.pcm").write_bytes(src.tobytes())
+        base = self.t / "out"
+        res = P.bundle(["cl"], {"name": "t", "template": True, "_sha256": "0"}, out_dir=base, build_check=False, allow_unadmitted=True)
+        self.assertTrue((d / "music.pcm").is_file())                      # backfilled into the library entry
+        self.assertEqual((d / "music.pcm").read_bytes(), src.tobytes())   # a full-dance model keeps its track sample for sample
+        a = res["info"]["audio"]["cl"]
+        self.assertAlmostEqual(a["seconds"], 2.7, delta=1e-3)
+        self.assertEqual(a["plan_kind"], "identity")
+        self.assertTrue(a["timing"]["ok"])
+        self.assertEqual(a["playback"]["start_at_s"], 0.0)                # music starts with dance frame 0
+        self.assertGreaterEqual(a["playback"]["stop_at_s"], a["playback"]["dance_s"] - 0.25)
+        self.assertTrue(REG.load("cl")["audio"]["plan"]["points"])        # the plan travels in meta.json
+
+    def test_single_dance_package_attaches_the_music(self):
+        """`./pm package <dance>` (and therefore the one-click pipeline) must ship the music too - only `pack --dances` used to attach it."""
+        from unittest import mock
+        from pmpipe import package as P, registry as REG
+        d = self._library()
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(sine(2.7).tobytes())
+        meta = dict(REG.load("cl"))
+        run = mock.MagicMock(); run.dance.name = "d"; run.id = "r"; run.deploy = self.t / "deploy"
+        seen = {}
+        with mock.patch.object(P.REG, "register", return_value=meta), mock.patch.object(P, "build_package", side_effect=lambda entries, *a, **k: seen.setdefault("entries", entries) or dict(zip="x", sha256="x", size=1, admitted=True, selfcheck=True)):
+            P.package(run, {"name": "t", "template": True, "_sha256": "0"}, allow_unadmitted=True)
+        e = seen["entries"][0]
+        self.assertIsNotNone(e.get("_music"), "a single-dance package must carry the model's music")
+        self.assertEqual(e["_music"]["file"], "cl.pcm")
+
+    def test_historical_clip_without_its_npz_is_not_invented(self):
+        """A clip model whose clip npz is gone must NOT get the full track (that would be the wrong music at the wrong time): it stays music-less, with a warning."""
+        from pmpipe import package as P, registry as REG
+        from pmpipe.core import read_json, write_json
+        d = self._library()
+        m = read_json(d / "meta.json"); m["clip"] = dict(label="x", start_s=5.0, end_s=9.0, clip_npz=str(self.t / "gone.npz")); write_json(d / "meta.json", m)
+        os.environ["PM_AUDIO_DIR"] = str(self.t / "audio"); (self.t / "audio").mkdir()
+        (self.t / "audio" / "d.pcm").write_bytes(sine(2.7).tobytes())
+        base = self.t / "out"
+        res = P.bundle(["cl"], {"name": "t", "template": True, "_sha256": "0"}, out_dir=base, build_check=False, allow_unadmitted=True)
+        self.assertFalse((d / "music.pcm").is_file())
+        self.assertNotIn("cl", res["info"]["audio"])                      # music: false in config.yaml, the dance still runs
+        self.assertFalse(REG.load("cl").get("audio"))
 
     def test_meta_records_the_audio_plan(self):
         from pmpipe import package as P

@@ -147,6 +147,96 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
     return load(nm)
 
 
+def backfill_audio(name: str, log=None) -> dict | None:
+    """V2.14: give a model registered BEFORE the audio chain existed its music (and every later re-pack its plan), without touching the model, the run or training.
+    Uses the run's motion when `results/` still has it; a historical entry whose run was deleted gets the identity plan over `meta.json.frames` (a full-dance / refined model keeps its own
+    timeline, so that is exact). A CLIP entry (meta.clip) needs its clip npz - without it the timeline is unknown, so nothing is invented and the entry stays music-less."""
+    from . import audio as AU
+    log = log or say
+    d = model_dir(name)
+    mp = d / "meta.json"
+    m = read_json(mp)
+    if not m:
+        return None
+    if (d / "music.pcm").is_file():
+        return m.get("audio")
+    npz = _run_motion_npz(m)
+    if npz is not None:
+        au = _copy_audio(_ProxyRun(npz, m.get("dance") or name), d, m, log)
+    elif m.get("clip"):
+        log(f"[registry] WARNING: '{name}' is a clip model and its clip npz is gone: no music is invented (re-run the clip build or pass --music)")
+        return None
+    else:
+        au = _audio_from_frames(d, m, log)
+    if au:
+        m["audio"] = au
+        write_json(mp, m)
+    return au
+
+
+class _ProxyRun:
+    """Minimal `Run`-like view for `_copy_audio` (no results/ run needed)."""
+
+    def __init__(self, npz, dance):
+        self.motion_npz = Path(npz)
+        self.dance = type("D", (), {"name": dance})()
+
+
+def _run_motion_npz(m: dict) -> Path | None:
+    """The motion npz of a historical entry: a clip records its npz path, a normal run lives at results/<dance>/motions/<dance>/<dance>.npz (and, for experiments, the run's own name)."""
+    from .core import RESULTS
+    from . import audio as AU
+    clip = m.get("clip") or {}
+    for c in [clip.get("clip_npz"), m.get("motion_npz")]:
+        if c and Path(str(c)).is_file():
+            return Path(str(c))
+    dance, run = m.get("dance") or m.get("name"), m.get("run") or ""
+    cands = [RESULTS / str(dance) / "motions" / str(dance) / f"{dance}.npz"]
+    if run:
+        cands.append(RESULTS / str(dance) / "motions" / f"{dance}_{run}" / f"{dance}_{run}.npz")
+    for c in cands:
+        if c.is_file():
+            try:
+                import numpy as np
+                if int(len(np.load(c, allow_pickle=True)["joint_pos"])) == int(m.get("frames", -1)):
+                    return c
+            except Exception:
+                pass
+    return None
+
+
+def _audio_from_frames(d: Path, m: dict, log) -> dict | None:
+    """Identity timeline (a full-dance / refined model never changed the timeline): copy the dance's own track at the entry's frame count."""
+    from . import audio as AU
+    frames = int(m.get("frames") or 0)
+    if frames < 1:
+        return None
+    try:
+        found = AU.find_sources(m.get("dance") or m.get("name"))
+        if not found:
+            return None
+        plan = AU.plan_identity(frames, float(m.get("fps") or 50.0))
+        for c in found:
+            try:
+                x, si = AU.read_pcm(c["path"])
+            except AU.AudioError:
+                continue
+            if not AU.peak_ok(x):
+                continue
+            secs = len(x) / AU.RATE
+            rec = dict(kind="identity", file="music.pcm", seconds=secs, samples=int(len(x)),
+                       plan=plan, plan_sha256=AU.plan_fingerprint(plan), plan_summary=AU.summarize(plan), source=dict({k: v for k, v in si.items() if k != "path"}, kind=c["kind"], path=c["path"]),
+                       motion_seconds=frames / float(m.get("fps") or 50.0), timing=AU.audio_timing(secs, frames / float(m.get("fps") or 50.0), m.get("window_s"), 0.0),
+                       check=AU.verify(x, plan, exact=False), generated=now())
+            AU.write_pcm(d / "music.pcm", x)          # written only once the record is complete
+            rec["sha256"] = sha256(d / "music.pcm")
+            return rec
+        return None
+    except Exception as e:
+        log(f"[registry] WARNING: no music for '{m.get('name')}' ({type(e).__name__}: {e})")
+        return None
+
+
 def _copy_audio(run: "Run", d: Path, meta: dict, log) -> dict | None:
     """V2.14: render / copy the motion's timeline-aware audio into the library entry as `music.pcm` (the name `package.music_source` already looks for).
     Never fatal: a dance without audio stays a dance without music, exactly as before. No retraining is involved - only the shipped music changes."""
@@ -161,7 +251,7 @@ def _copy_audio(run: "Run", d: Path, meta: dict, log) -> dict | None:
         shutil.copy2(src, d / "music.pcm")
         plan = info["plan"]
         return dict(kind=plan["kind"], file="music.pcm", seconds=info["output"]["seconds"], samples=info["output"]["samples"], sha256=sha256(d / "music.pcm"),
-                    plan_sha256=info["plan_sha256"], plan_summary=info["plan_summary"], source=info.get("source"), motion_seconds=info["motion"]["seconds"],
+                    plan=plan, plan_sha256=info["plan_sha256"], plan_summary=info["plan_summary"], source=info.get("source"), motion_seconds=info["motion"]["seconds"],
                     timing=AU.audio_timing(info["output"]["seconds"], meta["dance_s"], meta["window_s"], 0.0), check=info.get("check"), generated=now())
     except Exception as e:   # audio is a nice-to-have: never let it block a registration
         log(f"[registry] WARNING: no music for '{meta['name']}' ({type(e).__name__}: {e})")

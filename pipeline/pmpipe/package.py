@@ -29,7 +29,7 @@ import zipfile
 from pathlib import Path
 
 from . import registry as REG
-from .audio import audio_timing
+from .audio import audio_timing, playback
 from .core import CPP, PY, REPO, Logger, Run, die, now, read_json, sh, sha256, write_json
 
 ORT_PY = REPO / ".venv/lib/python3.12/site-packages/onnxruntime/capi"
@@ -769,6 +769,8 @@ def build_package(entries: list[dict], dcfg: dict, pname: str, out_dir: Path, gr
             audio_info[e["name"]]["audio_synced"] = bool(rec)
             if rec:
                 audio_info[e["name"]].update(plan_kind=rec.get("kind"), plan_sha256=rec.get("plan_sha256"), plan_summary=rec.get("plan_summary"), motion_seconds=rec.get("motion_seconds"))
+                if rec.get("plan"):
+                    audio_info[e["name"]]["playback"] = playback(rec["plan"], audio_info[e["name"]]["seconds"], e.get("dance_s") or audio_info[e["name"]]["seconds"], e.get("window_s"), mu["offset_s"])
     if not audio_info:
         (stage / "audio" / ".keep").write_text("")   # keeps the (empty) directory in the zip: drop <dance>.pcm here and set `music: true` in config.yaml
     _check_audio_sync(entries, audio_info, log)
@@ -846,6 +848,12 @@ def package(run: Run, dcfg: dict, allow_unadmitted: bool = False, build_check: b
     if not dcfg.get("template"):
         die(f"deploy config {dcfg.get('name')} is a pre-V2.3 config: use --deploy-cfg cpp_g1_v4 (the default)", 6)
     meta = REG.register(run, grade=grade, grade_reasons=grade_reasons, allow_unadmitted=allow_unadmitted, log=log)
+    # V2.14: the model's own music (rendered / cropped / time-stretched by `register`, or backfilled for a historical entry) ships with a single-dance package too - before this, only
+    # `pack --dances` attached music, so `./pm package` / one-click silently produced a package without it.
+    if not (Path(meta["dir"]) / "music.pcm").is_file():
+        REG.backfill_audio(meta["name"], log)
+        meta = REG.load(meta["name"])
+    meta = dict(meta, _music=music_source(meta, None))
     ok = bool(meta.get("admitted"))
     tag = f"{run.dance.name}_{run.id}_it{int(meta['iteration']):06d}_{dcfg['name']}" + _suffix(grade, ok)
     pname = f"{dcfg.get('package_prefix', 'partymimic_cpp')}_{tag}"
@@ -880,6 +888,9 @@ def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str
         m = REG.load(nm)
         if c:
             ch[nm] = c
+        if (music or {}).get(nm) is None and not (Path(m["dir"]) / "music.pcm").is_file():
+            REG.backfill_audio(nm, log)      # V2.14: a model registered before the audio chain existed gets its music here (no retraining, no run needed)
+            m = REG.load(nm)
         entries.append(dict(m, chord=ch.get(nm), enabled=nm not in off, _music=music_source(m, (music or {}).get(nm))))
     bad_music = set(music or {}) - {e["name"] for e in entries}
     if bad_music:
