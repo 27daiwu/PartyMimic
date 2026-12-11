@@ -7,7 +7,9 @@ The detector below mirrors deploy/partymimic_cpp/src/guard.cpp NoRespDetector (s
 import csv, glob, json, math, os, struct, sys
 import numpy as np
 
-RUNS = sys.argv[1] if len(sys.argv) > 1 else "research/v211/real/logs/logs/runs"
+if len(sys.argv) < 2 or sys.argv[1].startswith("--"):
+    sys.exit("usage: replay_gates.py <runs_dir> [<motion_root>] [--all]  (runs_dir = exported run directories)")
+RUNS = sys.argv[1]
 MOT = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else "results"
 LEAD_IN_TICKS = 50
 NAMES = ["left_hip_pitch","left_hip_roll","left_hip_yaw","left_knee","left_ankle_pitch","left_ankle_roll","right_hip_pitch","right_hip_roll","right_hip_yaw","right_knee","right_ankle_pitch","right_ankle_roll","waist_yaw","waist_roll","waist_pitch","left_shoulder_pitch","left_shoulder_roll","left_shoulder_yaw","left_elbow","left_wrist_roll","left_wrist_pitch","left_wrist_yaw","right_shoulder_pitch","right_shoulder_roll","right_shoulder_yaw","right_elbow","right_wrist_roll","right_wrist_pitch","right_wrist_yaw"]
