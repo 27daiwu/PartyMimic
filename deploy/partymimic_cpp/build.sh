@@ -63,7 +63,7 @@ LDDRC=0; ldd build/partymimic > build/ldd.log 2>&1 || LDDRC=$?   # the list is c
 if [ $LDDRC -ne 0 ]; then cat build/ldd.log; exit $LDDRC; fi
 if grep -q "not found" build/ldd.log; then
   [ $VERBOSE -eq 1 ] && sed 's/^/  /' build/ldd.log; grep "not found" build/ldd.log | sed 's/^/  MISSING: /'
-  echo "ERROR: unresolved libraries above. Typical fix: they are in the robot's wbc_install/libs (libddsc.so.0, libddscxx.so.0): export LD_LIBRARY_PATH=/home/unitree/wbc_install/libs:\$LD_LIBRARY_PATH" >&2; exit 1; fi
+  echo "ERROR: unresolved libraries above. Typical fix: they are in the robot's wbc_install/libs (libddsc.so.0, libddscxx.so.0): export LD_LIBRARY_PATH=$HOME/wbc_install/libs:\$LD_LIBRARY_PATH" >&2; exit 1; fi
 if [ $VERBOSE -eq 1 ]; then sed 's/^/  /' build/ldd.log; echo "all shared libraries resolved"
 else echo "all shared libraries resolved ($(grep -c '=>' build/ldd.log) shared libraries; list in build/ldd.log, full output: ./build.sh --verbose)"; fi
 { echo "# written by build.sh: runtime library path used by start.sh"; echo "export LD_LIBRARY_PATH=\"/usr/local/lib:$ORT_ROOT/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\""; } > build/env.sh

@@ -28,6 +28,13 @@ import torch
 
 from . import selfcol as SC
 
+
+def _default_smplx_dir() -> str:
+    """SMPL-X body model directory when PM_SMPLX_MODELS is not set (inside the user's dataset root)."""
+    base = os.environ.get("PM_DATASETS")
+    root = os.path.dirname(base) if base else os.path.join(os.path.expanduser("~"), "motion_datasets")
+    return os.path.join(root, "models_smplx_v1_1", "models", "smplx")
+
 ARM_L = [15, 16, 17, 18, 19, 20, 21]
 ARM_R = [22, 23, 24, 25, 26, 27, 28]
 JID = dict(pelvis=0, Lhip=1, Rhip=2, spine1=3, Lknee=4, Rknee=5, spine2=6, Lankle=7, Rankle=8, spine3=9, Lfoot=10, Rfoot=11, neck=12, Lcollar=13, Rcollar=14, head=15, Lsho=16, Rsho=17, Lelbow=18, Relbow=19, Lwrist=20, Rwrist=21)
@@ -93,7 +100,7 @@ _M = {}
 
 
 def _smplx_model(gender="neutral"):
-    d = os.environ.get("PM_SMPLX_MODELS", "/home/unitree/motion_datasets/models_smplx_v1_1/models/smplx")
+    d = os.environ.get("PM_SMPLX_MODELS") or _default_smplx_dir()
     if gender not in _M:
         m = np.load(f"{d}/SMPLX_{gender.upper()}.npz", allow_pickle=True)
         _M[gender] = dict(v_template=m["v_template"].astype(np.float64), shapedirs=m["shapedirs"][:, :, :10].astype(np.float64), J_regressor=m["J_regressor"].astype(np.float64), kintree=m["kintree_table"].astype(int))
@@ -251,7 +258,7 @@ def detect(M: dict, src_npz, p: MapParams | None = None, log=print) -> dict:
     det["flags"]["elbow_backfold"] = bool(back.any()); det["flags"]["joint_at_limit"] = bool(len(lim_runs)); det["flags"]["temporal_jump"] = bool(jump.any())
     # ---- B. source consistency
     track = find_source_track(src_npz); det["source_track"] = track
-    if track is None or not os.path.exists(os.environ.get("PM_SMPLX_MODELS", "/home/unitree/motion_datasets/models_smplx_v1_1/models/smplx") + "/SMPLX_NEUTRAL.npz"):
+    if track is None or not os.path.exists((os.environ.get("PM_SMPLX_MODELS") or _default_smplx_dir()) + "/SMPLX_NEUTRAL.npz"):
         det["flags"]["source_available"] = False; det["metrics"]["note"] = "no SMPL-X track / model next to the source: only model-intrinsic checks"
         return det
     det["flags"]["source_available"] = True

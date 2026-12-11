@@ -1228,7 +1228,7 @@ def build_parser():
     def add(name, fn, help, dance=True):
         s = sub.add_parser(name, help=help)
         if dance:
-            s.add_argument("dance", help="舞蹈名 = /home/unitree/motion_datasets/video/<舞蹈名>/")
+            s.add_argument("dance", help="舞蹈名 = $PM_DATASETS/<舞蹈名>/（默认 ~/motion_datasets/video/<舞蹈名>/）")
             s.add_argument("--run-id", default=None, help="run 名（默认=训练配置名；同一舞蹈可有多个 run）")
         s.set_defaults(fn=fn)
         return s

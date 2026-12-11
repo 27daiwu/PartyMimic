@@ -66,7 +66,7 @@ scn_logc_full() {   # the V2.5 full-mode behaviour (existing scenarios) under lo
 
 scn_logc_compat() {   # real G1 logs of the V2.5 package (old format) through the finalize / check tools
   echo "== S54 old-format (V2.5, real robot) logs still parse: logtool check + finalize on copies of the three real runs"
-  local RL=/home/unitree/workwpace/zjy_ws/PartyMimic/results/_reallogs/20261201_083439/logs/runs
+  local RL="${PM_REAL_LOGS:-$HERE/../../results/_reallogs/20261201_083439/logs/runs}"
   [ -d "$RL" ] || { echo "  [skip] real logs not present"; return; }
   for r in $(ls "$RL"); do
     T=$(mktemp -d); cp -r "$RL/$r/." "$T/"

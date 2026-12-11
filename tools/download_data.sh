@@ -25,3 +25,21 @@ UM=1a37b051a10be723405b7ed6dc839361af036d88  # github.com/unitreerobotics/unitre
 mkdir -p data/unitree_mujoco_g1
 curl -sfL "https://codeload.github.com/unitreerobotics/unitree_mujoco/tar.gz/$UM" |
   tar -xz -C data/unitree_mujoco_g1 --strip-components=3 "unitree_mujoco-$UM/unitree_robots/g1"
+
+# Pretrained checkpoints (trained by the PartyMimic authors, published in the canonical repository
+# github.com/Roboparty/PartyMimic at a pinned commit). Only the files are fetched; they are not tracked here.
+CK=ac099bf832ac4018fda3bcf0067480797e223c53
+mkdir -p checkpoints
+fetch_ckpt() {
+  local name="$1" want="$2" dst="checkpoints/$1"
+  if [[ -s "$dst" && "$(sha256sum "$dst" | cut -d' ' -f1)" == "$want" ]]; then
+    echo "checkpoint $name: present"; return 0
+  fi
+  curl -sfL -o "$dst.part" "https://raw.githubusercontent.com/Roboparty/PartyMimic/$CK/checkpoints/$name" \
+    || { rm -f "$dst.part"; echo "ERROR: cannot download checkpoint $name" >&2; return 1; }
+  [[ "$(sha256sum "$dst.part" | cut -d' ' -f1)" == "$want" ]] \
+    || { rm -f "$dst.part"; echo "ERROR: checksum mismatch for checkpoint $name" >&2; return 1; }
+  mv "$dst.part" "$dst"; echo "checkpoint $name: downloaded"
+}
+fetch_ckpt g1_mlp.pt  0ea7ee91901c123a9768e17783e09e6c18c9c5193ed26a687db1ba01e2123f4b
+fetch_ckpt rp1_mlp.pt a60dc78d3b09a38e64c07b85abac004a771867d270a0494629601c15f182afef

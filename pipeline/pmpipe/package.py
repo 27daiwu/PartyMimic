@@ -933,8 +933,8 @@ def pack_summary(out: dict) -> str:
     for r in rows:
         L.append(f"{r['name']:<22} {r['chord']:<9} {r['window_s']:>7g}s {str(r['grade']).upper():<13} {'yes' if r.get('enabled', True) else 'NO (enabled: false)'}")
     zp = Path(out["zip"])
-    L += ["", "next (PC -> robot, see README \"真机验证（ARM64）\"):", f"  scp {zp} {zp}.sha256 unitree@192.168.123.164:~/",
-          f"  ssh unitree@192.168.123.164 'cd ~ && sha256sum -c {zp.name}.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q {zp.name} -d ~/pm_new && cd ~/pm_new/partymimic_cpp && ./build.sh --jobs 4'",
+    L += ["", "next (PC -> robot, see README \"真机验证（ARM64）\"):", f"  scp {zp} {zp}.sha256 <user>@<robot-ip>:~/",
+          f"  ssh <user>@<robot-ip> 'cd ~ && sha256sum -c {zp.name}.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new && unzip -q {zp.name} -d ~/pm_new && cd ~/pm_new/partymimic_cpp && ./build.sh --jobs 4'",
           "  on the robot: ./start.sh   (then remote: F1+F3 -> dance chord)"]
     return "\n".join(L)
 

@@ -27,12 +27,15 @@ sweep_summary*.csv
 tb/
 runs/
 
-# ---- model weights (exceptions: official pretrained init + the C++ framework's frozen self-check assets)
+# ---- model weights (exception: the C++ framework's self-check assets, which tests and `check`/`selfcheck` need)
 *.pt
 *.pth
 *.onnx
-!checkpoints/*.pt
 !deploy/partymimic_cpp/assets/ssb/policy.onnx
+
+# ---- pretrained checkpoints: not redistributed here, fetched by tools/download_data.sh
+checkpoints/*
+!checkpoints/.gitkeep
 
 # ---- trajectories / media derived from CC BY-NC-ND LAFAN1 motions
 *.mp4
@@ -51,5 +54,8 @@ STAGE_*.md
 # ---- third-party paper
 *.pdf
 
-research
+# ---- internal material kept local only
+research/
+docs/archive/
+dist/
 
