@@ -20,6 +20,10 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
         "done": ((), torch.bool),
         "cut": ((), torch.bool),
     }
+    from . import grip
+
+    if grip.enabled:  # the grip share of r (--sil recomputes the rest of the reward from the states)
+        out["r_grip"] = ((), torch.float32)
     if obs_dim is not None:  # stateful sensing: the observation as seen and the sensing state after it
         out["o"] = (obs_dim, torch.float32)
         out["obs_state"] = (obs_state_dim, torch.float32)

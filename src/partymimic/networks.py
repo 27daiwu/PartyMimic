@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from . import terrain
 from .mdp import inv_dim, invariant_features
 from .rotations import mm3, mv3, so3_exp, yaw_mat
 
@@ -127,6 +128,8 @@ class WorldModel(nn.Module):
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
         self.in_dim = inv_dim(num_j) + num_j * (2 if use_prev_action else 1) + xi_dim
+        if terrain.enabled:
+            self.in_dim += terrain.SCAN_DIM - terrain.XI_DIM
         self.out_dim = 3 + 3 + 3 + 3 + num_j + num_j
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
         self.net = mlp(self.in_dim, list(hidden), n_out, act=nn.SiLU, layer_norm=True)
@@ -139,6 +142,7 @@ class WorldModel(nn.Module):
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
 
     def inputs(self, S, a, a_prev, xi_n):
+        xi_n = terrain.with_scan(S, xi_n)
         if self.use_prev_action:
             return torch.cat((invariant_features(S), a, a_prev, xi_n), -1)
         return torch.cat((invariant_features(S), a, xi_n), -1)
@@ -304,15 +308,19 @@ class Policy(nn.Module):
     ``kp_skip`` = (alpha, hidden) (--kp_skip, sparse5): the reference-action skip with an estimated reference,
     a = kp2q(g) / alpha + dec(...), kp2q a FrozenMLP from the raw goal to q_ref(f+1) - q0, fit to the motion library
     before training. ``kp_aux`` > 0 (--kp_aux): a linear head ``aux`` on the reference latent (``latent``) with that
-    many outputs, the auxiliary prediction of the goal frames' joint positions."""
+    many outputs, the auxiliary prediction of the goal frames' joint positions.
+
+    ``grip_est`` > 0 (--grip): a load estimator ``est`` on the observation history (without the keypoint-error block)
+    with that many outputs (grip.EST, supervised by the trainer); the decoder gets its output, detached."""
 
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
-                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0):  # fmt: skip
+                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, grip_est: int = 0):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
         base = obs_dim - obs_err
+        self.est = mlp(base * hist, [512, 256], grip_est) if grip_est else None
         self.ref_off = None
         if ref_skip is not None:
             self.ref_off = ref_skip[0]
@@ -324,7 +332,7 @@ class Policy(nn.Module):
             self.enc = XAttnEncoder(base, goal_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
         else:
             self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
-        self.dec = mlp(z_dim + base * hist + obs_err, list(dec_hidden), act_dim)
+        self.dec = mlp(z_dim + base * hist + obs_err + grip_est, list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
@@ -344,6 +352,8 @@ class Policy(nn.Module):
         if self.obs_err:
             o = torch.cat((o_n[..., : -self.obs_err].flatten(-2), o_n[..., -1, -self.obs_err :]), -1)
             o_n = o_n[..., : -self.obs_err]
+        if self.est is not None:
+            o = torch.cat((o, run_mlp(self.est, o_n.flatten(-2)).detach()), -1)
         if self.xattn:
             z = run_mlp(lambda x: self.enc(x, self.goal_norm(goal)), o_n)
         elif z is None:
@@ -355,6 +365,13 @@ class Policy(nn.Module):
         if self.kp2q is not None:
             a = a + self.kp2q(goal) / self.kp_alpha
         return a
+
+    def estimate(self, obs_hist: torch.Tensor) -> torch.Tensor:
+        """The load estimator's output (grip.EST) on obs_hist (B, hist, obs_dim)."""
+        o_n = self.obs_norm(obs_hist)
+        if self.obs_err:
+            o_n = o_n[..., : -self.obs_err]
+        return run_mlp(self.est, o_n.flatten(-2))
 
     def latent(self, obs_hist: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         """The reference latent the decoder gets (``encode(goal)``, or the cross-attention output on obs_hist)."""
@@ -385,6 +402,7 @@ PRUNED_OFF = {
     "vgrad_w": 1.0, "v_smooth": 0.0, "rise_focus": 0.0, "rise_relax": 0.0, "wm_ground_w": 0.0, "bin_fix": True,
     "flight_relax": 0.0, "feas_relax": 0.0, "cmd_noise": 0.0, "fall_share": 0.0, "pace_hard": None, "contact_trunc": False,
     "mpc_teacher": 0.0, "state_gnorm": 0, "critic_hidden": "256,128", "v_hi": 0.0, "v_target": 0.0, "v_huber": 0.0,
+    "grip_general": 0, "grip_hold": 1, "grip_est_in": 1,
     # these also change the networks (inputs or architecture)
     "wm_pd": False, "pi_arch": "mlp", "pi_fourier": None, "pi_goal_feet": False, "wm_contact": 0.0, "heading": "x",
     "goal_offsets": "", "id_ff": 0.0, "safe_frames": False,
@@ -418,6 +436,10 @@ def policy_kwargs(a_: dict, robot) -> dict:
         kw["kp_skip"] = (robot.action_scale_list(), tuple(int(x) for x in a_["kp_hidden"].split(",")))
     if a_.get("kp_aux", 0.0) > 0:
         kw["kp_aux"] = a_["goal_frames"] * len(robot.default_joint_pos_list())
+    if a_.get("grip", False):
+        from .grip import EST_DIM
+
+        kw["grip_est"] = EST_DIM
     return kw
 
 

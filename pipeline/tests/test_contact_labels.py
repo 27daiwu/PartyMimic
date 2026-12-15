@@ -23,7 +23,14 @@ class TestContactLabels(unittest.TestCase):
         from partymimic.motion import MotionLib
         T = 200; g = torch.Generator().manual_seed(0)
         bp = torch.rand(T, 2, 3, generator=g) * 0.1; bv = torch.randn(T, 2, 3, generator=g) * 0.4
-        mk = lambda p, v: SimpleNamespace(body_p=p, body_v=v, clip_id=torch.zeros(T, dtype=torch.long), names=["c"])
+        # set_ref_contact reads the frames through MotionLib.bodies() in 65536-frame chunks (upstream: lazy FK / terrain aware),
+        # so the stub has to provide num_frames / device / clip_start / clip_len / terrain_boxes and a bodies() accessor
+        def mk(p, v):
+            ns = SimpleNamespace(body_p=p, body_v=v, clip_id=torch.zeros(T, dtype=torch.long), names=["c"],
+                                 num_frames=T, device="cpu", clip_start=torch.tensor([0]), clip_len=torch.tensor([T]),
+                                 terrain_boxes=None)
+            ns.bodies = lambda f: (ns.body_p[f], None, ns.body_v[f], None)
+            return ns
         A, B = mk(bp, bv), mk(bp.flip(1) * torch.tensor([1., -1., 1.]), bv.flip(1) * torch.tensor([1., -1., 1.]))
         MotionLib.set_ref_contact(A, [0, 1]); MotionLib.set_ref_contact(B, [0, 1])
         self.assertTrue(torch.equal(A.ref_contact.flip(1), B.ref_contact))

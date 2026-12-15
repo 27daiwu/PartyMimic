@@ -80,6 +80,8 @@ downloaded from their sources by `tools/download_data.sh` and `tools/data/build_
   file carries no separate terms).
 - MotionDecode ([CMRobot/MotionDecode](https://huggingface.co/datasets/CMRobot/MotionDecode), test sets only):
   non-commercial access terms.
+- 100STYLE ([ianxmason.com/100style](https://www.ianxmason.com/100style/)), retargeted to RP1, in the training data
+  of the RP1 + DH116S checkpoint only: CC BY 4.0 ("The 100STYLE Dataset - Ian Mason").
 
 Files derived from these datasets (the videos in `docs/static/videos`, checkpoints, built motion libraries) are not
 covered by this repository's MIT License and follow the licenses of the data they come from.

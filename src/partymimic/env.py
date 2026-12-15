@@ -17,6 +17,7 @@ from mjlab.scene import Scene, SceneCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
+from . import grip, terrain
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
@@ -66,6 +67,7 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
         env_spacing=0.0,
         terrain=TerrainEntityCfg(terrain_type="plane"),
         entities={"robot": robot.robot_cfg()},
+        spec_fn=terrain.add_to_spec if terrain.enabled else None,
     )
 
 
@@ -134,6 +136,7 @@ class TrackingSim:
         # P4: per-env command delay (physics substeps, set by DomainRandomizer.startup) and the previous control step's target
         self.cmd_delay = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.prev_target = self.default_q.unsqueeze(0).repeat(self.N, 1).clone()
+        self.lag_lo = self.lag_hi = 0  # upstream --act_lag (lo, hi): random command delay, off by default; see set_act_lag
         # V2.13 B-line: deployment guard replication (None = off, nothing below runs)
         self.deploy_slew = robot.dr.deploy_slew
         if self.deploy_slew is not None:
@@ -149,8 +152,21 @@ class TrackingSim:
         self.layout = XiLayout(robot, dev)
         assert self.layout.dim == mdp.xi_dim, (self.layout.dim, mdp.xi_dim)
         self.xi = torch.zeros(self.N, self.layout.dim, device=dev)
+        if terrain.enabled:  # per-world box sizes; the boxes share the ground's friction (the robot's is the pair's)
+            mj = self.sim.mj_model
+            self.terrain_geom = torch.tensor([mj.geom(f"terrain{i}").id for i in range(terrain.BOXES)], device=dev)
+            self.terrain_mocap = torch.tensor([int(mj.body_mocapid[mj.body(f"terrain{i}").id]) for i in range(terrain.BOXES)],
+                                              device=dev)
+            self.sim.expand_model_fields(("geom_aabb", "geom_rbound", "geom_size"))
         self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize)
+        if terrain.enabled:
+            self.randomizer.ground_geoms = torch.cat((self.randomizer.ground_geoms, self.terrain_geom))
         self.randomizer.startup(self.xi)
+        self.grip = None
+        if grip.enabled:
+            wb = [kin_name for kin_name in robot.tracked_bodies if "_wrist_" in kin_name]
+            wb = [next(n for n in wb if n.startswith(s)) for s in ("left", "right")]
+            self.grip = grip.GripSim(self, wb, grip.capsule_offsets(robot.mjcf_path, wb), train=self.randomize)
 
         # ---- sensing (stateful signal chain only if the robot defines one) ----
         self.pipe = ObsPipeline(robot, mdp, self.layout, dev, PHYSICS_DT)
@@ -286,8 +302,11 @@ class TrackingSim:
             return
         n = len(env_ids)
         dev = self.device
+        seeded = None
         if frames is None:
             frames, bins = self.sample_frames(n)
+            if self.grip is not None:
+                frames, bins, seeded = self.grip.seed_frames(frames, bins)
         else:
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
@@ -324,6 +343,17 @@ class TrackingSim:
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
         self.randomizer.reset(self.xi, env_ids)  # after scene.reset, which would restore actuator defaults
+        if terrain.enabled:
+            boxes = self.motion.terrain_boxes[self.motion.clip_id[frames]]
+            self.xi[env_ids, self.layout.slices["terrain"]] = boxes.flatten(-2)
+            self._place_terrain(boxes, env_ids)
+        if self.grip is not None:
+            mask = torch.zeros(self.N, dtype=torch.bool, device=dev)
+            mask[env_ids] = True
+            self.grip.seeded.zero_()
+            if seeded is not None:
+                self.grip.seeded[env_ids] = seeded
+            self.grip.reset_masked(mask)
         self.obs_fresh.index_fill_(0, env_ids, True)
 
     def reset_masked(self, mask: torch.Tensor, frames: torch.Tensor | None = None):
@@ -333,14 +363,19 @@ class TrackingSim:
         worlds, so the random stream differs from reset()). Only the configuration used here is supported: no pushes,
         no sensing state, no per-episode mjlab randomization terms, no actuator delays."""
         assert not self.eval_mode and not self.pipe.stateful and not self.push_enabled
-        assert not self.randomizer._terms and self.spec.dr.solref_geoms is None and self.spec.dr.com_mass_range is None
+        assert (self.spec.dr.static or (not self.randomizer._terms and self.spec.dr.solref_geoms is None)) and self.spec.dr.com_mass_range is None
         N, dev, m, c = self.N, self.device, self.motion, self.spec.dr
         d = mask
         d1 = d.unsqueeze(-1)
         if frames is None:
             frames, bins = self.sample_frames(N, gate=d.any())
+            if self.grip is not None:
+                frames, bins, seeded = self.grip.seed_frames(frames, bins)
+                self.grip.seeded.copy_(seeded)
         else:
             bins = m.frame_bin[frames]
+            if self.grip is not None:
+                self.grip.seeded.zero_()
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
         ns = self._noise_scale(frames)
         if self.reset_noise:
@@ -386,7 +421,29 @@ class TrackingSim:
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
         self.randomizer.reset_masked(self.xi, d)
+        if terrain.enabled:
+            sl = self.layout.slices["terrain"]
+            boxes = self.motion.terrain_boxes[self.motion.clip_id[frames]]
+            self.xi[:, sl] = torch.where(d1, boxes.flatten(-2), self.xi[:, sl])
+            self._place_terrain(self.xi[:, sl].unflatten(-1, (terrain.BOXES, terrain.BOX)))
+        if self.grip is not None:
+            self.grip.reset_masked(d)
         self.obs_fresh |= d
+
+    def _place_terrain(self, boxes: torch.Tensor, env_ids: torch.Tensor | None = None) -> None:
+        """Boxes [n, terrain.BOXES, terrain.BOX] into worlds env_ids (None: all worlds, as fixed-size writes)."""
+        model, data = self.sim.model, self.sim.data
+        half, yaw = boxes[..., 3:6], boxes[..., 6] / 2
+        zero = torch.zeros_like(yaw)
+        quat = torch.stack((yaw.cos(), zero, zero, yaw.sin()), -1)
+        pos = boxes[..., :3] + (self.scene.env_origins if env_ids is None else self.scene.env_origins[env_ids]).unsqueeze(-2)
+        w = slice(None) if env_ids is None else env_ids[:, None]
+        g, mc = self.terrain_geom, self.terrain_mocap
+        model.geom_size[w, g] = half
+        model.geom_rbound[w, g] = half.norm(dim=-1)
+        model.geom_aabb[w, g, 1] = half
+        data.mocap_pos[w, mc] = pos
+        data.mocap_quat[w, mc] = quat
 
     def step_tail_masked(self, out: dict) -> dict:
         """step_tail() without host-side ids (capturable): bin statistics of the ended episodes and reset_masked. Instead
@@ -454,6 +511,16 @@ class TrackingSim:
         return due
 
     # ------------------------------------------------------------------ step
+    def set_act_lag(self, lo: int, hi: int) -> None:
+        """Command lag of lo..hi physics substeps, drawn per control step and env (training randomization only): the
+        previous joint target holds for that many substeps of the step. The first step of an episode is not delayed,
+        as its a_prev (zero) does not describe the reset target.
+
+        ``lo = hi = 0`` (the default) switches it off; with both this and the per-env P4 command delay (``--cmd_delay``)
+        active, this one wins (one delay mechanism per step: the substeps either track the previous or the new target)."""
+        assert 0 <= lo <= hi <= DECIMATION, (lo, hi)
+        self.lag_lo, self.lag_hi = lo, hi
+
     def step(self, a: torch.Tensor) -> dict:
         out = self.step_core(a)
         if self.eval_mode:
@@ -490,23 +557,36 @@ class TrackingSim:
             # allocated inside the capture (that variant produced an illegal memory access at 4096 envs).
             self.prev_guard_target.copy_(g_out)
             target = g_out
-        use_delay = self.spec.dr.cmd_delay[1] > 0
-        prev_t = self.prev_target.clone() if use_delay else None
-        if not use_delay:
+        # one command-delay mechanism per step: upstream's random --act_lag (off by default) or the P4 per-env --cmd_delay
+        if self.randomize and self.lag_hi > 0:  # --act_lag: a fresh random delay per env and step, none on an episode's first step
+            lag = torch.randint(self.lag_lo, self.lag_hi + 1, (self.N,), device=self.device)
+            lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
+        elif self.spec.dr.cmd_delay[1] > 0:  # P4: the env's fixed delay in physics substeps
+            lag = self.cmd_delay.unsqueeze(-1)
+        else:
+            lag = None
+        if lag is None:
             self.robot.set_joint_position_target(target)
         for _sub in range(DECIMATION):
-            if use_delay:  # the first cmd_delay substeps of a control step still track the previous target (a_{t-1})
-                self.robot.set_joint_position_target(torch.where((self.cmd_delay > _sub).unsqueeze(-1), prev_t, target))
+            if lag is not None:  # the first `lag` substeps of a control step still track the previous target (a_{t-1})
+                self.robot.set_joint_position_target(torch.where(_sub < lag, self.prev_target, target))
             self.scene.write_data_to_sim()
+            if self.grip is not None:
+                self.grip.substep(PHYSICS_DT)
             self.sim.step()
             self.scene.update(PHYSICS_DT)
             if self.pipe.stateful:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
+        if lag is not None:  # the next step's delayed substeps track this target (was at the end of step_core; same value)
+            self.prev_target.copy_(target)
         S1 = self.state()
         f1 = f + 1
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+        if self.grip is not None:
+            r_grip = self.grip.reward()
+            r = r + r_grip
         term = self.mdp.termination(S1, f1)
         s, s1 = flatten_state(S), flatten_state(S1)
         # a simulator blow-up (possible under extreme randomization) ends the episode and stays out of the statistics
@@ -523,6 +603,9 @@ class TrackingSim:
         }  # fmt: skip
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
+        if self.grip is not None:
+            out["r_grip"] = torch.where(bad, 0.0, r_grip)
+            self.grip.control(f1, ep_step + 1)
         if self.push_enabled:
             out["cut"] = done | self._push(done)
         # bookkeeping
@@ -531,8 +614,6 @@ class TrackingSim:
         self.f = f1
         self.ep_step = ep_step + 1
         self.a_prev = a.clone()
-        if use_delay:
-            self.prev_target.copy_(target)
         return out
 
     def step_tail(self, out: dict) -> dict:

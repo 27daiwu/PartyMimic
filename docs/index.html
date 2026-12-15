@@ -74,7 +74,20 @@
   nav.toc a.lab img { width: 100%; max-width: 160px; display: block; }
   html { scroll-behavior: smooth; }
   h2[id], h3[id], header[id] { scroll-margin-top: 16px; }
-  nav.toc { display: none; }
+  @media (max-width: 1179px) {
+    h2[id], h3[id], header[id] { scroll-margin-top: 56px; }
+    nav.toc { position: sticky; top: 0; z-index: 10; display: flex; gap: 2px; align-items: center; overflow-x: auto;
+              white-space: nowrap; padding: 6px 10px; background: rgba(255, 255, 255, .96); border-bottom: 1px solid var(--line);
+              font-size: .85rem; scrollbar-width: none; }
+    nav.toc::-webkit-scrollbar { display: none; }
+    nav.toc a { flex: none; padding: 4px 9px; border-radius: 6px; color: var(--ink); text-decoration: none; }
+    nav.toc a.lab, nav.toc a.sub { display: none; }
+    nav.toc a.brand { font-weight: 800; }
+    nav.toc a.brand span { color: var(--red); }
+    nav.toc a.on { background: #fdecec; color: var(--red); font-weight: 600; }
+    nav.toc a.brand.on { background: none; color: var(--ink); }
+    nav.toc a.code { background: var(--ink); color: #fff; font-weight: 600; }
+  }
   @media (min-width: 1180px) {
     body { padding-left: 210px; }
     nav.toc { display: block; position: fixed; top: 0; left: 0; bottom: 0; width: 210px; overflow-y: auto;
@@ -104,13 +117,20 @@
   <a href="#videos">Sim2sim videos</a>
   <a class="sub" href="#fast">Fast Extreme clips</a>
   <a href="#speed">LAFAN speed</a>
+  <a href="#adaptive">Adaptive mechanisms</a>
+  <a class="sub" href="#adapt-data">Data selection</a>
+  <a class="sub" href="#adapt-sampling">Sampling</a>
+  <a class="sub" href="#adapt-terrain">Terrain</a>
   <a href="#recipe">Recipe</a>
   <a href="#supermimic">SuperMimic ablation</a>
   <a class="sub" href="#long">Training to 320k</a>
   <a href="#sim2real">Sim2real</a>
+  <a class="sub" href="#latency">Command lag</a>
   <a class="sub" href="#real">Real robot</a>
   <a href="#use">Use it</a>
   <a href="#agent">Agent use</a>
+  <a class="sub" href="#agent-vlm">VLM planner</a>
+  <a class="sub" href="#agent-load">Picking things up</a>
 
   <a class="code" href="https://github.com/Roboparty/PartyMimic">Code &#8599;</a>
 </nav>
@@ -124,9 +144,10 @@
   <div class="pills"><span class="hot"><i>Fast</i>28 min on 1&times; RTX 4090 (24 GB)</span>
     <span><i>Diverse data</i>41 h</span><span><i>Generalizes</i>5 held-out sets</span>
     <span><i>Precise</i>21.4 | 16.3 mm</span><span><i>2 architectures</i>MLP | attention</span>
-    <span><i>2 modalities</i>joints | 5 keypoints</span></div>
+    <span><i>2 modalities</i>joints | 5 keypoints</span>
+    <span><i>Terrain</i>full BONES-SEED 99% in 13 min</span></div>
   <div class="links"><a href="https://github.com/Roboparty/PartyMimic">Code</a><a class="mob" href="#results">Results</a><a class="mob" href="#sparse">Sparse keypoints</a>
-    <a class="mob" href="#videos">Videos</a><a class="mob" href="#speed">LAFAN speed</a><a class="mob" href="#supermimic">SuperMimic ablation</a><a class="mob" href="#sim2real">Sim2real</a></div>
+    <a class="mob" href="#videos">Videos</a><a class="mob" href="#speed">LAFAN speed</a><a class="mob" href="#adaptive">Adaptive</a><a class="mob" href="#supermimic">SuperMimic ablation</a><a class="mob" href="#sim2real">Sim2real</a></div>
 </header>
 <main>
 
@@ -192,8 +213,11 @@
   Against the prior defaults of the first release (<code>std_scale 0.35</code>, no Muon weight decay), like for like (training mix,
   12,000 iterations, 2 seeds, absolute-heading error, MLP), the earlier version of this recipe (earlier guards, no
   end-effector terms) already tracks at least as precisely, five-set mean 45.1 vs 45.1 mm on G1 and 46.4 vs 47.8 mm on RP1.
-  The default <code>--std_scale 0.6</code> gives up tracking (48.3 and 48.1 mm) for smoother motion with less foot slip
-  under deployment-like perturbations (<a href="#recipe">Recipe</a>, <a href="#sim2real">Sim2real</a>).
+  The training defaults are the deployment recipe: these kernels, guards and end-effector terms plus a 5&ndash;20 ms
+  command lag in training (<code>--act_lag 1,4</code>), the wrist kernels in the pelvis frame and static contact and joint
+  randomization (<a href="#recipe">Recipe</a>), without the clip allocation and <code>--obs_err kp</code>; under a
+  topic-based deployment latency they cut RP1 ankle chatter from 1.40&deg; to 0.39&deg; and foot slip from 3.75 to
+  1.03 cm/s (<a href="#latency">Sim2real</a>).
   Scored by the <a href="https://egalahad.github.io/sim2real/leaderboard/">sim2real leaderboard</a>
   MuJoCo sim2sim evaluator after ONNX export: every clip played from start to end, failure when the pelvis height error
   exceeds 0.3 m or the gravity direction error exceeds 0.8. Error is the local body position error over the tracked part
@@ -400,6 +424,82 @@
   (48 GB), i9-14900K. The two-GPU methods share the x1 link of the second GPU. XMimic AL runs its probe process on the
   learner GPU under CUDA MPS, as in its README.</p>
 
+<h2 id="adaptive">Adaptive mechanisms: data, sampling, terrain</h2>
+<p>Three parts of PartyMimic adapt to the library instead of being tuned per dataset: which clips to train on, where
+  the resets go, and what each clip is performed on. All three use the same 1-s motion windows and only the robot's
+  own model, so G1 and RP1 go through the same code.</p>
+
+<h3 id="adapt-data">Diversity-selected data</h3>
+<p>The 1-s windows of the 71,132 non-mirrored BONES-SEED clips (144 h) are clustered, and clips are picked evenly over
+  the clusters (<code>tools/diversity</code>). A 10k selection covers <b>every</b> content label and motion type of
+  the pool; a random 10k misses 44% of the contents. This selection is the BONES-SEED part of the training library;
+  SuperMimic trains on all of BONES-SEED.</p>
+<div class="scroll"><table>
+  <tr><th>10k BONES-SEED clips</th><th class="n">Hours</th><th class="n">Content labels (of 3,742)</th><th class="n">Motion types (of 146)</th><th class="n">Pool window to nearest selected, p50</th></tr>
+  <tr><td>Random</td><td class="n">18.7</td><td class="n">2,106</td><td class="n">114</td><td class="n">0.108</td></tr>
+  <tr class="ours"><td>Diversity-selected, duration-matched</td><td class="n">22.3</td><td class="n"><b>3,742</b></td><td class="n"><b>146</b></td><td class="n">0.098</td></tr>
+  <tr class="ours"><td>Diversity-selected (training library)</td><td class="n">36.9</td><td class="n"><b>3,742</b></td><td class="n"><b>146</b></td><td class="n"><b>0.079</b></td></tr>
+</table></div>
+<p class="note">Content labels and motion types are BONES-SEED's own annotations; the last column is the RMS feature
+  distance from each pool window to its nearest window in the selection (lower: the selection represents the pool
+  better).</p>
+
+<h3 id="adapt-sampling">Adaptive sampling</h3>
+<p>Resets are spread over motion clusters instead of over duration (<code>--div_k 24</code>), with a share for the
+  clips that failed recently. Ground motions are short and rare: by duration they get 8% of the resets, by cluster
+  30%, and removing the cluster balance costs Ground 6&ndash;19 mm. SuperMimic samples by return; on PartyMimic's library
+  (G1, 10,731 clips, 12,000 iterations, five-set mean error) that sampler alone is clearly worse, and kept inside the
+  cluster and failure shares it is within noise:</p>
+<div class="scroll"><table>
+  <tr><th>Reset sampler</th><th class="n">Seeds</th><th class="n">Five-set mean (mm)</th></tr>
+  <tr class="ours"><td>PartyMimic: cluster-balanced + failure share</td><td class="n">5</td><td class="n"><b>54.7</b></td></tr>
+  <tr><td>SuperMimic ReturnSampler inside the cluster / failure shares</td><td class="n">1</td><td class="n">54.0</td></tr>
+  <tr class="sig-worse"><td>SuperMimic ReturnSampler alone</td><td class="n">1</td><td class="n">60.1</td></tr>
+</table></div>
+
+<h3 id="adapt-terrain">Automatic terrain</h3>
+<p>Many BONES-SEED clips are performed on something: a 50 cm box, a chair, stairs, a wall, a ladder. On flat ground
+  they cannot be tracked. <code>--terrain</code> plays every clip through the robot's MJCF, reads the supports off its
+  contacts (a still raised foot: boxes and steps; the pelvis resting with the center of mass outside the feet: seats;
+  back or hands against something: walls; feet and hands raised together: ladders), builds up to 16 static boxes per
+  clip and checks them physically: no body inside a box, and no stretch of more than 0.8 s off the floor that does
+  not rest on a box top. Clips that fail are never trained (743 of 130,026 G1 clips, 1,346 RP1). The simulator places
+  the boxes at every reset; the world model and the critic get a height scan, the policy stays blind, so the
+  deployed inputs are unchanged.</p>
+<div class="scroll"><table>
+  <tr><th>Full BONES-SEED, one RTX 4090, every clip from its first frame</th><th class="n">Iterations</th><th class="n">Training</th><th class="n">All clips</th><th class="n">Terrain clips</th></tr>
+  <tr class="robot"><td colspan="5">Unitree G1 &middot; 129,205 clips, 4,902 with terrain</td></tr>
+  <tr><td>PartyMimic, flat ground</td><td class="n">30,000</td><td class="n">2.0 h</td><td class="n">96.96%</td><td class="n">26.4%</td></tr>
+  <tr class="ours"><td>PartyMimic, <code>--terrain</code></td><td class="n">3,000</td><td class="n">13 min</td><td class="n"><b>99.05%</b></td><td class="n">89.1%</td></tr>
+  <tr class="ours"><td>PartyMimic, <code>--terrain</code></td><td class="n">30,000</td><td class="n">1.3 h</td><td class="n">99.65%</td><td class="n">94.8%</td></tr>
+  <tr class="ours"><td>PartyMimic, <code>--terrain</code> (best checkpoint)</td><td class="n">170,000</td><td class="n">6.8 h</td><td class="n"><b>99.80%</b></td><td class="n"><b>97.2%</b></td></tr>
+  <tr class="robot"><td colspan="5">RoboParty RP1 &middot; 127,702 clips (R2R retargets), 4,934 with terrain</td></tr>
+  <tr class="ours"><td>PartyMimic, <code>--terrain</code></td><td class="n">3,000</td><td class="n">20 min</td><td class="n"><b>99.01%</b></td><td class="n">83.8%</td></tr>
+  <tr class="ours"><td>PartyMimic, <code>--terrain</code></td><td class="n">100,000</td><td class="n">4.3 h</td><td class="n"><b>99.57%</b></td><td class="n">93.5%</td></tr>
+</table></div>
+<p class="note">Completion: the clip is played to its end without the pelvis height error exceeding 0.3 m or the gravity
+  direction error exceeding 0.8 (<code>tools/eval_chunks.py</code>). G1 stays at or above 99% from 3,000 iterations on;
+  RP1 from 80,000 on (one dip to 98.1% at 70k on fast jogging turns). Stairs and ladders remain the hard part (G1 at
+  170k: 71% and 25%); the ladder is a crude model and the policy cannot see the next rung. Both runs used an earlier
+  version of the check (821 G1 and 2,324 RP1 clips dropped). For reference, the SuperMimic paper reports 25 failed
+  clips of 129,514 after 3 h, under its own setup and evaluation, which we have not reproduced.</p>
+<div class="vrow">Unitree G1</div>
+<div class="videos">
+  <div><video src="static/videos/terrain_g1_chair.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Chair: sit down</div>
+  <div><video src="static/videos/terrain_g1_stairs.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Stairs: climb up</div>
+  <div><video src="static/videos/terrain_g1_box.mp4" autoplay muted loop playsinline controls preload="metadata"></video>50 cm box: step up with a crate</div>
+  <div><video src="static/videos/terrain_g1_ladder.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Ladder</div>
+</div>
+<div class="vrow">RoboParty RP1</div>
+<div class="videos">
+  <div><video src="static/videos/terrain_rp1_chair.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Chair: sit down</div>
+  <div><video src="static/videos/terrain_rp1_stairs.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Stairs: climb up</div>
+  <div><video src="static/videos/terrain_rp1_wall.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Wall: lean on it</div>
+  <div><video src="static/videos/terrain_rp1_ladder.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Ladder</div>
+</div>
+<p class="note">Training clips with their inferred boxes, rolled out in MuJoCo by the terrain-trained policies; the robot
+  is solid, the reference a blue ghost. Examples chosen by us; the success rates are in the table above.</p>
+
 <h2 id="recipe">The PartyMimic recipe and what matters most</h2>
 <p>PartyMimic trains with BPTT: the policy gradient is the derivative of an analytic tracking reward through 32 imagined
   steps of a learned world model, closed by the critic's value gradient &nabla;<sub>s</sub>V. The defaults of
@@ -411,9 +511,17 @@
       <td>Orthogonalized updates keep the rare motions' nearly orthogonal gradients from being drowned by the majority.</td></tr>
   <tr><td>Muon weight decay</td><td><code>--muon_wd 0.1</code></td><td class="n">&minus;2.4 mm five-set mean</td>
       <td>torch.optim.Muon's default decoupled decay; the only official SuperMimic choice that clearly helps PartyMimic.</td></tr>
-  <tr><td>Reward kernels</td><td><code>--std_scale 0.6</code></td><td class="n">0.35: +smoothness cost; 1.0: +5.5 mm</td>
-      <td>Narrower than BeyondMimic's 1.0 so BPTT still has slope at cm-level errors; wider than 0.35 so the policy is less aggressive for deployment (see <a href="#sim2real">Sim2real</a>).</td></tr>
-  <tr><td>Horizon 32</td><td><code>--horizon 32</code></td><td class="n">16 steps: +5.9 mm</td>
+  <tr><td>Reward kernels</td><td><code>--std_scale 0.35</code></td><td class="n">0.6: within noise; 1.0: +5.5 mm</td>
+      <td>Narrower than BeyondMimic's 1.0 so BPTT still has slope at cm-level errors.</td></tr>
+  <tr><td>Command lag in training</td><td><code>--act_lag 1,4</code></td><td class="n">RP1 under a 10&ndash;20 ms command delay: ankle chatter 0.39&deg; &rarr; 1.37&deg;, foot slip 1.03 &rarr; 2.22 cm/s</td>
+      <td>New joint targets reach the actuators 5&ndash;20 ms late in training, as on a topic-based deployment stack; without it the policy turns the delay into chatter (see <a href="#sim2real">Sim2real</a>).</td></tr>
+    <tr><td>Wrist kernels</td><td><code>--wrist_frame pelvis --wrist_std 0.05 --wrist_ori_kernel 0.5</code></td><td class="n">&mdash;</td>
+      <td>The wrist position kernel compares the wrists in each body's own pelvis frame with an absolute 5 cm width, plus a wrist orientation kernel (0.3 rad), so leg and root errors are not charged to the hands.</td></tr>
+  <tr><td>Static randomization</td><td><code>--dr_solref 0.01,0.03 --dr_armature 0.8,1.2 --dr_damping 0.8,1.2</code></td><td class="n">RP1 at friction 0.25 under topic latency: failed clips 16.1% &rarr; 54.7% without it and the floor-friction fix</td>
+      <td>Contact stiffness, rotor armature and joint damping drawn once per env; the friction randomization now reaches the floor (the static body <code>terrain</code>), so the effective friction actually goes below 1.0. PD-gain randomization (<code>--dr_kp</code>) is off: it slows LAFAN1 learning on G1 (return 0.74 vs 0.85 at 3.5k).</td></tr>
+  <tr><td>Foot torsional friction</td><td><code>--dr_torsion auto</code> (RP1: 0.002&ndash;0.02 m)</td><td class="n">RP1 at torsion 0.01, stance-foot yaw rate at gait start: 1.07 &rarr; 0.26 rad/s (fine-tune of the RP1 + DH116S checkpoint)</td>
+      <td>RP1's MJCF gives the feet torsional friction 0.2 m (MuJoCo takes the larger value of a pair), so a standing foot hardly spins in simulation and the policy turns on the stance hip yaw; on a real floor the foot spins at the first step and scuffs in turns. Off on G1, whose foot contacts have no torsion.</td></tr>
+<tr><td>Horizon 32</td><td><code>--horizon 32</code></td><td class="n">16 steps: +5.9 mm</td>
       <td>Shorter chains lean on &nabla;<sub>s</sub>V, which is only loosely fit.</td></tr>
   <tr><td>Reference-action skip</td><td><code>--pi_ref_skip</code></td><td class="n">+5.6 mm</td>
       <td>The network refines the next reference pose instead of rebuilding it.</td></tr>
@@ -562,7 +670,7 @@
   <tr><th>Change on PartyMimic</th><th class="n">Seeds</th><th class="n">Five-set mean</th><th class="n">Time</th><th class="n">VRAM</th><th>Verdict</th></tr>
   <tr><td>Prior defaults (<code>std_scale 0.35</code>, <code>muon_wd 0</code>)</td><td class="n">5</td><td class="n">54.7</td><td class="n">0.44 h</td><td class="n">22 GB</td><td>baseline</td></tr>
   <tr class="sig-better"><td><b>+ <code>--muon_wd 0.1</code></b></td><td class="n">4</td><td class="n"><b>52.3</b></td><td class="n">0.45 h</td><td class="n">22 GB</td><td>better tracking</td></tr>
-  <tr class="sig-better"><td><b>+ <code>--muon_wd 0.1 --std_scale 0.6</code> (final)</b></td><td class="n">4</td><td class="n"><b>54.3</b></td><td class="n">0.52 h</td><td class="n">22 GB</td><td>same tracking, better sim2real</td></tr>
+  <tr class="neutral"><td>+ <code>--muon_wd 0.1 --std_scale 0.6</code></td><td class="n">4</td><td class="n">54.3</td><td class="n">0.52 h</td><td class="n">22 GB</td><td>same tracking, smoother</td></tr>
   <tr class="neutral"><td>+ policy LN-GELU</td><td class="n">3</td><td class="n">53.0</td><td class="n">0.51 h</td><td class="n">26 GB</td><td>noise / cost</td></tr>
   <tr class="neutral"><td>+ soft-termination max</td><td class="n">2</td><td class="n">53.2</td><td class="n">0.44 h</td><td class="n">22 GB</td><td>noise</td></tr>
   <tr class="neutral"><td>+ <code>v_max</code> clamp</td><td class="n">1</td><td class="n">53.2</td><td class="n">0.45 h</td><td class="n">22 GB</td><td>noise</td></tr>
@@ -574,9 +682,10 @@
   <tr class="sig-worse"><td>+ action-rate penalty &minus;0.25</td><td class="n">4</td><td class="n">56.9</td><td class="n">0.47 h</td><td class="n">22 GB</td><td>smoother, worse tracking</td></tr>
   <tr class="sig-worse"><td>Official SuperMimic (ported, fp32)</td><td class="n">2</td><td class="n">68.6</td><td class="n">1.60 h</td><td class="n">32 GB</td><td>far worse</td></tr>
 </table></div>
-<p class="note">Only Muon weight decay clearly improves PartyMimic. Widening the reward kernel to 0.6 keeps the
-  five-set mean within noise of the prior defaults and is the change that improves foot-slip and action smoothness
-  under deployment-like perturbations (next section). Everything else from the official release is noise or worse
+<p class="note">Only Muon weight decay clearly improves PartyMimic; the defaults keep it. Widening the reward kernel to
+  0.6 keeps the five-set mean within noise of the prior defaults and improves foot slip and action smoothness under
+  deployment-like perturbations (<a href="#sim2real">Sim2real</a>); the defaults keep 0.35 and train with a command lag
+  instead, which targets the chatter a deployment stack's latency causes. Everything else from the official release is noise or worse
   on this library; dropping PartyMimic's failure / diversity reset shares hurts a lot.</p>
 
 <h3 id="long">Training to 320k: what the long-run recipe rests on</h3>
@@ -713,16 +822,33 @@
       <th class="n">Combo slip cm/s</th><th class="n">Soft-foot slip cm/s</th></tr>
   <tr><td>Prior defaults</td><td class="n">2</td><td class="n">98.2 / 18.1</td><td class="n">70</td><td class="n">5.72</td><td class="n">8.10</td></tr>
   <tr><td>+ Muon wd 0.1</td><td class="n">2</td><td class="n">98.3 / 17.9</td><td class="n">68</td><td class="n">5.66</td><td class="n">8.22</td></tr>
-  <tr class="sig-better"><td><b>Final (<code>muon_wd 0.1</code>, <code>std_scale 0.6</code>)</b></td><td class="n">4</td><td class="n">98.2 / 20.8</td><td class="n"><b>58</b></td><td class="n"><b>5.14</b></td><td class="n"><b>7.05</b></td></tr>
+  <tr class="sig-better"><td>+ Muon wd 0.1, <code>std_scale 0.6</code></td><td class="n">4</td><td class="n">98.2 / 20.8</td><td class="n"><b>58</b></td><td class="n"><b>5.14</b></td><td class="n"><b>7.05</b></td></tr>
   <tr><td>+ kernel 1.0</td><td class="n">2</td><td class="n">98.3 / 24.9</td><td class="n">52</td><td class="n">4.81</td><td class="n">6.49</td></tr>
   <tr><td>+ action-rate &minus;0.25</td><td class="n">4</td><td class="n">98.0 / 18.7</td><td class="n">46</td><td class="n">5.29</td><td class="n">7.36</td></tr>
   <tr><td>Official SuperMimic (ported)</td><td class="n">2</td><td class="n">97.7 / 33.8</td><td class="n">51</td><td class="n">5.40</td><td class="n">6.73</td></tr>
 </table></div>
 <p class="note">Completion stays &ge;96% under delay 20&nbsp;ms, PD&times;0.75, push and friction 0.25 for every method.
   Switching the solver to the official 10 iterations changes nothing; soft-foot contact is where the prior recipe
-  slips more than the ported official policy. The final recipe closes most of that gap while keeping tracking far
-  ahead of the port (20.8 vs 33.8&nbsp;mm nominal). Shipped checkpoints were trained with <code>std_scale 0.35</code>;
-  retrain with the new defaults for the numbers above.</p>
+  slips more than the ported official policy. The 0.6 kernel closes most of that gap while keeping tracking far
+  ahead of the port (20.8 vs 33.8&nbsp;mm nominal). The released defaults keep <code>std_scale 0.35</code> and add the
+  command lag below.</p>
+
+<h3 id="latency">Deployment latency: command lag in training</h3>
+<p>A topic-based deployment stack (the sim2real ZMQ pipeline: 5&ndash;25 ms random latency) delivers joint targets late.
+  A policy trained without that delay turns it into ankle chatter and foot slip, most with the end-effector terms.
+  The defaults train with a command lag (<code>--act_lag 1,4</code>: new targets reach the actuators 5&ndash;20 ms late,
+  drawn per env). RP1, 12k iterations, 2 seeds, MotionDecode manipulation, actions 10&ndash;20 ms late and states
+  5&ndash;10 ms old:</p>
+<div class="scroll"><table>
+  <tr><th>Recipe</th><th class="n">Ankle chatter (&deg;)</th><th class="n">Joint-target jerk (rad/s&sup2;)</th><th class="n">Foot slip (cm/s)</th></tr>
+  <tr><td>Project-page recipe (no lag)</td><td class="n">1.40</td><td class="n">109</td><td class="n">3.75</td></tr>
+  <tr><td>+ command lag</td><td class="n">0.63</td><td class="n">33</td><td class="n">1.42</td></tr>
+  <tr class="ours"><td><b>Defaults</b> (lag, no clip allocation, no <code>--obs_err kp</code>)</td><td class="n"><b>0.39</b></td><td class="n"><b>27</b></td><td class="n"><b>1.03</b></td></tr>
+  <tr class="ref"><td>Defaults without latency</td><td class="n">0.32</td><td class="n">24</td><td class="n">0.98</td></tr>
+</table></div>
+<p class="note">Ankle chatter: high-frequency ankle-pitch RMS, 90th percentile over clips. Over all four MotionDecode
+  splits under the same latency the defaults keep jerk at 113 rad/s&sup2; and slip at 6.7 cm/s, against 350 and
+  13.3 cm/s for the project-page recipe.</p>
 
 <h3 id="real">Real-robot validation</h3>
 <div class="real">
@@ -747,8 +873,11 @@
   <li>Default (MLP): <code>bash scripts/train.sh logs/g1 --robot g1mj --motion_dir data/motions/g1_mix</code></li>
   <li>Attention encoder: add <code>--ref_enc xattn</code> (24 GB cards: also <code>--pi_batch 1024</code>).</li>
   <li>Sparse keypoints: add <code>--interface sparse5</code>; export with <code>tools/export_deploy_onnx.py</code>.</li>
+  <li>Full BONES-SEED with terrain: <code>tools/data/build_library.sh bones_full</code>, then add
+    <code>--terrain</code> (boxes inferred and checked on the first run; RP1: <code>rp1_full</code>).</li>
   <li>Two GPUs: add <code>--pipeline</code>. Fine-tune on a few clips before deployment: <code>--init &lt;run&gt;/last.pt</code>.</li>
-  <li>Trained checkpoints (MLP, joint references): <code>checkpoints/g1_mlp.pt</code> and <code>checkpoints/rp1_mlp.pt</code>.</li>
+  <li>Trained checkpoints (MLP, joint references): <code>checkpoints/g1_mlp.pt</code> and <code>checkpoints/rp1_mlp.pt</code>;
+    RP1 with DH116S hands for picking things up: <code>checkpoints/rp1_dh116s.*</code> (see <a href="#agent-load">below</a>).</li>
   <li>Diversity analysis of a library: <code>tools/diversity/analyze.py</code>.</li>
 </ul>
 
@@ -765,8 +894,131 @@
   <div><video src="static/videos/agent_fridge.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Put a bottle into the fridge: walk there, open the door, grasp the bottle on the counter, put it on the shelf</div>
   <div><video src="static/videos/agent_can.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Pick up a can from the floor and carry it to the bin</div>
   <div><video src="static/videos/agent_cap.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Unscrew a bottle cap: hold the bottle, pinch, turn, let go, turn back</div>
+  <div><video src="static/videos/agent_chair.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Move a chair: walk to it, lift it, carry it over, put it down</div>
+  <div><video src="static/videos/agent_stairs.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Climb the steps and pick up a bottle on the top step</div>
 </div>
-<p class="note">RoboParty RP1, replayed in MuJoCo.</p>
+<p class="note">RoboParty RP1, replayed in simulation.</p>
+
+<h3 id="agent-vlm">A VLM planner on the keypoint interface</h3>
+<p>The sparse5 interface lets a planner command the robot without retargeting to joints. Qwen3.6-27B (local vLLM, no
+  thinking) sees the head camera and calls skills (walk_to, pick, place_on); a middle layer turns them into a 50 Hz
+  stream of six future keypoints (pelvis, torso, wrists, ankles) sent over the sim2real ZMQ protocol, and the RP1
+  sparse5 terrain policy tracks it. Task: walk to a table, pick up a box, carry it to the other table, put it on the
+  pad. Over 20 episodes: 14/20 closed loop (17/20 when the target is located once at planning time); Qwen3.6-35B-A3B
+  also 14/20 at a third of the latency.</p>
+<div class="videos">
+  <div><video src="static/videos/agent_qwen_t3.mp4" autoplay muted loop playsinline controls preload="metadata"></video>Left: third person. Right: the head camera the VLM sees. RP1 in MuJoCo, 4&times; speed.</div>
+</div>
+
+<h3 id="agent-load">Picking things up on uneven ground</h3>
+<p>The checkpoint behind this section, RP1 with DH116S hands, is trained for the case a planner creates: it tracks the
+  sparse keypoint command while the ground is uneven and the hands carry or squeeze something it cannot see. The
+  terrain, a hidden payload at the wrists and a held object exist only in the simulator, and the world model and the
+  critic are given them. The policy gets its reference, its proprioception and a hold flag, and estimates the load
+  from how its own body moves. The training code (<code>--robot rp1h --grip</code>, commands in the
+  <a href="https://github.com/Roboparty/PartyMimic#train">README</a>), the checkpoint (<code>checkpoints/rp1_dh116s.*</code>)
+  and the robot (URDF and training MJCF, <code>assets/rp1_dh116s/</code>) are in the repository.</p>
+<figure class="wide">
+  <video src="static/videos/agent_load_arch.mp4" poster="static/videos/agent_load_arch.jpg" autoplay muted loop playsinline controls preload="metadata"></video>
+  <figcaption>One training iteration: forward data flow (blue), then the backward gradient flow (red). &xi; is what the
+    policy does not observe: an 11 &times; 5 terrain height scan around the pelvis (&minus;0.45 to 1.05 m ahead,
+    &plusmn;0.3 m to the sides), the wrist payload and the held object's state. The world model and the critic are
+    conditioned on &xi;; the policy is not. The load estimator regresses the simulator's support force F, squeeze N
+    and slip speed v from the proprioceptive history, and the decoder reads its estimate.</figcaption>
+</figure>
+<details open><summary>Final recipe</summary>
+<div class="scroll"><table>
+  <tr><th>Part</th><th>Setting</th></tr>
+  <tr><td>Robot</td><td>RP1 with DH116S hands; the policy drives the 28 body joints, and in training the hands are rigid</td></tr>
+  <tr><td>Data</td><td>137,163 clips: BONES-SEED, LAFAN1, kneeling and crawling, KungfuAthlete and 100STYLE (retargeted to
+    RP1), each with its mirror; terrain inferred per clip for this robot (4,910 clips have boxes or steps, at most 16
+    per clip)</td></tr>
+  <tr><td>Command</td><td><code>--interface sparse5</code>: six keypoint poses &times; 10 future frames; observation of 10
+    proprioceptive frames with the keypoint errors; hold flag</td></tr>
+  <tr><td>Network</td><td>encoder and decoder MLPs 2048&ndash;1024&ndash;512&ndash;256; frozen kp2q skip; load estimator
+    (F, N, v); keypoint auxiliary loss</td></tr>
+  <tr><td>Tracking reward</td><td><code>--std_scale 1.0</code>; wrists with their own 5 cm kernel in the pelvis frame
+    and an orientation kernel (weight 0.5, 0.3 rad): <code>--wrist_std 0.05 --wrist_frame pelvis
+    --wrist_ori_kernel 0.5 --wrist_ori_std 0.3</code></td></tr>
+  <tr><td>Terrain</td><td><code>--terrain</code>: the clip's static boxes; height scan for the world model and the critic
+    only</td></tr>
+  <tr><td>Hidden payload</td><td><code>--wrist_payload 2.0 --payload_p0 0.25</code>: 0&ndash;2 kg per wrist, none in
+    25% of the environments</td></tr>
+  <tr><td>Held object</td><td><code>--grip --grip_share 0.4 --grip_p_on 0.1 --grip_seed 0.3 --grip_need_mu 0.5</code>:
+    a virtual object between the hands, held by friction only, mass 0.2&ndash;6 kg, friction 0.4&ndash;1.0, random
+    width and stiffness; rewards for slip, drop and over-squeeze, and a squeeze target sized for friction 0.5, since
+    the policy cannot sense the friction</td></tr>
+  <tr><td>Robustness</td><td>PD gains, armature and joint damping &times;0.8&ndash;1.2, contact solref 0.01&ndash;0.03
+    (fixed per environment); foot torsional friction 0.002&ndash;0.02 m (<code>--dr_torsion auto</code>); command lag
+    0&ndash;10 ms (<code>--act_lag 0,2</code>)</td></tr>
+  <tr><td>Schedule</td><td>200k iterations from scratch without the object (10.8 h), then 90k iterations with it from
+    there at <code>--lr 1e-4 --kp_steps 0</code> (10 h), then 15k with the foot torsional friction (1.6 h); 4096
+    environments, one RTX 4090. The tests below ran on the checkpoint before the last stage.</td></tr>
+</table></div>
+</details>
+<p>The test drives the policy as a planner would, on the full robot. The upper layer is simulated: for each start
+  pose a scripted planner writes keyframes (stand, hands beside the object, squeeze, lift to the chest), and a
+  whole-body IK layer turns them into the six keypoints at 50 Hz, with the hold flag on from the squeeze. The physics is
+  real contact on RP1 with articulated DH116S hands. Nothing is welded: the object is held by friction alone. The
+  fingers are not policy outputs. When the hold flag goes on, a torque-limited PD (at most 0.6 N&middot;m per joint)
+  closes the six active joints of each hand to 80% of their range over 0.3 s (the thumb's rotation to 50%), and the
+  fingers stop where the object stops them. The plan places the palms 10 cm inside the object's sides; round objects
+  are taken 6&ndash;7 cm below their centre, under the bulge. The policy observes neither the object nor the terrain.</p>
+<div class="videos three">
+  <div><video src="static/videos/agent_grasp_1.mp4" poster="static/videos/agent_grasp_1.jpg" autoplay muted loop playsinline controls preload="metadata"></video>Flat ground: a rock (lumpy convex shape), 3 kg</div>
+  <div><video src="static/videos/agent_grasp_2.mp4" poster="static/videos/agent_grasp_2.jpg" autoplay muted loop playsinline controls preload="metadata"></video>Flat ground: a chair, held at its seat, 3 kg</div>
+  <div><video src="static/videos/agent_grasp_3.mp4" poster="static/videos/agent_grasp_3.jpg" autoplay muted loop playsinline controls preload="metadata"></video>Standing on the bottom step of a stair: a crate wider at the top, on the floor, 3 kg</div>
+  <div><video src="static/videos/agent_grasp_4.mp4" poster="static/videos/agent_grasp_4.jpg" autoplay muted loop playsinline controls preload="metadata"></video>A 30 cm ball on the first step of a stair, 3 kg</div>
+  <div><video src="static/videos/agent_grasp_5.mp4" poster="static/videos/agent_grasp_5.jpg" autoplay muted loop playsinline controls preload="metadata"></video>10&deg; slope, facing uphill: an ellipsoid (melon), 3 kg</div>
+  <div><video src="static/videos/agent_grasp_6.mp4" poster="static/videos/agent_grasp_6.jpg" autoplay muted loop playsinline controls preload="metadata"></video>10&deg; slope, facing downhill: a drum, 3 kg</div>
+</div>
+<p class="note">Inset: the hands, following the object. Stairs have 15 cm risers and 30 cm treads; on the slopes the
+  feet and the object tilt with the ground. The overlay gives the normal force of each hand, fingers included, on the
+  object. RP1 + DH116S in MuJoCo, real time.</p>
+<p>Over 6 start poses, 2 object heights (0.20 and 0.30 m above the object's support) and 1.5 and 3 kg, 24 runs per
+  cell, the share of runs in which the object is lifted:</p>
+<div class="scroll"><table>
+  <tr><th>Object</th><th class="n">Flat</th><th class="n">On a stair step, object on the floor</th><th class="n">Object on a stair step</th><th class="n">Slope 10&deg;, uphill</th><th class="n">Slope 10&deg;, downhill</th><th class="n">All</th></tr>
+  <tr><td>Crate</td><td class="n">92%</td><td class="n">75%</td><td class="n">96%</td><td class="n">83%</td><td class="n">42%<small>fell 17%</small></td><td class="n">78%<small>fell 3%</small></td></tr>
+  <tr><td>Crate, wider at the top</td><td class="n">96%</td><td class="n">54%</td><td class="n">92%</td><td class="n">38%</td><td class="n">54%</td><td class="n">67%</td></tr>
+  <tr><td>Chair</td><td class="n">62%</td><td class="n">12%</td><td class="n">46%<small>fell 12%</small></td><td class="n">38%</td><td class="n">50%<small>fell 8%</small></td><td class="n">42%<small>fell 4%</small></td></tr>
+  <tr><td>Drum</td><td class="n">71%</td><td class="n">25%</td><td class="n">50%<small>fell 21%</small></td><td class="n">17%</td><td class="n">42%<small>fell 12%</small></td><td class="n">41%<small>fell 7%</small></td></tr>
+  <tr><td>Ball</td><td class="n">25%</td><td class="n">8%</td><td class="n">33%<small>fell 17%</small></td><td class="n">33%</td><td class="n">8%</td><td class="n">22%<small>fell 3%</small></td></tr>
+  <tr><td>Rock</td><td class="n">12%</td><td class="n">4%</td><td class="n">17%</td><td class="n">12%</td><td class="n">0%</td><td class="n">9%</td></tr>
+  <tr><td>Ellipsoid (melon)</td><td class="n">12%</td><td class="n">4%</td><td class="n">12%<small>fell 21%</small></td><td class="n">21%</td><td class="n">0%<small>fell 4%</small></td><td class="n">10%<small>fell 5%</small></td></tr>
+  <tr class="ours"><td>All objects</td><td class="n">53%</td><td class="n">26%</td><td class="n">49%<small>fell 10%</small></td><td class="n">35%</td><td class="n">28%<small>fell 6%</small></td><td class="n">38%<small>fell 3%</small></td></tr>
+</table></div>
+<p>Flat-sided objects are reliable: the crate is lifted in 92% of the flat-ground runs and the crate that is wider at
+  the top in 96%. The chair and the drum succeed in about two thirds. Round objects are the weak case: the ball in 25%,
+  the rock and the ellipsoid in 12%. Most failures are drops. The policy's squeeze comes from its wrist tracking error,
+  and on a curved surface that squeeze slides the palms off. Closing the fingers helps the chair most (62% on flat
+  ground against 38% with the fingers held open) and changes little on round objects. Reaching down from a stair step
+  is the hardest terrain (26%). The falls come from two of the six start poses, either while squatting toward the
+  object or after the lift.</p>
+<p>The crate on flat ground, fingers held open (6 start poses, heights 0.10&ndash;0.40 m, squeeze 7, 10 and 14 cm),
+  also at 5 kg and with command lag:</p>
+<div class="scroll"><table>
+  <tr><th>Condition</th><th class="n">Runs</th><th class="n">Lifted</th><th class="n">Dropped</th><th class="n">Fell</th><th class="n">Squeeze, lifted runs (median)</th></tr>
+  <tr><td>1.5 kg / 3 kg / 5 kg</td><td class="n">108 each</td><td class="n">83 / 82 / 76%</td><td class="n">9 / 7 / 16%</td><td class="n">0%</td><td class="n">67 N</td></tr>
+  <tr><td>Command lag 0 / 10 ms (squeeze 10 cm)</td><td class="n">108 each</td><td class="n">81 / 81%</td><td class="n">12 / 9%</td><td class="n">0 / 0%</td><td class="n">67 / 65 N</td></tr>
+  <tr><td>Command lag 20 ms (beyond the trained 0&ndash;10 ms)</td><td class="n">108</td><td class="n">62%</td><td class="n">19%</td><td class="n">6.5%</td><td class="n">60 N</td></tr>
+</table></div>
+<p>Tracking without an object is kept: 0.35% of the 13,014 regression clips fail (0.25% before the object stage, whose
+  failure rate over all 137,163 clips is 0.23%), and the keypoint error is 2.5 cm.</p>
+<p>The IK layer stays necessary. A planner that writes a few keyframes and interpolates them can send six keypoints
+  that no single robot pose reaches at once: hands at a low crate while the pelvis only moves straight down, or the
+  centre of mass ahead of the feet once the crate is in the hands. The IK layer re-solves every 50 Hz frame on the
+  robot model (floating base, joint limits): feet held, hands on the object's side faces, the centre of mass of robot
+  and object kept over the feet, a squat rather than a stoop, knees clear of the object.</p>
+<figure class="wide">
+  <video src="static/videos/agent_contact_lift.mp4" poster="static/videos/agent_contact_lift.jpg" autoplay muted loop playsinline controls preload="metadata"></video>
+  <figcaption>Left: the planner's keyframes sent to the policy directly; the hands never reach the crate. Right: the
+    same keyframes through the whole-body IK layer. An earlier RP1 policy without hands; with the keyframes sent
+    directly it lifted no crate and fell in 39% of the runs.</figcaption>
+</figure>
+<p class="note">MuJoCo sim2sim with elliptic friction cones (impratio 10); the DH116S palms and finger links collide
+  with the object. Lifted: the object is held clear of its support at the end of the plan; dropped: it fell out of the
+  hands.</p>
 
 <footer>
   PartyMimic builds on <a href="https://github.com/fuyichen0725/blinkmimic">BlinkMimic</a>,
@@ -781,11 +1033,21 @@
 (() => {
   const links = [...document.querySelectorAll("nav.toc a[href^='#']")];
   const targets = links.map(a => document.getElementById(a.getAttribute("href").slice(1)));
+  const nav = document.querySelector("nav.toc");
+  const bar = matchMedia("(max-width: 1179px)");
+  let last = -1;
   const spy = () => {
     let k = 0;
     targets.forEach((t, i) => { if (t && t.getBoundingClientRect().top < 140) k = i; });
+    if (bar.matches) while (k > 0 && links[k].classList.contains("sub")) k--;  // the bar shows sections only
     links.forEach((a, i) => a.classList.toggle("on", i === k));
+    if (bar.matches && k !== last) {
+      const a = links[k];
+      nav.scrollTo({left: a.offsetLeft - (nav.clientWidth - a.offsetWidth) / 2, behavior: "smooth"});
+    }
+    last = k;
   };
+  bar.addEventListener("change", () => { last = -1; spy(); });
   addEventListener("scroll", spy, {passive: true});
   spy();
 })();

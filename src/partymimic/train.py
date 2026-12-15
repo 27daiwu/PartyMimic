@@ -28,7 +28,7 @@ parser.add_argument("--iterations", type=int, default=12000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--last_every", type=int, default=0,
                     help="YTHN: also write the full resumable state last.pt every this many iterations (0: only at the end)")
-parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock")
+parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock (full state: last.pt, for --resume)")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--pipeline", action="store_true",
@@ -49,13 +49,42 @@ parser.add_argument("--interface", type=str, default="joint", choices=("joint", 
 parser.add_argument("--obs_err", type=str, default="none", choices=("none", "kp"),
                     help="joint interface: kp = sparse5's wrist / ankle / head error block against the current reference "
                          "frame as a decoder input (newest step only, as sparse5's); computed from the deployed inputs")
-parser.add_argument("--wrist_kernel", type=float, default=0.0,
+parser.add_argument("--wrist_kernel", type=float, default=0.0,  # upstream default 0.5: off here, robust_d_v1 and the local arms reproduce bit for bit
                     help="weight of an extra wrist position kernel in the tracking reward (0 = off)")
 parser.add_argument("--wrist_std_mult", type=float, default=0.5,
                     help="--wrist_kernel: its std as this x the body position std (after --std_scale)")
-parser.add_argument("--wrist_payload", type=float, default=0.0,
+parser.add_argument("--wrist_std", type=float, default=0.0,  # upstream default 0.05: 0 keeps --wrist_std_mult
+                    help="--wrist_kernel: absolute std (m), independent of --std_scale (0 = --wrist_std_mult)")
+parser.add_argument("--wrist_frame", choices=["world", "pelvis"], default="world",  # upstream default pelvis: world keeps the local wrist semantics
+                    help="wrist kernels: world = against the root-re-anchored reference (leg / root errors count; the local default), "
+                         "pelvis = wrist poses in the robot's / reference's own pelvis frame")
+parser.add_argument("--wrist_ori_kernel", type=float, default=0.0,  # upstream default 0.5: upstream's name of --w_wrist_ori (V2.12 c)
+                    help="upstream name of --w_wrist_ori: weight of a wrist orientation kernel in the tracking reward (0 = off); "
+                         "--wrist_ori_std (registered with --w_wrist_ori below) is its std")
+parser.add_argument("--rate_ref", type=float, default=0.0,
+                    help="penalty weight of the leg setpoint change beyond the reference's (RewardCfg.w_rate_ref; 0 = off)")
+parser.add_argument("--foot_stance", type=float, default=0.0,
+                    help="weight of the bounded foot rocking / slip reward in reference stance (RewardCfg.w_foot; 0 = off)")
+parser.add_argument("--contact_floor", action="store_true",
+                    help="contact reward: simulated contact against the clip's foot floor, not the fixed 4.5 cm")
+parser.add_argument("--wrist_payload", type=float, default=0.0,  # upstream default 2.0: off here
                     help="hidden payload randomization: up to this many kg at each wrist, once per env (0 = off)")
 parser.add_argument("--payload_p0", type=float, default=0.25, help="--wrist_payload: share of envs without payload")
+parser.add_argument("--dr_kp", type=str, default="", help="lo,hi: per-joint PD stiffness scale, once per env ('' = off)")
+parser.add_argument("--dr_kd", type=str, default="", help="lo,hi: per-joint PD damping scale (with --dr_kp; '' = as --dr_kp)")
+parser.add_argument("--dr_solref", type=str, default="", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off; upstream default 0.01,0.03)")
+parser.add_argument("--dr_dampratio", type=str, default="", help="lo,hi: its damping ratio (with --dr_solref; upstream default 1,1)")
+parser.add_argument("--dr_armature", type=str, default="", help="lo,hi: per-joint rotor armature scale, once per env ('' = off; upstream default 0.8,1.2)")
+parser.add_argument("--dr_damping", type=str, default="", help="lo,hi: per-joint passive damping scale, once per env ('' = off; upstream default 0.8,1.2)")
+parser.add_argument("--dr_torsion", type=str, default="",  # upstream default auto: off here
+                    help="lo,hi: torsional friction (m) of the feet, once per env ('' = the MJCF's; auto = 0.002,0.02 "
+                         "on RP1, whose MJCF gives the feet 0.2, off on G1, whose foot contacts have no torsion)")
+parser.add_argument("--ground_weld", action="store_true", default=False,  # upstream 0897936 selects the ground this way
+                    help="select the ground geoms as the geoms of the bodies welded to the world, so mjlab's floor "
+                         "('terrain') gets friction_range[0] and the robot's sampled friction decides the contact; "
+                         "off = the local selection, which finds no ground geom and leaves the floor at MuJoCo's 1.0 "
+                         "(every local run so far, and what the existing checkpoints were trained with). Implied by "
+                         "--dr_torsion / --terrain")
 parser.add_argument("--kp_skip", action=ON, default=None,
                     help="sparse5 (default on): reference-action skip on an estimated reference, a = kp2q(goal) / alpha + dec(...), "
                          "kp2q an MLP from the goal to q_ref(f+1) - q0 fit to the motion library before training, frozen")
@@ -66,10 +95,13 @@ parser.add_argument("--kp_aux", type=float, default=None,
                          "predicting the goal frames' joint positions (rad, mean squared error)")
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
-parser.add_argument("--action_noise", type=float, default=0.1)
+parser.add_argument("--action_noise", type=float, default=0.1)  # upstream default 0.0: the local default is kept
+parser.add_argument("--act_lag", type=str, default="0,0",  # upstream default 1,4: off here (it switches the world model's use_prev_action on)
+                    help="min,max command lag in physics substeps (5 ms), drawn per control step and env in training "
+                         "(0,0 = off); without it the policy amplifies the latency of a topic-based deployment stack")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- reward and resets ----
-parser.add_argument("--std_scale", type=float, default=0.6,
+parser.add_argument("--std_scale", type=float, default=0.6,  # upstream default 0.35: the local default is kept (robust_d_v1 / V2.12 reproduce bit for bit)
                     help="training reward only: scale of the body / root position and orientation kernel widths "
                          "(evaluation keeps SuperMimic's reward)")
 parser.add_argument("--w_target_limit", type=float, default=0.0,
@@ -84,7 +116,7 @@ parser.add_argument("--w_target_lead_rate", type=float, default=0.0,
                     help="V2.12 (a): NEGATIVE penalty weight on the lead's first difference per tick mean_j (alpha*(a - a_prev) - qd*dt)^2; 0 = off")
 parser.add_argument("--w_wrist_ori", type=float, default=0.0,
                     help="V2.12 (c): weight of a wrist ORIENTATION kernel exp(-e / --wrist_ori_std^2) on the two wrist links (squared SO(3) log error vs the reference); 0 = off")
-parser.add_argument("--wrist_ori_std", type=float, default=0.3, help="--w_wrist_ori kernel width [rad]")
+parser.add_argument("--wrist_ori_std", type=float, default=0.3, help="--w_wrist_ori / --wrist_ori_kernel kernel width [rad]")
 parser.add_argument("--w_wrist_joint", type=float, default=0.0,
                     help="V2.12 (c): weight of a wrist JOINT-ANGLE kernel exp(-e / --wrist_joint_std^2) on the 6 wrist roll / pitch / yaw joints vs the reference joint positions; 0 = off")
 parser.add_argument("--wrist_joint_std", type=float, default=0.3, help="--w_wrist_joint kernel width [rad]")
@@ -154,16 +186,16 @@ parser.add_argument("--cover_start", type=int, default=0, help="first allocation
 parser.add_argument("--cover_prior", type=int, default=1, choices=(0, 1),
                     help="1 = feasible x angular-speed score of --motion_prior, 0 = feasible only")
 # ---- long-training stability (all off by default)
-parser.add_argument("--v_clip", type=float, default=0.0,
+parser.add_argument("--v_clip", type=float, default=0.0,  # upstream default 10.0: off here, as before the merge
                     help="clip of the critic's value to [-c, c] wherever it is used (bootstrap, GAE targets, critic loss, "
                          "SIL baseline): no gradient beyond the largest return; 0 = off (the largest return is 0.1 / (1 - gamma) = 10)")
-parser.add_argument("--v_clip_raw", action="store_true",
+parser.add_argument("--v_clip_raw", action=ON, default=False,  # upstream default True: off here, as before the merge (--no-v_clip_raw is new)
                     help="with --v_clip, as official SuperMimic: the GAE targets are computed from the unclipped value "
                          "and then clipped, and the critic loss is on the unclipped output, so an output beyond the "
                          "clip is still pulled back (the bootstrap and the other uses stay clipped)")
-parser.add_argument("--wm_guard", type=float, default=0.0,
+parser.add_argument("--wm_guard", type=float, default=0.0,  # upstream default 5.0: off here, as before the merge
                     help="skip a world-model update whose loss exceeds this x its running mean (0 = off)")
-parser.add_argument("--v_guard", type=float, default=0.0,
+parser.add_argument("--v_guard", type=float, default=0.0,  # upstream default 5.0: off here, as before the merge
                     help="skip a critic minibatch step whose loss exceeds this x its running mean (0 = off)")
 parser.add_argument("--ckpt_at", type=str, default="",
                     help="comma-separated iterations with an extra policy checkpoint (evaluation along a long run)")
@@ -235,6 +267,28 @@ parser.add_argument("--lr_decay_by", type=int, default=1400,
 from partymimic.phase_cfg import PhaseCfg  # noqa: E402  (no torch: the flags are registered before the heavy imports)
 
 PhaseCfg.add_arguments(parser)  # V2.8 (T1): --pa_term / --pa_reward / --pa_sample / --pa_all + hyper-parameters (all off by default)
+parser.add_argument("--terrain", action="store_true",
+                    help="static box terrain of the clips (<motion_dir>/terrain.json, partymimic.terrain): placed in the "
+                         "simulator, seen by the world model and critic as a height scan (not by the policy); built by "
+                         "partymimic.terrain_infer when missing, which also moves the clips failing its check out of the library")
+parser.add_argument("--terrain_soft", type=float, default=0.0,
+                    help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
+                         "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
+parser.add_argument("--grip", action="store_true",
+                    help="virtual squeeze-held object between the hands (partymimic.grip): hold flag in the observation, "
+                         "object in xi, slip / drop rewards in the simulator and imagination, load estimator in the policy")
+parser.add_argument("--grip_share", type=float, default=0.4, help="--grip: share of the episodes in which holds start")
+parser.add_argument("--grip_p_on", type=float, default=0.1, help="--grip: hold start probability per step at eligible frames")
+parser.add_argument("--grip_seed", type=float, default=0.3,
+                    help="--grip: share of the resets moved just before a random eligible frame (in hold mode)")
+parser.add_argument("--grip_mass", type=str, default="0.2,6.0", help="--grip: object mass range (kg)")
+parser.add_argument("--grip_mu", type=str, default="0.4,1.0", help="--grip: palm friction range")
+parser.add_argument("--grip_need_mu", type=float, default=0.5,
+                    help="--grip: squeeze targets for a friction of at most this (0: the true one)")
+parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
+                    help="--grip: reward weights of slip speed, slide, drop, over-squeeze, palm gap, short squeeze "
+                         "(grip.GripCfg)")
+parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 args = parser.parse_args()
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
@@ -242,7 +296,7 @@ if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
-assert not args.v_clip_raw or args.v_clip > 0, "--v_clip_raw needs --v_clip"
+assert not args.v_clip_raw or args.v_clip > 0, "--v_clip_raw needs --v_clip"  # (upstream turns it off silently instead)
 
 import torch
 import torch.nn as nn
@@ -262,6 +316,20 @@ from partymimic.objective import actor_objective
 from partymimic.mdp import flatten_state
 from partymimic.robot import get_robot
 from partymimic.sensing import ObsPipeline
+import partymimic.terrain as terrain
+
+terrain.enabled = args.terrain
+terrain.SOFT = args.terrain_soft
+import partymimic.grip as grip
+
+grip.enabled = GRIP = args.grip
+if GRIP:
+    _gw = [float(x) for x in args.grip_w.split(",")]
+    grip.cfg = dataclasses.replace(grip.cfg, share=args.grip_share, p_on=args.grip_p_on, p_seed=args.grip_seed,
+                                   mass=tuple(float(x) for x in args.grip_mass.split(",")),
+                                   mu=tuple(float(x) for x in args.grip_mu.split(",")),
+                                   w_vel=_gw[0], w_slide=_gw[1], w_drop=_gw[2], w_over=_gw[3], w_gap=_gw[4],
+                                   w_need=_gw[5], need_mu=args.grip_need_mu)  # fmt: skip
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -269,6 +337,8 @@ torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
+if args.dr_torsion == "auto":
+    args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
@@ -276,24 +346,51 @@ robot = get_robot(args.robot)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0))
+_rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
+_dr = {}
+if args.dr_kp:
+    _groups = len(robot.robot_cfg().articulation.actuators)  # mjlab actuator groups; gains drawn per joint within each
+    _dr["pd_gain_scale"] = ((tuple(range(_groups)), _rng(args.dr_kp), _rng(args.dr_kd or args.dr_kp)),)
+if args.dr_solref:
+    _dr.update(solref_geoms=".*_collision", solref_timeconst=_rng(args.dr_solref), solref_dampratio=_rng(args.dr_dampratio))
+if args.dr_armature:
+    _dr["armature_range"] = _rng(args.dr_armature)
+if args.dr_damping:
+    _dr["damping_range"] = _rng(args.dr_damping)
+if args.dr_torsion:
+    _dr["torsion_range"] = _rng(args.dr_torsion)
+if _dr:
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
+if args.ground_weld or args.dr_torsion or args.terrain:  # they all write to / read from the ground geoms
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
+if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
+    from partymimic.terrain_infer import build as build_terrain
+
+    print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, phase_dir=args.phase_dir or None)
 PA_CFG = PhaseCfg.from_args(args)
 if PA_CFG.term or PA_CFG.reward:
     assert motion.phase is not None, "--pa_term / --pa_reward need the phase sidecars (<clip>.phase.npz, see --phase_dir / pmpipe.motionproc.sidecar_path): none found in the motion directory"
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
+if args.terrain:
+    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
-                    w_wrist=args.wrist_kernel, wrist_std=_rc.body_pos_std * _s * args.wrist_std_mult,
+                    w_wrist=args.wrist_kernel, wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
+                    wrist_frame=args.wrist_frame,
                     w_target_limit=args.w_target_limit, w_action_rate=args.w_action_rate,
                     w_target_lead=args.w_target_lead, w_target_lead_rate=args.w_target_lead_rate,
-                    w_wrist_ori=args.w_wrist_ori, wrist_ori_std=args.wrist_ori_std, w_wrist_joint=args.w_wrist_joint, wrist_joint_std=args.wrist_joint_std))
-mdp.action_alpha = torch.tensor(robot.action_scale_list(), device=dev)
+                    # --w_wrist_ori (V2.12 c) and upstream's --wrist_ori_kernel are the same weight: one term, either flag
+                    w_wrist_ori=args.w_wrist_ori or args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
+                    w_wrist_joint=args.w_wrist_joint, wrist_joint_std=args.wrist_joint_std,
+                    w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor))  # upstream opt-ins
+mdp.action_alpha = torch.tensor(robot.action_scale_list(), device=dev)  # = mdp.alpha (--w_target_limit / V2.12 and --rate_ref)
 PA = None
 if PA_CFG.any:  # V2.8: static per-frame tables (hold frames of --pa_sample need no labels); attached to the MDP here, to the simulator after it is built
     from partymimic.phase_tables import PhaseAware
@@ -302,6 +399,14 @@ if PA_CFG.any:  # V2.8: static per-frame tables (hold frames of --pa_sample need
     mdp.pa = PA
     print("phase-aware (V2.8):", PA_CFG, "| labels:", json.dumps({k: {x: v.get(x) for x in ("label_version", "source_npz_sha256", "code_head")} for k, v in (motion.phase_meta or {}).items()}),
           f"| windows {PA.n_windows}, hold frames {int(PA.hold.sum())}/{motion.num_frames}", flush=True)
+if GRIP:
+    _wb = [next(n for n in robot.tracked_bodies if "_wrist_" in n and n.startswith(s)) for s in ("left", "right")]
+    GRIP_OFF = grip.capsule_offsets(robot.mjcf_path, _wb).to(dev)
+    GRIP_W = torch.tensor(mdp.wrists, device=dev)  # a device index: a list would be copied to the GPU in the graphs
+    GSL = layout.slices["grip"]
+    grip.prepare(motion, mdp.wrists, GRIP_OFF)
+    print(f"--grip: {int(motion.grip_elig.sum())} of {motion.num_frames} frames can start a hold "
+          f"({int(motion.grip_ok.sum())} in a holding pose)", flush=True)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 # every update and the collection step run as CUDA graphs: the sensing chain must be stateless
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
@@ -313,7 +418,8 @@ widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = True
 rotations.ELEMENTWISE = True
 
-wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
+ACT_LAG = widths(args.act_lag)
+wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or ACT_LAG[1] > 0, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
@@ -353,6 +459,7 @@ def fit_kp2q(dst: networks.FrozenMLP) -> None:
 
 if args.kp_skip:
     fit_kp2q(pi.kp2q)
+    torch.cuda.empty_cache()  # the fit's cached blocks would stay out of reach of MuJoCo-Warp's own allocations
 pi_l = copy.deepcopy(pi).to(ldev) if args.pipeline else pi  # --pipeline: the trained policy; pi acts with its copy
 critic = Critic(CRITIC_IN).to(ldev)
 assert not args.lr_decay_by or args.lr_decay_ret > 0, "--lr_decay_by needs --lr_decay_ret"
@@ -403,8 +510,95 @@ def load_opt_states(ck: dict):
                 g["lr"] = lr0
 
 
+def _widen(sd: dict, new: dict, layer: str, norm: str | None, cols: torch.Tensor) -> dict:
+    """sd with the input weights of Linear ``layer`` (and RunningNorm ``norm``) moved to the columns ``cols`` of the
+    wider shapes of ``new``; the other columns get zero weights and new's (default) normalization."""
+    out = dict(sd)
+    W = sd[layer + ".weight"]
+    Wn = torch.zeros_like(new[layer + ".weight"])
+    Wn[:, cols] = W
+    out[layer + ".weight"] = Wn
+    if norm is not None:
+        for b in ("mean", "var"):
+            x = new[f"{norm}.{b}"].clone()
+            x[cols] = sd[f"{norm}.{b}"]
+            out[f"{norm}.{b}"] = x
+    return out
+
+
+def grip_surgery(ck: dict) -> dict:
+    """--init --grip from a run without --grip: the hold flag in the policy's observations, the load estimator's
+    output in its decoder input (both zero weights at first, a fresh estimator), the grip slice in the world model's and
+    the critic's sim-context input (zero weights). The frozen normalizations keep their statistics; the new
+    observation / context entries are left unnormalized (mean 0, var 1)."""
+    ck = dict(ck)
+    pnew = pi.state_dict()
+    D1 = mdp.obs_dim
+    E = pi.obs_err
+    hd, ed = grip.hold_dim(), grip.EST_DIM
+    b1 = D1 - E
+    b0 = b1 - hd
+    oc = torch.cat((torch.arange(b0), torch.arange(b0 + hd, D1))).to(dev)  # old obs entries in the new obs
+    z = pnew["dec.0.weight"].shape[1] - b1 * Hh - E - ed
+    h = torch.arange(Hh).unsqueeze(1) * b1 + torch.arange(b0)
+    dc = torch.cat((torch.arange(z), z + h.flatten(), z + b1 * Hh + torch.arange(E))).to(dev)
+    for key in ("pi", "pi_live"):
+        sd = ck.get(key)
+        if sd is None:
+            continue
+        sd = _widen(sd, pnew, "dec.0", None, dc)
+        for b in ("mean", "var"):
+            x = pnew[f"obs_norm.{b}"].clone()
+            x[oc] = sd[f"obs_norm.{b}"]
+            sd[f"obs_norm.{b}"] = x
+        sd.update({k: v for k, v in pnew.items() if k.startswith("est.")})
+        ck[key] = sd
+    if ck.get("pi_avg") is not None:  # the EMA restarts from the widened average
+        ck["pi_avg"] = None
+    g0 = GSL.start
+    wn = wm.state_dict()
+    p = inv_dim(J) + J * (2 if wm.use_prev_action else 1) + g0
+    wc = torch.cat((torch.arange(p), torch.arange(p + grip.DIM, wm.in_dim))).to(dev)
+    ck["wm"] = _widen(ck["wm"], wn, "net.0", "in_norm", wc)
+    cn = critic.state_dict()
+    p = inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6 + g0
+    cc = torch.cat((torch.arange(p), torch.arange(p + grip.DIM, CRITIC_IN))).to(dev)
+    ck["critic"] = _widen(ck["critic"], cn, "net.0", "norm", cc)
+    print(f"--init --grip: widened the policy (obs {D1 - hd} -> {D1}, decoder input +{Hh * hd} hold, +{ed} estimate), "
+          f"world model and critic (+{grip.DIM} grip context at {g0} of xi)", flush=True)
+    return ck
+
+
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
+DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
+
+
+_DR_ARG = {"solref": "dr_solref", "kp": "dr_kp", "kd": "dr_kp", "armature": "dr_armature", "damping": "dr_damping",
+           "torsion": "dr_torsion"}
+
+
+def dr_surgery(ck: dict) -> dict:
+    """--init --dr_* from a run without some of them (checkpoints before the static DR defaults, or before
+    --dr_torsion): their xi slices in the world model's and the critic's input, zero weights at first; the policy does
+    not see xi."""
+    new = [n for n in DR_SLICES if n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n])]
+    if not new:
+        return ck
+    fresh = torch.zeros(layout.dim, dtype=torch.bool)
+    for n in new:
+        fresh[layout.slices[n]] = True
+    keep = lambda p, dim: torch.cat((torch.arange(p), p + torch.nonzero(~fresh).flatten(),  # noqa: E731
+                                     torch.arange(p + layout.dim, dim))).to(dev)
+    ck = dict(ck)
+    ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm",
+                      keep(inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim))
+    ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm",
+                          keep(inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN))
+    print(f"--init --dr: widened the world model and critic (+{int(fresh.sum())} sim context {new})", flush=True)
+    return ck
+
+
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
@@ -433,6 +627,13 @@ elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
+    _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
+    _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
+    assert not (_grip_new and _dr_new), (
+        "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
+    if _grip_new:
+        ck = grip_surgery(ck)
+    ck = dr_surgery(ck)
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     except RuntimeError as e:
@@ -465,7 +666,9 @@ def _wm_rollout(s, a, a_prev, xi):
 _FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 FEET = [robot.tracked_bodies.index(b) for b in _FEET] if all(b in robot.tracked_bodies for b in _FEET) else []
 mdp.feet = FEET
+mdp.legs = [j for j, n in enumerate(robot.joint_names) if any(k in n for k in ("_hip_", "_knee_", "_ankle_"))]
 assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
+assert args.foot_stance == 0 or FEET, "--foot_stance needs foot bodies (g1)"
 motion.set_ref_contact(FEET)
 mdp.ccfg = ContactCfg(source=args.contact_source, feat=args.contact_feat, sole_h=args.contact_sole_h, conf_weight=args.contact_conf_weight, w_consist=args.cr_consist,
                       w_slip=args.cr_slip, slip_std=args.cr_slip_std, w_smooth=args.cr_smooth, w_foot_xy=args.cr_foot_xy, w_root_l1=args.cr_root_l1, zmp_relax=args.cr_zmp_relax, zmp_lo=args.cr_zmp_lo, zmp_hi=args.cr_zmp_hi)
@@ -559,10 +762,12 @@ def real_returns(s, xi_n):
     training reward recomputed on the recorded states: the simulator stores it without the contact term), bootstrapped
     with the critic if the episode did not end; (B,) returns, (B,) 1 where the whole window is recorded, (B, J) the
     recorded action at the start."""
-    w, ok = buffer.forward_from(s["age"], s["env"], HZ, ("s1", "a", "a_prev", "f", "done"))
+    w, ok = buffer.forward_from(s["age"], s["env"], HZ, ("s1", "a", "a_prev", "f", "done") + (("r_grip",) if GRIP else ()))
     B = ok.shape[0]
     S1 = unflatten_state(w["s1"].flatten(0, 1))
     r, _ = reward_term(S1, (w["f"] + 1).flatten(), w["a"].flatten(0, 1), w["a_prev"].flatten(0, 1))
+    if GRIP:
+        r = r + w["r_grip"].flatten()
     alive = torch.cumprod(1 - w["done"].float(), 0)
     c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
     disc = args.gamma ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
@@ -580,11 +785,44 @@ def _critic_input(S, f, xi_n, g):
     return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
 
 
+# --grip: training share of the starts with a hold, imagined grip reward (/ 0.1), estimator RMS (F / 50, N / 50,
+# slip m/s), mean |friction| (N) of the holds
+GRIP_DIAG = torch.zeros(6, device=ldev)
+
+
+def _grip_hands(S):
+    bp, bR, bv, bw = kin.forward(*S)
+    return grip.hand_points(bp, bR, bv, bw, GRIP_W, GRIP_OFF)
+
+
+def grip_start(S, xi):
+    """The object state of the recorded start (its grip slots), the hands' points, height and vertical speed."""
+    c, cv = _grip_hands(S)
+    zh, vzh = c[..., 2].mean(-1), cv[..., 2].mean(-1)
+    return grip.from_xi(xi[..., GSL], zh, vzh), c, zh, vzh
+
+
+def grip_xi(xi, st, zh, vzh):
+    """xi with the grip slots of the imagined object (detached: no gradient loop hands -> N, F -> world model)."""
+    gx = grip.xi_slots(st, st["N"], st["F"], zh, vzh).detach()
+    return torch.cat((xi[..., : GSL.start], gx, xi[..., GSL.stop :]), -1)
+
+
+def grip_imag(st, c0, S1):
+    """One imagined control step of the object to the hands of S1, and its reward. The object state enters detached:
+    BPTT through its stiff recurrence (k up to 5000 N/m over a 2 mm softplus) explodes the imagined state gradients;
+    the reward keeps its one-step gradient through the hands, long-term effects (a drop) come through the critic."""
+    c1 = _grip_hands(S1)[0]
+    st1, zh, vzh = grip.imag_step({k: v.detach() for k, v in st.items()}, c0, c1)
+    return st1, c1, zh, vzh, grip.reward(st1, st1["N"], zh, vzh, grip.sep(c1))
+
+
 wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 reward_term = torch.compile(_reward_term)
-critic_input_c = torch.compile(_critic_input)
+# --grip (detached grip context): eager, inductor (torch 2.9) fails on its recompiled variants
+critic_input_c = _critic_input if GRIP else torch.compile(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
 gae_targets_c = torch.compile(_gae_targets)
 critic_loss_c = torch.compile(_critic_loss)
@@ -828,9 +1066,18 @@ def policy_step():
     g0, g = G_all[0], G_all[HZ]
     S0 = S
     Ss, As, Aps, Fs = [], [], [], []
+    if GRIP:  # the object follows the imagined hands; its state enters the world model's (and critic's) context
+        gst, gc, gzh, gvz = grip_start(S, xi)
+        XNs, RG = [], []
     for t in range(HZ):
         Aps.append(a_prev)
+        if GRIP:
+            xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
+            XNs.append(xi_n)
         S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+        if GRIP:
+            gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
+            RG.append(rg)
         Ss.append(S), As.append(a_prev), Fs.append(f)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
@@ -838,16 +1085,27 @@ def policy_step():
     A_flat, Ap_flat = flat(As), flat(Aps)
     r, d = reward_term(S_all, f_all, A_flat, Ap_flat)
     r, d = r.view(HZ, B), d.view(HZ, B)
+    if GRIP:
+        r_g = torch.stack(RG)
+        r = r + r_g
+        GRIP_DIAG[1].copy_(r_g.detach().sum(0).mean() / HZ / 0.1)
+        xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
+        XNs.append(xi_n)
     v_boot = V(critic_input_c(S, f, xi_n, g))
+    if GRIP:
+        xi_n = torch.stack(XNs)  # (H + 1, B, D) for the critic fit; the start context for --sil
+        xi_n0 = XNs[0]
+    else:
+        xi_n0 = xi_n
     # survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=True)
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
     loss = -J.mean()
     if args.sil > 0:
-        G_rec, rec_ok, a_rec = real_returns(s, xi_n)
+        G_rec, rec_ok, a_rec = real_returns(s, xi_n0)
         with torch.no_grad():
-            A = (G_rec - V(critic_input_c(S0, s["f"], xi_n, g0))) * rec_ok
+            A = (G_rec - V(critic_input_c(S0, s["f"], xi_n0, g0))) * rec_ok
             SIL_DIAG[0].copy_((A > 0).float().sum() / rec_ok.sum().clamp(min=1))
             wgt = torch.clamp(A / (A.abs().mean() + 1e-6), 0, args.sil_wmax)
         l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
@@ -858,6 +1116,14 @@ def policy_step():
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
+    if GRIP:  # the load estimator: regression on the recorded object state (the step into the start state)
+        y = grip.est_targets(s["xi"][:, GSL])
+        e2 = ((pi.estimate(o_hist0) - y) ** 2).mean(0)
+        loss = loss + args.grip_est * e2.mean()
+        on = s["xi"][:, grip.XI_ON]
+        GRIP_DIAG[0].copy_(on.mean())
+        GRIP_DIAG[2:5].copy_(e2.detach().sqrt())
+        GRIP_DIAG[5].copy_((on * y[:, 0].abs()).sum() / on.sum().clamp(min=1) * 50)
     if GC_ON:
         for St in Ss[:-1]:
             for x in St:
@@ -891,7 +1157,7 @@ def critic_fit():
         S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss])), 0).flatten(0, 1) for i in range(6))
         f_c = torch.cat((CS["f0"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
         g_c = G_all.flatten(0, 1)
-        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+        xi_c = xi_n.flatten(0, 1) if xi_n.dim() == 3 else xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
         X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
     critic.norm.update(X)
     with torch.no_grad():
@@ -952,6 +1218,7 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   div_k=args.div_k, div_tau=args.div_tau)
 env.pa = PA  # V2.8 --pa_sample (the MDP got its tables above)
 env.v19_soft_sat = V19.make_soft_sat(V19CFG, robot.joint_names, kin.q_lo, kin.q_hi)
+env.set_act_lag(*ACT_LAG)  # upstream --act_lag (0,0 = off by default)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
 PROF_T = {"collect": 0.0, "wm": 0.0, "pi": 0.0, "n": 0}
@@ -1018,6 +1285,14 @@ def _collect_core():
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
     env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
+    if GRIP:  # holds on, dropped among them, mean squeeze (N) and grip reward (/ 0.1) of the holds
+        gs = env.grip.st
+        on = gs["on"]
+        n_on = on.sum().clamp(min=1)
+        held = on * (1 - gs["drop"])
+        core["grip"] = torch.stack((on.mean(), (on * gs["drop"]).sum() / n_on, (on * gs["N"]).sum() / n_on,
+                                    (on * out["r_grip"]).sum() / n_on / 0.1, (held * (gs["N"] > 2).float()).sum() / n_on,
+                                    (held * (1 - gs["sup"])).sum() / n_on))  # fmt: skip
     if ALLOC is not None:
         ALLOC.observe(out["f"], out["r"], out["term"])
     out = env.step_tail_masked(out)  # writes f, ep_step, a_prev in place
@@ -1080,6 +1355,8 @@ def collect(n_steps: int, stats: dict):
         core = collect_graphed_step()
         sim_steps += args.num_envs
         stats["r"].append(core["r_mean"].clone())
+        if GRIP:
+            stats.setdefault("grip", []).append(core["grip"].clone())
         # every step appends; steps without an ended episode carry NaN means (skipped in the log)
         for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
             stats[k_s].append(core[k_c].clone())
@@ -1422,7 +1699,11 @@ for it in range(start_it, args.iterations):
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG) if AL_DIAG is not None else "")
               + (f" | v_sat {float(V_SAT):.3f}" if args.v_clip > 0 else "")
-              + (f" | skipped wm {int(WM_SKIP)} v {int(V_SKIP)}" if args.wm_guard > 0 or args.v_guard > 0 else ""), flush=True)  # fmt: skip
+              + (f" | skipped wm {int(WM_SKIP)} v {int(V_SKIP)}" if args.wm_guard > 0 or args.v_guard > 0 else "")
+              + (" | grip on {:.3f} drop {:.3f} N {:.1f} r {:.3f} contact {:.3f} lifted {:.3f}".format(
+                  *torch.stack(stats["grip"]).mean(0).tolist())
+                 + " | imag on {:.3f} r {:.3f} est F {:.3f} N {:.3f} v {:.3f} |F| {:.1f}".format(*GRIP_DIAG.tolist())
+                 if GRIP and stats.get("grip") else ""), flush=True)  # fmt: skip
         WM_SKIP.zero_(), V_SKIP.zero_()
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
@@ -1432,7 +1713,7 @@ for it in range(start_it, args.iterations):
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time
-    if not final_ck and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
+    if not final_ck and not timed and ((it + 1) % args.ckpt_every == 0 or it + 1 in CKPT_AT):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),

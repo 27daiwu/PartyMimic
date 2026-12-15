@@ -20,6 +20,8 @@ from mjlab.envs.mdp import dr
 from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
+from . import grip, terrain
+
 if TYPE_CHECKING:
     from .robot import RobotSpec
 
@@ -31,6 +33,13 @@ class DomainRandCfg:
     friction_geoms: str | None = None
     """Regex of the robot geoms that get it (None: every robot geom). Robot geoms win over the
     ground either by MuJoCo's max-of-pair rule (ground at the bottom of the range) or by priority."""
+    ground_weld: bool = False
+    """How the ground geoms are selected. False (local, default): ``geom_bodyid == 0``, which selects nothing in
+    mjlab, whose floor is the static body "terrain" - the ground then keeps MuJoCo's friction 1.0 and, by the
+    max-of-pair rule, masks the whole sampled range below it (every local run so far). True (upstream 0897936):
+    the geoms of the bodies welded to the world, which includes that floor: the ground gets
+    ``friction_range[0]`` and the robot's sampled friction decides the contact. Opt-in, because it changes the
+    contact dynamics of every existing run; --dr_torsion / --terrain turn it on (they need the ground)."""
     joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
     """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q + bias and
     the PD target moves by -bias, as on a robot whose encoder zero is off."""
@@ -50,6 +59,14 @@ class DomainRandCfg:
     armature_range: tuple[float, float] | None = None
     damping_range: tuple[float, float] | None = None
     """Per-joint scale of the rotor armature / passive joint damping, per episode."""
+    torsion_range: tuple[float, float] | None = None
+    torsion_geoms: str = ".*_foot_.*_collision"
+    torsion_eval: float = 0.01
+    """Torsional friction (m) of ``torsion_geoms``, once per env (evaluation: torsion_eval); the ground's is set to the
+    bottom of the range, since MuJoCo takes the max of a pair. None: the MJCF's (RP1: 0.2, which holds a foot's yaw)."""
+    static: bool = False
+    """Draw solref, PD gains, armature and damping once per env (startup) instead of per episode: the collection
+    graph's masked reset supports no per-episode terms."""
     push_interval_s: tuple[float, float] | None = None
     push_velocity: tuple[float, ...] = (0.0,) * 6
     """Root velocity kick (x, y, z, roll, pitch, yaw half-ranges) every push_interval_s."""
@@ -153,12 +170,19 @@ class XiLayout:
             add("armature", [sum(c.armature_range) / 2] * J, [(c.armature_range[1] - c.armature_range[0]) / 2] * J)
         if c.damping_range is not None:
             add("damping", [sum(c.damping_range) / 2] * J, [(c.damping_range[1] - c.damping_range[0]) / 2] * J)
+        if c.torsion_range is not None:
+            add("torsion", [sum(c.torsion_range) / 2], [max((c.torsion_range[1] - c.torsion_range[0]) / 2, 1e-6)])
         if s.imu is not None:
             add("imu_tilt", [0.0, 0.0], [max(s.imu.tilt, 1e-6)] * 2)
             add("gyro_bias", [0.0] * 3, [max(s.imu.gyro_bias, 1e-6)] * 3)
         if s.joint_vel_filter is not None:
             lo, hi = s.joint_vel_filter.tau_scale_range
             add("qd_tau_scale", [(lo + hi) / 2], [max((hi - lo) / 2, 1e-6)])
+        if grip.enabled:  # the held object (grip.FIELDS), written by the simulator / imagination every step
+            add("grip", list(grip.CENTER), list(grip.SCALE))
+            grip.XI_ON = self.slices["grip"].start
+        if terrain.enabled:  # raw boxes, last (terrain.with_scan replaces them by the height scan)
+            add("terrain", [0.0] * terrain.XI_DIM, [1.0] * terrain.XI_DIM)
         self.dim = len(centers)
         self.center = torch.tensor(centers, device=device)
         self.scale = torch.tensor(scales, device=device)
@@ -188,10 +212,22 @@ class DomainRandomizer:
         geom_names = ent.geom_names
         self.friction_geoms = (ent.indexing.geom_ids if c.friction_geoms is None else
                                ent.indexing.geom_ids[[i for i, n in enumerate(geom_names) if re.fullmatch(c.friction_geoms, n)]])  # fmt: skip
-        self.ground_geoms = torch.nonzero(torch.as_tensor(sim.mj_model.geom_bodyid == 0, device=dev)).flatten()
+        mj = sim.mj_model  # ground: geoms of the world body (local) or of the bodies welded to it (upstream, --ground_weld)
+        _ground = mj.body_weldid[mj.geom_bodyid] == 0 if c.ground_weld else mj.geom_bodyid == 0
+        self.ground_geoms = torch.nonzero(torch.as_tensor(_ground, device=dev)).flatten()
         if c.solref_geoms is not None:
-            self.solref_geoms = ent.indexing.geom_ids[[i for i, n in enumerate(geom_names) if re.fullmatch(c.solref_geoms, n)]]
+            sel = [i for i, n in enumerate(geom_names) if re.fullmatch(c.solref_geoms, n)]
+            if not sel:  # unnamed collision geoms (g1: the URDF-converted MJCF): every colliding geom of the robot
+                g = ent.indexing.geom_ids.cpu().numpy()
+                sel = [i for i, j in enumerate(g) if mj.geom_contype[j] or mj.geom_conaffinity[j]]
+                print(f"solref DR: no robot geom matches {c.solref_geoms!r}; using its {len(sel)} colliding geoms", flush=True)
+            self.solref_geoms = ent.indexing.geom_ids[sel]
+        if c.torsion_range is not None:
+            sel = [i for i, n in enumerate(geom_names) if re.fullmatch(c.torsion_geoms, n)]
+            assert sel, f"torsion DR: no robot geom matches {c.torsion_geoms!r}"
+            self.torsion_geoms = ent.indexing.geom_ids[sel]
         self.dof_ids = ent.indexing.joint_v_adr
+        assert list(ent.joint_names) == list(robot.joint_names), "xi's per-joint slices index the entity's joints"
 
         # mjlab dr terms used per episode, with their resolved entity configs
         self._terms: list[tuple] = []
@@ -247,6 +283,13 @@ class DomainRandomizer:
         # ground (world body): lowest friction of the range, since MuJoCo takes the max of a pair
         sim.model.geom_friction[:, self.ground_geoms, 0] = c.friction_range[0] if not self.eval_mode else 1.0
         sim.model.geom_friction[:, self.friction_geoms, 0] = xi[:, self.layout.slices["friction"]]
+        if c.torsion_range is not None:
+            lo, hi = c.torsion_range
+            tor = (torch.full((N, 1), c.torsion_eval, device=dev) if self.eval_mode else
+                   torch.empty(N, 1, device=dev).uniform_(lo, hi))
+            xi[:, self.layout.slices["torsion"]] = tor
+            sim.model.geom_friction[:, self.ground_geoms, 1] = min(lo, c.torsion_eval)
+            sim.model.geom_friction[:, self.torsion_geoms, 1] = tor
         if c.com_mass_range is None and not self.eval_mode:
             com = torch.stack([torch.empty(N, device=dev).uniform_(lo, hi) for lo, hi in self.spec.com_range], -1)
             xi[:, self.layout.slices["com"]] = com
@@ -307,6 +350,8 @@ class DomainRandomizer:
             base = sim.get_default_field("body_mass")[b] if mass_scale is None else sim.get_default_field("body_mass")[b] * mass_scale
             sim.model.body_mass[:, b] = base + kg
             sim.recompute_constants(RecomputeLevel.set_const)
+        if c.static and not self.eval_mode:
+            self._params(xi, torch.arange(N, device=dev))
 
     # ------------------------------------------------------------------ per episode
     def reset_masked(self, xi: torch.Tensor, mask: torch.Tensor):
@@ -323,6 +368,13 @@ class DomainRandomizer:
         c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
         n, dev = len(env_ids), env.device
         xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
+        if not c.static:
+            self._params(xi, env_ids)
+
+    def _params(self, xi: torch.Tensor, env_ids: torch.Tensor):
+        """solref, the mjlab terms and the sensing terms of env_ids, read back into xi."""
+        c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
+        n, dev = len(env_ids), env.device
         if c.solref_geoms is not None:
             tc = torch.empty(n, 1, device=dev).uniform_(*c.solref_timeconst)
             dr_ = torch.empty(n, 1, device=dev).uniform_(*c.solref_dampratio)
@@ -344,9 +396,11 @@ class DomainRandomizer:
         if c.pd_gain_scale:
             kp = torch.ones(n, self.J, device=dev)
             kd = torch.ones(n, self.J, device=dev)
-            for act in env.robot.actuators:
-                kp[:, act.target_ids] = act.stiffness[env_ids] / act.default_stiffness[env_ids]
-                kd[:, act.target_ids] = act.damping[env_ids] / act.default_damping[env_ids]
+            gain, bias = sim.get_default_field("actuator_gainprm"), sim.get_default_field("actuator_biasprm")
+            for act in env.robot.actuators:  # position actuators: mjlab's dr.pd_gains scales gainprm[0], biasprm[1, 2]
+                u = act.global_ctrl_ids
+                kp[:, act.target_ids] = sim.model.actuator_gainprm[env_ids[:, None], u, 0] / gain[u, 0]
+                kd[:, act.target_ids] = sim.model.actuator_biasprm[env_ids[:, None], u, 2] / bias[u, 2]
             xi[env_ids, L.slices["kp"]], xi[env_ids, L.slices["kd"]] = kp, kd
         if c.armature_range is not None:
             xi[env_ids, L.slices["armature"]] = sim.model.dof_armature[env_ids[:, None], self.dof_ids] / sim.get_default_field("dof_armature")[self.dof_ids]

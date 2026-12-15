@@ -36,6 +36,11 @@ runs/
 # ---- pretrained checkpoints: not redistributed here, fetched by tools/download_data.sh
 checkpoints/*
 !checkpoints/.gitkeep
+!checkpoints/rp1_dh116s.yaml  # upstream's RP1 + DH116S deployment config (text; its .pt / .onnx are fetched)
+
+# ---- RP1 + DH116S meshes (upstream --robot rp1h --grip): fetched by `tools/download_data.sh rp1h`,
+#      listed with their checksums in assets/rp1_dh116s/SHA256SUMS
+assets/rp1_dh116s/meshes/
 
 # ---- trajectories / media derived from CC BY-NC-ND LAFAN1 motions
 *.mp4

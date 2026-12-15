@@ -50,6 +50,8 @@ from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import RobotSpec, get_robot
+import partymimic.grip as grip
+import partymimic.terrain as terrain
 
 
 def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> RobotSpec:
@@ -85,8 +87,16 @@ if args.dr_from:
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-motion.set_interface(json.load(open(_args_json)).get("interface", "joint") if os.path.exists(_args_json) else "joint",
-                     robot.tracked_bodies)
+_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
+terrain.enabled = bool(_run_args.get("terrain"))
+grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
+if _run_args.get("ground_weld") or _run_args.get("dr_torsion") or terrain.enabled:
+    # the run selected the ground as the bodies welded to the world (the floor "terrain"); evaluation must agree,
+    # otherwise the ground's torsional friction stays at the MJCF's (RP1: 0.2, which holds a foot's yaw)
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
+if terrain.enabled:
+    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 N = C * args.repeats

@@ -91,6 +91,10 @@ def obs_noise(cfg: SensingCfg, J: int, interface: str = "joint", obs_err: str = 
         torch.zeros(J),
         torch.full((6,), cfg.noise_ref_ori),
     ]
+    from . import grip
+
+    if grip.hold_dim():  # the hold flag: a command, no noise
+        parts.append(torch.zeros(1))
     if interface == "sparse5" or obs_err == "kp":  # mdp.MDP.kp_err: 4 positions, 4 + 1 orientations
         parts += [torch.full((12,), cfg.noise_kp_pos), torch.full((15,), cfg.noise_kp_ori)]
     return torch.cat(parts)

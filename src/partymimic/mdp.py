@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
+from . import grip, terrain
 from .contact import ContactCfg
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, SPARSE5_ERR, MotionLib
@@ -28,14 +29,14 @@ def obs_err_dim(interface: str = "joint", obs_err: str = "none") -> int:
 
 
 def obs_dim(J: int, interface: str = "joint", obs_err: str = "none") -> int:
-    return J + J + 3 + 3 + J + 6 + obs_err_dim(interface, obs_err)
+    return J + J + 3 + 3 + J + 6 + grip.hold_dim() + obs_err_dim(interface, obs_err)
 
 
 def obs_scale(J: int, interface: str = "joint", obs_err: str = "none") -> torch.Tensor:
     # normalization of the obs before the policy (qd and angular velocity are large)
     return torch.cat(
         (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(J), torch.ones(6),
-         torch.ones(obs_err_dim(interface, obs_err)))  # fmt: skip
+         torch.ones(grip.hold_dim()), torch.ones(obs_err_dim(interface, obs_err)))  # fmt: skip
     )
 
 
@@ -73,14 +74,29 @@ class RewardCfg:
     """V2.12 (a): penalty (NEGATIVE, x dt) w * mean_j (d lead)^2 on the lead's first difference over one control tick,
     d lead = action_alpha * (a - a_prev) - qd * CONTROL_DT (q_t - q_{t-1} ~ qd_t * dt: the trainer's reward call has no q_{t-1});
     i.e. the action-rate term minus the joint's own motion, so a target jump the joint follows is free, a jump it cannot follow is not."""
+    wrist_frame: str = "world"
+    """--wrist_frame pelvis: the wrist kernels compare wrist poses in the robot's / reference's own pelvis frame, so leg
+    and root errors do not count (world: positions against the root-re-anchored reference, as the body kernels)."""
     w_wrist_ori: float = 0.0
-    """V2.12 (c): kernel w * exp(-e / wrist_ori_std^2) (x dt) on the two wrist links (tracked bodies with '_wrist_' in the name), e = mean squared
-    SO(3) log error |log(R_ref^T R_sim)|^2 of their orientation vs the re-anchored reference body orientation."""
+    """V2.12 (c) / --wrist_ori_kernel (upstream alias): kernel w * exp(-e / wrist_ori_std^2) (x dt) on the two wrist links (tracked bodies
+    with '_wrist_' in the name), e = mean squared SO(3) log error |log(R_ref^T R_sim)|^2 of their orientation vs the re-anchored
+    reference body orientation, expressed in --wrist_frame."""
     wrist_ori_std: float = 0.3
     w_wrist_joint: float = 0.0
     """V2.12 (c): kernel w * exp(-e / wrist_joint_std^2) (x dt) on the 6 wrist joint angles (roll / pitch / yaw of each arm: the joints driving the
     bodies named *wrist*), e = mean squared error vs the reference joint positions motion.q[f]."""
     wrist_joint_std: float = 0.3
+    w_rate_ref: float = 0.0
+    """--rate_ref: weight (<= 0) of the leg joints' setpoint change beyond the reference's, sum over legs of
+    (alpha (a - a_prev) - qd_ref dt)^2 (rad^2): fast motion the reference asks for is not penalized."""
+    w_foot: float = 0.0
+    foot_w_std: float = 1.5
+    foot_v_std: float = 0.3
+    """--foot_stance: bounded reward w_foot c_ref exp(-|w_f - w_ref|^2 / foot_w_std^2 - |v_f - v_ref|^2 / foot_v_std^2)
+    per foot while the reference foot is down: rocking and slipping against the reference foot's own motion."""
+    contact_floor: bool = False
+    """--contact_floor: the contact reward's simulated contact indicator against the clip's own foot floor (as the
+    reference's), not the fixed CONTACT_Z (the RP1 standing ankle origin sits at 4.2-4.7 cm, LAFAN1 at 6-7 cm)."""
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -130,21 +146,37 @@ class MDP:
         self.obs_err = motion.obs_err
         self.obs_dim, self.xi_dim = obs_dim(J, self.interface, self.obs_err), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
+        if terrain.enabled:
+            self.critic_extra += terrain.SCAN_DIM - terrain.XI_DIM
         self.obs_noise = obs_noise(sensing, J, self.interface, self.obs_err).to(dev)
         self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
         self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
         assert cfg.w_wrist == 0 or len(self.wrists) == 2, self.wrists
         assert cfg.w_wrist_ori == 0 or len(self.wrists) == 2, self.wrists
+        assert cfg.wrist_frame in ("world", "pelvis"), cfg.wrist_frame
         self.wrist_j = sorted({kin.joint_idx[i] for i in range(kin.num_bodies) if "wrist" in kin.body_names[i]})  # V2.12 (c): joints driving the *wrist* bodies
         assert cfg.w_wrist_joint == 0 or len(self.wrist_j) == 6, self.wrist_j
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
-        self.action_alpha: torch.Tensor | None = None  # action scale per joint (rad); set by the trainer for --w_target_limit
+        # action scale per joint (rad; action units -> rad), set by the trainer: --w_target_limit / V2.12 read it as
+        # self.action_alpha, --rate_ref as self.alpha (one tensor, two names: see the property below)
+        self.alpha: torch.Tensor | None = None
+        self.legs: list[int] = []  # --rate_ref: the leg joints, set by the trainer
         self.ccfg = ContactCfg()  # V1.7 (C2) contact-aware options; the default is the V1.6 reward bit for bit
         self.sole_loc: torch.Tensor | None = None  # (2, 14, 3) sole sample points in the ankle frame (set with the labels)
         self.sole_r = 0.01
         self.v19 = None  # V1.9 (B2) opt-in training-side constraint terms (partymimic.v19.V19Terms); None = the V1.8 reward bit for bit
         self.pa = None  # V2.8 (T1) opt-in phase-aware tables (partymimic.phase_tables.PhaseAware, flags in phase_cfg); None = the V2.7 reward / termination bit for bit
+
+    @property
+    def action_alpha(self) -> torch.Tensor | None:
+        """V1.7 / V2.12 name of the per-joint action scale (``self.alpha``): one tensor, kept under both names so the local
+        reward terms and upstream's --rate_ref term read the same value."""
+        return self.alpha
+
+    @action_alpha.setter
+    def action_alpha(self, v: torch.Tensor | None) -> None:
+        self.alpha = v
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -155,6 +187,8 @@ class MDP:
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
         o = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
+        if grip.hold_dim():  # the hold flag (the interface's grasp command)
+            o += (xi[..., grip.XI_ON : grip.XI_ON + 1],)
         if self.interface == "sparse5" or self.obs_err == "kp":
             o += (self.kp_err(R, q - dq0, f),)
         return torch.cat(o, -1)
@@ -188,12 +222,13 @@ class MDP:
         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
         dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
-        ref_bR = mm3(dR.unsqueeze(-3), m.body_R[f])
+        mbp, mbR, mbv, mbw = m.bodies(f)
+        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), mbp - rp.unsqueeze(-2))
+        ref_bR = mm3(dR.unsqueeze(-3), mbR)
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
-        e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
-        e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
+        e_lv = ((mbv - bv) ** 2).sum(-1).mean(-1)
+        e_av = ((mbw - bw) ** 2).sum(-1).mean(-1)
         e_rp = ((rp - p) ** 2).sum(-1)
         e_ro = rot_angle_sq(rR, R)
         cc = self.ccfg
@@ -214,8 +249,15 @@ class MDP:
             )
 
         r_track = track(c)
-        if c.w_wrist > 0:
-            e_wr = ((ref_bp - bp)[..., self.wrists, :] ** 2).sum(-1).mean(-1)
+        if c.w_wrist > 0:  # --wrist_kernel (off by default): position kernel on the wrists; the orientation kernel is the V2.12 term below
+            W = self.wrists
+            if c.wrist_frame == "pelvis":
+                Rt, rRt = R.transpose(-1, -2).unsqueeze(-3), rR.transpose(-1, -2).unsqueeze(-3)
+                wp = mv3(Rt, bp[..., W, :] - p.unsqueeze(-2))
+                wp_ref = mv3(rRt, mbp[..., W, :] - rp.unsqueeze(-2))
+            else:
+                wp, wp_ref = bp[..., W, :], ref_bp[..., W, :]
+            e_wr = ((wp_ref - wp) ** 2).sum(-1).mean(-1)
             r_track = r_track + c.w_wrist * torch.exp(-e_wr / c.wrist_std**2)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
@@ -227,6 +269,10 @@ class MDP:
             r_lim_fl = (torch.relu(q - pa.soft_hi_fl) + torch.relu(pa.soft_lo_fl - q)).sum(-1)  # flight window: wider soft joint limits
             r_lim = torch.where(pa.flight[f], r_lim_fl, r_lim)
             r = (r_track + c.w_action_rate * pa.rate_scale[f] * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        if c.w_rate_ref != 0:  # --rate_ref (off by default): the leg setpoints' change beyond the reference's own joint motion
+            L = self.legs
+            e_rate = (self.alpha[L] * (a - a_prev)[..., L] - m.qd[f][..., L] * CONTROL_DT) ** 2
+            r = r + c.w_rate_ref * e_rate.sum(-1) * CONTROL_DT
         if c.w_target_limit != 0.0:
             tgt = self.default_q + self.action_alpha * a
             r_tl = (torch.relu(tgt - (self.kin.q_hi - c.target_margin)) + torch.relu((self.kin.q_lo + c.target_margin) - tgt)).sum(-1)
@@ -244,16 +290,29 @@ class MDP:
                 x12["target_lead_rate"] = e_dlead
         if c.w_wrist_ori > 0 or c.w_wrist_joint > 0:  # (c) wrist kernels: the body-position kernel barely sees wrist roll / yaw
             if c.w_wrist_ori > 0:
-                e_wo = rot_angle_sq(ref_bR[..., self.wrists, :, :], bR[..., self.wrists, :, :]).mean(-1)  # squared SO(3) log error of the two wrist links
+                if c.wrist_frame == "pelvis":  # upstream --wrist_frame: the wrist orientation in each side's own pelvis frame
+                    Rt, rRt = R.transpose(-1, -2).unsqueeze(-3), rR.transpose(-1, -2).unsqueeze(-3)
+                    wR, wR_ref = mm3(Rt, bR[..., self.wrists, :, :]), mm3(rRt, mbR[..., self.wrists, :, :])
+                else:
+                    wR, wR_ref = bR[..., self.wrists, :, :], ref_bR[..., self.wrists, :, :]
+                e_wo = rot_angle_sq(wR_ref, wR).mean(-1)  # squared SO(3) log error of the two wrist links
                 r = r + c.w_wrist_ori * torch.exp(-e_wo / c.wrist_ori_std**2) * CONTROL_DT
                 x12["e_wrist_ori"] = e_wo
             if c.w_wrist_joint > 0:
                 e_wj = ((m.q[f][..., self.wrist_j] - q[..., self.wrist_j]) ** 2).mean(-1)  # 6 wrist roll / pitch / yaw angles vs the reference
                 r = r + c.w_wrist_joint * torch.exp(-e_wj / c.wrist_joint_std**2) * CONTROL_DT
                 x12["e_wrist_joint"] = e_wj
+        rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
+        if c.w_foot > 0:  # --foot_stance (off by default): the stance foot's own motion against the reference foot's
+            c_foot = rc[f] if rc is not None else (m.body_p[f][..., self.feet, 2] < CONTACT_Z).float()
+            e_w = ((bw - mbw)[..., self.feet, :] ** 2).sum(-1) / c.foot_w_std**2
+            e_v = ((bv - mbv)[..., self.feet, :] ** 2).sum(-1) / c.foot_v_std**2
+            r = r + c.w_foot * (c_foot * torch.exp(-e_w - e_v)).mean(-1) * CONTROL_DT
         if w_contact > 0:
             fz, rz = bp[..., self.feet, 2], m.body_p[f][..., self.feet, 2]
-            rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
+            if terrain.enabled:  # foot height above the terrain under it
+                fz = fz - terrain.top(m.terrain_boxes[m.clip_id[f]], bp[..., self.feet, 0], bp[..., self.feet, 1])
+            z_on = m.ref_floor[f] + m.ref_margin if c.contact_floor else CONTACT_Z  # --contact_floor (off by default)
             if cc.source == "refine":  # V1.7: contact_refine stance / swing (soft on uncertain frames)
                 c_ref = m.ref_contact_refine[f]
             else:
@@ -268,7 +327,7 @@ class MDP:
             if cc.feat == "sole" or pa_c:  # tilt-invariant: lowest sole point (the ankle-origin height is ~35 mm + heel/toe geometry)
                 c_sim = torch.sigmoid((cc.sole_h - hs) / cc.sole_tau)
             else:
-                c_sim = torch.sigmoid((CONTACT_Z - fz) / 0.005)
+                c_sim = torch.sigmoid((z_on - fz) / 0.005)
             r_contact = (1 - (c_sim - c_ref) ** 2) + c_ref * torch.exp(-slip / 0.3**2)
             if cc.conf_weight > 0:  # uncertain / inferred frames count less (soft label)
                 r_contact = r_contact * ((1 - cc.conf_weight) + cc.conf_weight * m.ref_conf[f])
@@ -413,4 +472,4 @@ class MDP:
         e_body = mv3(Ht.unsqueeze(-3), ref_bp - bp).flatten(-2)
         e_root = mv3(Ht, rp - p)
         rel = mat_to_6d(mm3(R.transpose(-1, -2), rR))
-        return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, rel, xi), -1)
+        return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, rel, terrain.with_scan(S, xi)), -1)

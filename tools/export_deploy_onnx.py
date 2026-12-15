@@ -15,6 +15,10 @@ the goal (motion.MotionLib.goal) and the keypoint-error block (mdp.MDP.kp_err) f
     root_quat_hist   [H*8]       supermimic.root_quat_history
     ref_kp           [(W+1)*6*7] supermimic.ref_bodies: world position + wxyz quaternion of pelvis, head, left wrist,
                                  right wrist, left ankle, right ankle (motion.sparse5_bodies) at frames f..f+W
+and with --grip (partymimic.grip) the hold command, and a second output with the policy's
+load estimate:
+    hold             [H]         hold flag (1: squeeze-hold the object between the hands) of each history step
+    load_est         [3]         estimated friction / 50 N, squeeze / 50 N, object slip speed (m/s), grip.EST
 Run with PartyMimic's venv and src on PYTHONPATH:
     PYTHONPATH=<partymimic>/src <partymimic>/.venv/bin/python export_deploy_onnx.py <ckpt.pt> <out.onnx>
 """
@@ -28,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import partymimic.grip as grip
 import partymimic.networks as networks
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, obs_dim, obs_err_dim
@@ -134,20 +139,26 @@ class DeploySparse5(nn.Module):
         e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
         return torch.cat(((bp - rp)[1:].flatten(), e_R[1:].flatten(), e_R[0]))
 
-    def obs(self, proprio, root_quat_hist, ref_kp):
+    def obs(self, proprio, root_quat_hist, ref_kp, hold=None):
         qh = root_quat_hist.view(self.H, 8)
         rel = mat_to_6d(mm3(quat_to_mat(qh[:, :4]).transpose(-1, -2), quat_to_mat(qh[:, 4:])))
         e = self.err(proprio, root_quat_hist, ref_kp).expand(self.H, -1)  # the policy reads the newest step's only
-        return torch.cat((proprio.view(self.H, P), rel, e), -1).unsqueeze(0)
+        o = (proprio.view(self.H, P), rel) + ((hold.view(self.H, 1),) if hold is not None else ()) + (e,)
+        return torch.cat(o, -1).unsqueeze(0)
 
-    def forward(self, proprio, root_quat_hist, ref_kp):
-        return self.pi(self.obs(proprio, root_quat_hist, ref_kp), self.goal(ref_kp)).reshape(self.J)
+    def forward(self, proprio, root_quat_hist, ref_kp, hold=None):
+        o = self.obs(proprio, root_quat_hist, ref_kp, hold)
+        a = self.pi(o, self.goal(ref_kp)).reshape(self.J)
+        if not grip.enabled:
+            return a
+        return a, self.pi.estimate(o).reshape(-1)
 
 
 def load(ckpt: str) -> tuple[Policy, dict]:
     global SPEC, P
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     a = ck["args"]
+    grip.enabled = bool(a.get("grip", False))  # the hold flag in the observation (mdp.obs_dim)
     SPEC = get_robot(a.get("robot", "g1"))
     P = 3 * len(SPEC.joint_names) + 6
     if a.get("wm_contact", 0) or a.get("pi_arch", "mlp") != "mlp":
@@ -193,15 +204,30 @@ def export_sparse5(pi: Policy, args: dict, motion: MotionLib, kin: Kinematics, o
             e_ref = mdp.kp_err(Rr[-1:], q[None], torch.tensor([f]))[0]
             err_max = max(err_max, (dep.err(prop, rq, rk) - e_ref).abs().max().item())
             rel_ref = mat_to_6d(mm3(Rr.transpose(-1, -2), motion.root_R[f]))
-            obs_ref = torch.cat((prop.view(H, P), rel_ref, e_ref.expand(H, -1)), -1).unsqueeze(0)
-            pol_err = max(pol_err, (dep(prop, rq, rk) - pi(obs_ref, motion.goal(torch.tensor([f]), K))[0]).abs().max().item())
-    inputs = (prop, rq, rk)
-    names = ["proprio", "root_quat_hist", "ref_kp"]
-    torch.onnx.export(dep, inputs, str(out), input_names=names, output_names=["action"], opset_version=17, dynamo=False)
+            o = (prop.view(H, P), rel_ref)
+            hold = None
+            if grip.hold_dim():
+                hold = (torch.rand(H, generator=g) < 0.5).float()
+                o += (hold.view(H, 1),)
+            obs_ref = torch.cat(o + (e_ref.expand(H, -1),), -1).unsqueeze(0)
+            a_dep = dep(prop, rq, rk, hold)
+            a_dep = a_dep[0] if grip.enabled else a_dep
+            pol_err = max(pol_err, (a_dep - pi(obs_ref, motion.goal(torch.tensor([f]), K))[0]).abs().max().item())
+    inputs = (prop, rq, rk) + ((hold,) if grip.hold_dim() else ())
+    names = ["proprio", "root_quat_hist", "ref_kp"] + (["hold"] if grip.hold_dim() else [])
+    outs = ["action"] + (["load_est"] if grip.enabled else [])
+    torch.onnx.export(dep, inputs, str(out), input_names=names, output_names=outs, opset_version=17, dynamo=False)
+    res = dep(*inputs)
     np.savez(out.with_suffix(".check.npz"), **{n: x.numpy() for n, x in zip(names, inputs)},
-             action=dep(*inputs).detach().numpy())
+             **{n: x.detach().numpy() for n, x in zip(outs, res if grip.enabled else (res,))})
     kp_names = [SPEC.tracked_bodies[i] for i in motion.kp]
     cfg = build_sparse5(out.name, dep.W, SPEC, kp_names, list(range(1, K + 1)), obs_err_dim("sparse5"))
+    if grip.hold_dim():
+        cfg["observation"]["hold"] = {"hold": {"_target_": "supermimic.hold_history", "history_steps": H}}
+        cfg["interface"]["hold"] = (f"[{H}] hold flag of each history step (oldest first): 1 while the hands squeeze-hold "
+                                    "an object between them (the policy presses in as the load builds up)")
+    if grip.enabled:
+        cfg["interface"]["load_est"] = "[3] estimated friction load / 50 N, squeeze / 50 N, object slip speed (m/s)"
     out.with_suffix(".yaml").write_text(__import__("yaml").safe_dump(cfg, sort_keys=False))
     print(json.dumps({"onnx": str(out), "robot": SPEC.name, "interface": "sparse5", "future": K, "window": dep.W,
                       "history": H, "keypoints": kp_names, "geometry_max_err": geo, "kp_err_max_err": err_max,
