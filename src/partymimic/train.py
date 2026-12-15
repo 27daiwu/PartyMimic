@@ -313,7 +313,7 @@ import torch
 import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
-from partymimic.dr import XiLayout
+from partymimic.dr import XiLayout, layout_from_args, widen_cols
 from partymimic import dr
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
@@ -579,31 +579,48 @@ def grip_surgery(ck: dict) -> dict:
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
-DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
 
 
-_DR_ARG = {"solref": "dr_solref", "kp": "dr_kp", "kd": "dr_kp", "armature": "dr_armature", "damping": "dr_damping",
-           "torsion": "dr_torsion"}
+def ckpt_layout(ck: dict) -> dict | None:
+    """The xi slices the checkpoint was trained with, rebuilt from its arguments. None when they cannot rebuild it
+    (no robot, a spec that no longer loads, ...): its weights are then loaded unchanged and load_state_dict reports
+    any real mismatch. The checkpoint's arguments alone do not tell which slices it has -- kp / kd are in the layout
+    of a robot with pd_gain_startup whatever --dr_kp says."""
+    a_ = ck.get("args", {})
+    if not a_.get("robot"):
+        return None
+    try:
+        return layout_from_args(a_, dev).slices
+    except Exception as e:  # noqa: BLE001 - any failure here just means "no surgery"
+        print(f"--init: the checkpoint's sim-context layout could not be rebuilt ({e}); its weights are loaded unchanged",
+              flush=True)
+        return None
 
 
-def dr_surgery(ck: dict) -> dict:
-    """--init --dr_* from a run without some of them (checkpoints before the static DR defaults, or before
-    --dr_torsion): their xi slices in the world model's and the critic's input, zero weights at first; the policy does
-    not see xi."""
-    new = [n for n in DR_SLICES if n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n])]
-    if not new:
+def dr_surgery(ck: dict, old: dict | None) -> dict:
+    """--init from a checkpoint whose sim context is narrower than this run's (the static DR terms, --dr_torsion, ...):
+    the xi slices this run adds get zero weights in the world model's and the critic's input; the policy does not see
+    xi. ``old`` = the checkpoint's xi slices (ckpt_layout)."""
+    if old is None:
         return ck
-    fresh = torch.zeros(layout.dim, dtype=torch.bool)
-    for n in new:
-        fresh[layout.slices[n]] = True
-    keep = lambda p, dim: torch.cat((torch.arange(p), p + torch.nonzero(~fresh).flatten(),  # noqa: E731
-                                     torch.arange(p + layout.dim, dim))).to(dev)
+    fresh = [n for n in layout.slices if n not in old]
+    if not fresh:
+        return ck
+    grown = layout.dim - sum(s.stop - s.start for s in old.values())
+    w_old, c_old = ck["wm"]["net.0.weight"].shape[1], ck["critic"]["net.0.weight"].shape[1]
+    if w_old != wm.in_dim - grown or c_old != CRITIC_IN - grown:
+        raise SystemExit(f"--init {args.init}: the checkpoint's world model / critic input is {w_old} / {c_old} wide, this "
+                         f"run expects {wm.in_dim - grown} / {CRITIC_IN - grown} without {fresh} or {wm.in_dim} / "
+                         f"{CRITIC_IN} with them; init from a checkpoint of the same recipe")
+    try:
+        wc = widen_cols(old, layout.slices, inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim)
+        cc = widen_cols(old, layout.slices, inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN)
+    except ValueError as e:
+        raise SystemExit(f"--init {args.init}: {e}") from e
     ck = dict(ck)
-    ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm",
-                      keep(inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim))
-    ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm",
-                          keep(inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN))
-    print(f"--init --dr: widened the world model and critic (+{int(fresh.sum())} sim context {new})", flush=True)
+    ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm", wc.to(dev))
+    ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm", cc.to(dev))
+    print(f"--init --dr: widened the world model and critic (+{grown} sim context {fresh})", flush=True)
     return ck
 
 
@@ -635,13 +652,14 @@ elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
+    old = ckpt_layout(ck)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
-    _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
+    _dr_new = old is not None and any(n not in old for n in layout.slices)
     assert not (_grip_new and _dr_new), (
         "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
     if _grip_new:
         ck = grip_surgery(ck)
-    ck = dr_surgery(ck)
+    ck = dr_surgery(ck, old)
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     except RuntimeError as e:

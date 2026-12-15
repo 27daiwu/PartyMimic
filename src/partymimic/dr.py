@@ -280,6 +280,38 @@ class XiLayout:
         return xi[..., self.slices[name]]
 
 
+def layout_from_args(a_: dict, device: str = "cpu") -> XiLayout:
+    """The xi layout a run with the arguments ``a_`` had: the same spec train.py builds for its own arguments
+    (``--wrist_payload`` / ``--dr_*``; keys missing from ``a_`` count as off). Used to tell which context entries a
+    checkpoint already has when it is used as ``--init``. The grip flag position is left as the caller's layout set
+    it (``grip.XI_ON`` is a module-level side effect of building a layout)."""
+    from .robot import get_robot  # local import: robot.py imports this module
+
+    keep = grip.XI_ON
+    try:
+        return XiLayout(apply_cli(get_robot(a_["robot"]), a_), device)
+    finally:
+        grip.XI_ON = keep
+
+
+def widen_cols(old: dict[str, slice], new: dict[str, slice], prefix: int, dim: int) -> torch.Tensor:
+    """Column indices of the input ``prefix + xi + rest`` of a network trained with the xi layout ``old`` inside the
+    ``dim``-wide input of a network whose xi layout is ``new``: the slices keep their names, the entries ``new`` adds
+    stay at zero weights. Raises ValueError when the two layouts cannot be mapped onto each other."""
+    cols, used = [torch.arange(prefix)], prefix
+    for name, sl in old.items():
+        if name not in new:
+            raise ValueError(f"sim-context slice '{name}' of the checkpoint is not in this run's layout")
+        w = sl.stop - sl.start
+        if new[name].stop - new[name].start != w:
+            raise ValueError(f"sim-context slice '{name}' is {w} wide in the checkpoint and "
+                             f"{new[name].stop - new[name].start} wide in this run")
+        cols.append(prefix + new[name].start + torch.arange(w))
+        used += w
+    cols.append(torch.arange(prefix + sum(s.stop - s.start for s in new.values()), dim))  # the entries after xi
+    return torch.cat(cols)
+
+
 class DomainRandomizer:
     """Samples and applies the per-env simulator parameters of ``robot.dr`` and writes them into xi.
 
