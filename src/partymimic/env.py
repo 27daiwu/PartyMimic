@@ -18,7 +18,7 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
 from . import grip, terrain
-from .dr import DomainRandomizer, XiLayout
+from .dr import DomainRandomizer, XiLayout, raise_torsion_condim
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
 from .deploy_guard import g1_actuator_table, guard_step_from_vel   # V2.13 B-line (no-op when deploy_slew is None)
@@ -71,14 +71,25 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
+def make_sim(robot: RobotSpec, jacobian: str | None = None) -> SimulationCfg:
+    # Torsional friction only acts on contacts with condim >= 4, so dr.raise_torsion_condim() raises the condim of the
+    # torsion geoms on the compiled model *before* it is put on the device (see its docstring: MuJoCo-Warp sizes the
+    # constraint rows for the condim at put_model time, and raising it afterwards silently ran condim-4 contacts with a
+    # condim-3 budget - NaN with the sparse Jacobian, non-reproducible dynamics with the dense one).  With the condim
+    # raised in time, both Jacobians agree with MuJoCo's CPU reference (V2.15 scripted yaw test: same yaw to 4 decimals,
+    # same nefc 112/168), so torsion runs keep the default Jacobian; `jacobian` overrides it (the zero-shot A/B uses
+    # "dense" for a dense-without-torsion control).
+    # The budget is doubled for torsion runs: a condim-4 contact takes 2*(4-1) = 6 pyramid rows instead of 4, and
+    # constraints beyond njmax are dropped (standing G1 already needs 168 of the 500 default rows).
+    torsion = getattr(getattr(robot, "dr", None), "torsion_range", None) is not None
     return SimulationCfg(
-        njmax=robot.njmax,
+        njmax=robot.njmax * 2 if torsion else robot.njmax,
         nconmax=robot.nconmax,
         mujoco=MujocoCfg(
             timestep=PHYSICS_DT,
             integrator="implicitfast",
             cone="pyramidal",
+            jacobian=jacobian or "auto",
             solver="newton",
             iterations=100,
             ls_iterations=50,
@@ -118,7 +129,9 @@ class TrackingSim:
         exactly on the reference)."""
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
-        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
+        model = self.scene.compile()
+        raise_torsion_condim(model, robot)  # V2.15: the condim of the torsion geoms has to be raised before put_model
+        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=model, device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names

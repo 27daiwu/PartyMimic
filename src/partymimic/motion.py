@@ -200,11 +200,18 @@ class MotionLib:
         return torch.cdist(x, c).argmin(1)
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, phase_dir: str | None = None) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, phase_dir: str | None = None,
+                 exclude: list[str] | None = None) -> MotionLib:
+        """``exclude``: clip names (file stems) left out of the library - the clips a terrain build found unusable,
+        which stay in the motion directory."""
+        skip = set(exclude or ())
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        load = robot.load_motion
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz, phase_dir)
-        return MotionLib(files, kin, device, robot.load_motion, phase_dir)
+            files, load = sorted(glob.glob(os.path.join(path, "*.npz"))), load_npz
+        if skip:
+            files = [f for f in files if os.path.splitext(os.path.basename(f))[0] not in skip]
+        return MotionLib(files, kin, device, load, phase_dir)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the

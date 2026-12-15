@@ -79,12 +79,19 @@ parser.add_argument("--dr_damping", type=str, default="", help="lo,hi: per-joint
 parser.add_argument("--dr_torsion", type=str, default="",  # upstream default auto: off here
                     help="lo,hi: torsional friction (m) of the feet, once per env ('' = the MJCF's; auto = 0.002,0.02 "
                          "on RP1, whose MJCF gives the feet 0.2, off on G1, whose foot contacts have no torsion)")
-parser.add_argument("--ground_weld", action="store_true", default=False,  # upstream 0897936 selects the ground this way
+parser.add_argument("--ground_weld", action="store_true", default=None,  # upstream 0897936 selects the ground this way
                     help="select the ground geoms as the geoms of the bodies welded to the world, so mjlab's floor "
-                         "('terrain') gets friction_range[0] and the robot's sampled friction decides the contact; "
-                         "off = the local selection, which finds no ground geom and leaves the floor at MuJoCo's 1.0 "
-                         "(every local run so far, and what the existing checkpoints were trained with). Implied by "
-                         "--dr_torsion / --terrain")
+                         "('terrain') gets friction_range[0] and the robot's sampled friction decides the contact "
+                         "(default: on for a new run, a run continued with --init / --resume keeps its checkpoint's "
+                         "value; the resolved bool is recorded in args.json). Implied by --dr_torsion / --terrain")
+parser.add_argument("--no-ground_weld", dest="ground_weld", action="store_false",
+                    help="the local ground selection, which finds no ground geom and leaves the floor at MuJoCo's 1.0, "
+                         "masking the sampled friction by the max-of-pair rule: what every run before V2.15 was "
+                         "trained with (use it to reproduce a historical run)")
+parser.add_argument("--jacobian", type=str, default=None, choices=["auto", "dense", "sparse"],
+                    help="constraint Jacobian of the solver (default: dense when --dr_torsion is on, else mjlab's auto; "
+                         "MuJoCo-Warp's sparse Newton path returns NaN for condim >= 4 contacts, so a torsion run needs dense. "
+                         "Use it to run a dense control arm next to a torsion arm)")
 parser.add_argument("--kp_skip", action=ON, default=None,
                     help="sparse5 (default on): reference-action skip on an estimated reference, a = kp2q(goal) / alpha + dec(...), "
                          "kp2q an MLP from the goal to q_ref(f+1) - q0 fit to the motion library before training, frozen")
@@ -268,9 +275,13 @@ from partymimic.phase_cfg import PhaseCfg  # noqa: E402  (no torch: the flags ar
 
 PhaseCfg.add_arguments(parser)  # V2.8 (T1): --pa_term / --pa_reward / --pa_sample / --pa_all + hyper-parameters (all off by default)
 parser.add_argument("--terrain", action="store_true",
-                    help="static box terrain of the clips (<motion_dir>/terrain.json, partymimic.terrain): placed in the "
+                    help="static box terrain of the clips (terrain.json, partymimic.terrain): placed in the "
                          "simulator, seen by the world model and critic as a height scan (not by the policy); built by "
-                         "partymimic.terrain_infer when missing, which also moves the clips failing its check out of the library")
+                         "partymimic.terrain_infer when missing, into --terrain_dir, and the clips failing its check "
+                         "are left out of the library (the motion data itself is never moved or written)")
+parser.add_argument("--terrain_dir", type=str, default="",
+                    help="--terrain: directory of terrain.json / terrain_report.json / terrain_summary.json "
+                         "(default: <motion_dir>_terrain; a legacy <motion_dir>/terrain.json is still read)")
 parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
@@ -303,6 +314,7 @@ import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
 from partymimic.dr import XiLayout
+from partymimic import dr
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -339,43 +351,39 @@ dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
+if args.ground_weld is None:  # auto: a new run gets the welded ground selection, a continued one keeps its checkpoint's value
+    _src = args.resume or args.init
+    _ck = torch.load(_src, map_location="cpu", weights_only=False) if _src else {}
+    args.ground_weld = bool(_ck.get("args", {}).get("ground_weld", False)) if _src else True
+    del _ck
+    print(f"ground_weld: {args.ground_weld} ({'inherited from ' + _src if _src else 'new run'})", flush=True)
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
+json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)  # the resolved bool
 
-robot = get_robot(args.robot)
-if args.wrist_payload > 0:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
-                                                              payload_p0=args.payload_p0))
-_rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
-_dr = {}
-if args.dr_kp:
-    _groups = len(robot.robot_cfg().articulation.actuators)  # mjlab actuator groups; gains drawn per joint within each
-    _dr["pd_gain_scale"] = ((tuple(range(_groups)), _rng(args.dr_kp), _rng(args.dr_kd or args.dr_kp)),)
-if args.dr_solref:
-    _dr.update(solref_geoms=".*_collision", solref_timeconst=_rng(args.dr_solref), solref_dampratio=_rng(args.dr_dampratio))
-if args.dr_armature:
-    _dr["armature_range"] = _rng(args.dr_armature)
-if args.dr_damping:
-    _dr["damping_range"] = _rng(args.dr_damping)
-if args.dr_torsion:
-    _dr["torsion_range"] = _rng(args.dr_torsion)
-if _dr:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
+robot = dr.apply_cli(get_robot(args.robot), vars(args))  # --wrist_payload / --dr_kp / --dr_solref / --dr_armature / --dr_damping / --dr_torsion
 if args.ground_weld or args.dr_torsion or args.terrain:  # they all write to / read from the ground geoms
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
-if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
-    from partymimic.terrain_infer import build as build_terrain
+MOTION_DIR = args.motion_dir or robot.motion_dir
+TERRAIN_DIR, TERRAIN_SKIP = "", []
+if args.terrain:  # derived files live outside the motion directory; the clips failing the check are left out of the library
+    from partymimic import terrain_infer
 
-    print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, phase_dir=args.phase_dir or None)
+    TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(MOTION_DIR, args.terrain_dir)
+    if not os.path.exists(os.path.join(TERRAIN_DIR, "terrain.json")):
+        print("terrain_infer:", json.dumps(terrain_infer.build(MOTION_DIR, args.robot, out_dir=TERRAIN_DIR)), flush=True)
+        TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(MOTION_DIR, args.terrain_dir)
+    if TERRAIN_SKIP:
+        print(f"terrain: {len(TERRAIN_SKIP)} clips left out of the library ({', '.join(TERRAIN_SKIP[:5])}"
+              f"{', ...' if len(TERRAIN_SKIP) > 5 else ''}); the motion data is untouched", flush=True)
+motion = MotionLib.from_dir(MOTION_DIR, robot, kin, dev, phase_dir=args.phase_dir or None, exclude=TERRAIN_SKIP)
 PA_CFG = PhaseCfg.from_args(args)
 if PA_CFG.term or PA_CFG.reward:
     assert motion.phase is not None, "--pa_term / --pa_reward need the phase sidecars (<clip>.phase.npz, see --phase_dir / pmpipe.motionproc.sidecar_path): none found in the motion directory"
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
-    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
+    print(f"terrain: {motion.set_terrain(TERRAIN_DIR)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
@@ -1210,7 +1218,7 @@ def policy_update():
 
 
 # ------------------------------------------------------------------------------------------------
-sim_cfg = make_sim(robot)
+sim_cfg = make_sim(robot, jacobian=args.jacobian)
 # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)

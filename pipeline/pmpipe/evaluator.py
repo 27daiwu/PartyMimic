@@ -78,13 +78,33 @@ def pen_summary(max_per_env, n5, n_sub):
     return dict(foot_pen_env_median_mm=1000 * float(torch.quantile(mx, 0.5)), foot_pen_frac_gt5mm=float(torch.as_tensor(n5, dtype=torch.float32).sum() / torch.as_tensor(n_sub, dtype=torch.float32).sum().clamp(min=1)))
 
 
-def build(ckpt_path, motion_dir, N, dev):
+def build(ckpt_path, motion_dir, N, dev, ground_weld=None, torsion=None):
+    """`ground_weld` / `torsion` (V2.15, opt-in): the contact-dynamics arms of a zero-shot A/B on an existing policy.
+    None = the checkpoint's own training-time setting, so an evaluation always reproduces the contact semantics the run
+    was trained with (a historical run has no ground_weld / dr_torsion key -> the ground is not selected and keeps
+    MuJoCo's 1.0, no torsional friction); True / False force the ground selection; `torsion` = (lo, hi[, eval]) turns the
+    torsional friction DR on (condim 4 on the foot geoms, `torsion_eval` in evaluation). Without them nothing changes for
+    a historical checkpoint."""
     ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
     cfg = ck["args"]
     robot = get_robot(cfg["robot"])
     import dataclasses
     if cfg.get("wrist_payload", 0) > 0:
         robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=cfg["wrist_payload"], payload_p0=cfg["payload_p0"]))
+    if ground_weld is None:
+        ground_weld = bool(cfg.get("ground_weld", False))
+    if torsion is None:
+        t = str(cfg.get("dr_torsion", "") or "")
+        if t and t != "auto":
+            lo, hi = (float(x) for x in t.split(",")[:2])
+            torsion = (lo, hi)
+    if ground_weld is not None or torsion is not None:
+        dr = robot.dr
+        if ground_weld is not None:
+            dr = dataclasses.replace(dr, ground_weld=bool(ground_weld))
+        if torsion is not None:
+            dr = dataclasses.replace(dr, torsion_range=(float(torsion[0]), float(torsion[1])), torsion_eval=float(torsion[2]) if len(torsion) > 2 else dr.torsion_eval)
+        robot = dataclasses.replace(robot, dr=dr)
     kin = Kinematics(robot, dev)
     motion = MotionLib.from_dir(str(motion_dir), robot, kin, dev)
     motion.set_interface(cfg.get("interface", "joint"), robot.tracked_bodies, cfg.get("obs_err", "none"))
@@ -100,9 +120,12 @@ def build(ckpt_path, motion_dir, N, dev):
 
 
 @torch.no_grad()
-def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=False, conds=None, phase=None):
+def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=False, conds=None, phase=None, ground_weld=None, torsion=None, jacobian=None):
     """`conds` (V2.8, opt-in): evaluate only these condition names (must include "nominal"); `phase` (V2.8, opt-in): dict(sidecar=<X_padded.phase.npz>, include_in_combined=0.0, keep_runs=False,
-    criteria={...RelCriteria overrides}) -> adds out["phase_aware"] (relative-to-reference success + per-phase metrics, pmpipe.evalpa).  Without `phase` / `conds` nothing changes."""
+    criteria={...RelCriteria overrides}) -> adds out["phase_aware"] (relative-to-reference success + per-phase metrics, pmpipe.evalpa).  Without `phase` / `conds` nothing changes.
+    `ground_weld` / `torsion` (V2.15, opt-in): contact-dynamics arms of a zero-shot A/B, see build(); recorded in out["contact"].
+    `jacobian` (V2.15, opt-in): "dense" / "sparse" / "auto", default None = make_sim's choice (dense with torsion, else auto).  The A/B uses
+    it for the dense-without-torsion control, so that the torsion arms are not read against a different Jacobian representation."""
     t0 = time.time()
     torch.manual_seed(seed); np.random.seed(seed)
     global CONDS, ROBUST
@@ -112,9 +135,9 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         CONDS = [c for c in CONDS if c[0] in conds]
     ROBUST = [c for c, _ in CONDS if c != "nominal"]
     N = len(CONDS) * reps
-    ck, cfg, robot, kin, motion, mdp, pi, K, H = build(ckpt_path, motion_dir, N, dev)
+    ck, cfg, robot, kin, motion, mdp, pi, K, H = build(ckpt_path, motion_dir, N, dev, ground_weld=ground_weld, torsion=torsion)
     assert len(motion.names) == 1
-    env = TrackingSim(make_sim(robot), N, robot, motion, mdp, dev, eval_mode=True, randomize=False)
+    env = TrackingSim(make_sim(robot, jacobian=jacobian), N, robot, motion, mdp, dev, eval_mode=True, randomize=False)
     J, sim, ent = robot.num_joints, env.sim, env.robot
     gen = torch.Generator(device=dev); gen.manual_seed(seed)
     gid = torch.arange(N, device=dev) // reps  # condition index of each env
@@ -230,6 +253,9 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         feet = [list(robot.tracked_bodies).index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
         motion.set_ref_contact(feet); rc = motion.ref_contact
     rec = {k: [] for k in ("mpjpe", "jmae", "tilt", "wrms", "alive", "zerr", "ss", "cagree", "gerr", "vxy")}
+    wj = list(getattr(mdp, "wrist_j", []))  # V2.15: wrist-joint MAE, the read-out of the wrist-reward arms (absent on a robot without wrist joints)
+    if wj:
+        rec["jw"] = []
     history = None
     PH = None
     if phase is not None:                                      # V2.8 opt-in: per-control-step traces for the phase-aware analysis
@@ -264,6 +290,8 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         rec["mpjpe"].append((ref_bp - bp).norm(dim=-1).mean(-1))
         rec["gerr"].append((motion.body_p[f1] - bp).norm(dim=-1).mean(-1))
         rec["jmae"].append((q - motion.q[f1]).abs().mean(-1))
+        if wj:
+            rec["jw"].append((q - motion.q[f1])[..., wj].abs().mean(-1))
         rec["tilt"].append(torch.acos(R[:, 2, 2].clamp(-1, 1)))
         rec["wrms"].append(w.norm(dim=-1))
         rec["vxy"].append(v[:, :2].norm(dim=-1))
@@ -312,6 +340,8 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         pen=acc["pen"], pen_n5=acc["pen_n5"], pen_n=acc["pen_n"], sat=(acc["sat"] / acc["n"].clamp(min=1)[:, None]),
         taumax=acc["taumax"],
     )
+    if "jw" in S:
+        res_env["jw"] = avg(S["jw"])
     rows = {}
     for ci, (name, _) in enumerate(CONDS):
         sl = slice(ci * reps, (ci + 1) * reps)
@@ -324,6 +354,7 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         rows[name] = dict(
             survival=float(sv.mean()), n=reps, mpjpe_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["mpjpe"]),
             global_mpjpe_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["gerr"]), jmae_rad=mean_ok(res_env["jmae"]),
+            jmae_wrist_rad=mean_ok(res_env["jw"]) if "jw" in res_env else None,
             tilt_max_rad=float(res_env["tilt_max"][sl].max()), tilt_p95_rad=mean_ok(res_env["tilt_p95"]), gyro_rms=mean_ok(res_env["wrms"]), root_speed_xy_max=float(res_env["vxy_max"][sl].mean()), push_speed_after_kick=float(push_seen[sl].mean()),
             root_z_err_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["zerr"]), ss_tilt_rad=mean_ok(res_env["ss_tilt"]),
             ss_mpjpe_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["ss_mpjpe"]), contact_agreement=mean_ok(res_env["cagree"]),
@@ -352,7 +383,11 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
     scores = dict(balance=100 * bal, fidelity=100 * fid, combined=100 * (0.5 * bal + 0.5 * fid), survival_robust=surv_rob,
                   mpjpe_nominal_mm=mp_nom, mpjpe_robust_mean_mm=mp_rob, tilt_p95_stress=tilt_st, slip_mean=slip_m, torque_sat_mean=sat_m, pen_max_mm=1000 * pen_max)
     out = dict(checkpoint=str(ckpt_path), iteration=int(ck.get("iteration", -1)), motion_dir=str(motion_dir), reps=reps, seed=seed, scores=scores,
-               conditions=rows, score_definition=SCORE_DEF, eval_seconds=time.time() - t0, guard="PD target clamped to hard limits +-0.005 rad")
+               conditions=rows, score_definition=SCORE_DEF, eval_seconds=time.time() - t0, guard="PD target clamped to hard limits +-0.005 rad",
+               contact=dict(ground_weld=bool(robot.dr.ground_weld), torsion_range=robot.dr.torsion_range, torsion_eval=robot.dr.torsion_eval,
+                            torsion_regex=robot.dr.torsion_geoms, ground_geoms=[sim.mj_model.geom(int(g)).name for g in rz.ground_geoms],
+                            jacobian={0: "dense", 1: "sparse", 2: "auto"}.get(int(sim.mj_model.opt.jacobian), int(sim.mj_model.opt.jacobian)),
+                            foot_condim=sorted({int(sim.mj_model.geom_condim[int(g)]) for g in getattr(rz, "torsion_geoms", [])})))
     # ---- V2.2 graded survival signals (additive: all existing keys / scores are unchanged) ----
     # frac = fraction of the dance (reference frames dance_lo..dance_hi) an env tracked before its first termination (1.0 = never terminated); the pass/fail
     # `survival` above only says whether it terminated at all. mpjpe_alive_mm = XY/yaw-anchored MPJPE over the frames BEFORE the first termination.
@@ -410,13 +445,18 @@ def main():
     ap.add_argument("--ckpt", nargs="+", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--reps", type=int, default=8); ap.add_argument("--hard", action="store_true"); ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--motion-dir", required=True)
+    ap.add_argument("--conds", default=None, help="comma-separated condition names (must include nominal); default: the whole grid")
+    ap.add_argument("--ground-weld", choices=["auto", "on", "off"], default="auto", help="V2.15 contact arm: auto = as the run was trained")
+    ap.add_argument("--torsion", default=None, help="V2.15 contact arm: lo,hi[,eval] torsional friction DR on the foot geoms (condim 4)")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     for c in a.ckpt:
         dst = out / (Path(c).parent.name + "__" + Path(c).stem + ".json") if False else out / (Path(c).stem + ".json")
         if dst.exists():
             print("skip", dst); continue
-        r = evaluate(c, a.motion_dir, a.reps, a.seed, hard=a.hard)
+        r = evaluate(c, a.motion_dir, a.reps, a.seed, hard=a.hard, conds=a.conds.split(",") if a.conds else None,
+                     ground_weld={"auto": None, "on": True, "off": False}[a.ground_weld],
+                     torsion=[float(x) for x in a.torsion.split(",")] if a.torsion else None)
         tmp = dst.with_suffix(".tmp"); tmp.write_text(json.dumps(r, indent=1)); os.replace(tmp, dst)
         s = r["scores"]
         print(f"{Path(c).stem} it{r['iteration']} balance {s['balance']:.1f} fidelity {s['fidelity']:.1f} combined {s['combined']:.1f} | surv_robust {s['survival_robust']:.2f} "

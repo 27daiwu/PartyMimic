@@ -7,6 +7,7 @@ failed: progress of each failed clip} to --out.
 """
 
 import argparse
+import dataclasses
 import glob
 import json
 import os
@@ -19,12 +20,15 @@ parser.add_argument("--out", type=str, required=True)
 parser.add_argument("--robot", type=str, default=None, help="default: the checkpoint's")
 parser.add_argument("--worlds", type=int, default=8192)
 parser.add_argument("--group", type=int, default=20000, help="clips loaded at a time")
+parser.add_argument("--terrain_dir", type=str, default="", help="directory of terrain.json (default: <motion_dir>_terrain)")
 args = parser.parse_args()
 os.environ.setdefault("PM_LAZY_FK", "1")
 
 import torch
 
 import partymimic.networks as networks
+import partymimic.dr as pm_dr
+from partymimic import terrain_infer
 from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
@@ -39,11 +43,15 @@ torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
 a_ = ck["args"]
-terrain.enabled = bool(a_.get("terrain"))  # the clips' <motion_dir>/terrain.json, as in training
+terrain.enabled = bool(a_.get("terrain"))  # the clips' terrain.json, as in training
 grip.enabled = bool(a_.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
-robot = get_robot(args.robot or a_.get("robot", "g1"))
+robot = pm_dr.apply_cli(get_robot(args.robot or a_.get("robot", "g1")), a_)  # the run's own --dr_* switches
+if a_.get("ground_weld") or a_.get("dr_torsion") or terrain.enabled:  # the ground geoms the run selected
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
 kin = Kinematics(robot, dev)
-files = sorted(glob.glob(os.path.join(args.motion_dir, "*.npz")))
+TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(args.motion_dir, args.terrain_dir) if terrain.enabled else ("", [])
+files = [f for f in sorted(glob.glob(os.path.join(args.motion_dir, "*.npz")))
+         if os.path.splitext(os.path.basename(f))[0] not in set(TERRAIN_SKIP)]  # the clips a terrain build left out
 K, Hh = a_["goal_frames"], a_["hist"]
 networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
 widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
@@ -55,7 +63,7 @@ for g0 in range(0, len(files), args.group):
     motion = MotionLib(files[g0 : g0 + args.group], kin, dev, load_npz)
     motion.set_interface(a_.get("interface", "joint"), robot.tracked_bodies, a_.get("obs_err") or "none")
     if terrain.enabled:
-        motion.set_terrain(args.motion_dir)
+        motion.set_terrain(TERRAIN_DIR)
     mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
     if pi is None:
         pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),

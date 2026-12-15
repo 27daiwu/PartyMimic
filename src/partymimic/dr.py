@@ -9,6 +9,7 @@ mjlab has one, and its values are read back from the model into xi.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from dataclasses import dataclass, field
@@ -26,6 +27,53 @@ if TYPE_CHECKING:
     from .robot import RobotSpec
 
 
+TORSION_FOOT_BODIES = ("left_ankle_roll_link", "right_ankle_roll_link")
+"""Foot bodies of a robot whose collision geoms are unnamed (the bodies ``contact.sole_points`` samples too)."""
+
+
+def ground_geom_mask(mj, weld: bool):
+    """Boolean mask of the model's ground geoms. ``weld=False``: ``geom_bodyid == 0``, the geoms of the world body,
+    which selects nothing in mjlab, whose floor is the static body "terrain". ``weld=True`` (upstream 0897936): the
+    geoms of every body welded to the world, that floor included."""
+    return mj.body_weldid[mj.geom_bodyid] == 0 if weld else mj.geom_bodyid == 0
+
+
+def torsion_geom_ids(mj, robot: RobotSpec) -> list[int]:
+    """The geoms whose contacts carry the torsional friction term: the regex over the model's geom names, or - for
+    unnamed collision geoms (g1's URDF-converted MJCF) - the colliding geoms of ``TORSION_FOOT_BODIES``.  Reads a CPU
+    ``MjModel`` (before or after it is put on the device)."""
+    c = robot.dr
+    names = [mujoco.mj_id2name(mj, mujoco.mjtObj.mjOBJ_GEOM, g) or "" for g in range(mj.ngeom)]
+    sel = [g for g, n in enumerate(names) if n and re.fullmatch(c.torsion_geoms, n)]
+    if not sel:
+        bodies = [(mujoco.mj_id2name(mj, mujoco.mjtObj.mjOBJ_BODY, int(b)) or "").split("/")[-1] for b in range(mj.nbody)]
+        feet = {i for i, b in enumerate(bodies) if b in TORSION_FOOT_BODIES}
+        sel = [g for g in range(mj.ngeom) if int(mj.geom_bodyid[g]) in feet and (mj.geom_contype[g] or mj.geom_conaffinity[g])]
+    return sel
+
+
+def raise_torsion_condim(mj, robot: RobotSpec) -> list[int]:
+    """Raise the condim of the torsion geoms to 4 on the CPU model, **before** it is put on the device.
+
+    MuJoCo-Warp derives ``nmaxcondim`` / ``nmaxpyramid`` and the shape of ``contact.efc_address`` from the model's
+    condim when the model is put on the device (``mujoco_warp._src.io.put_model``).  Raising condim afterwards - on the
+    batched model, as :class:`DomainRandomizer` does - leaves those sizes at condim 3 while a condim-4 contact needs
+    ``2 * (4 - 1) = 6`` pyramid rows: the extra rows are dropped, and the batched dynamics stop matching MuJoCo's CPU
+    reference (V2.15: two envs with identical state and forces diverged within a second, and the sparse Jacobian
+    returned NaN).  So the term has to be applied to the model itself before the ``Simulation`` is created; every
+    caller that builds a sim with ``torsion_range`` set must call this first (env.TrackingSim, tools/check_contact_friction.py)."""
+    if getattr(robot.dr, "torsion_range", None) is None:
+        return []
+    sel = torsion_geom_ids(mj, robot)
+    assert sel, f"torsion DR: no geom matches {robot.dr.torsion_geoms!r} and no colliding geom on {TORSION_FOOT_BODIES}"
+    old = sorted({int(mj.geom_condim[g]) for g in sel})
+    if min(old) < 4:
+        mj.geom_condim[sel] = 4
+        print(f"torsion DR: condim {old} -> 4 on {len(sel)} foot geoms, on the model before it is put on the device "
+              f"(MuJoCo ignores the torsional friction of condim-3 contacts)", flush=True)
+    return sel
+
+
 @dataclass(frozen=True)
 class DomainRandCfg:
     friction_range: tuple[float, float] = (0.3, 1.2)
@@ -34,12 +82,13 @@ class DomainRandCfg:
     """Regex of the robot geoms that get it (None: every robot geom). Robot geoms win over the
     ground either by MuJoCo's max-of-pair rule (ground at the bottom of the range) or by priority."""
     ground_weld: bool = False
-    """How the ground geoms are selected. False (local, default): ``geom_bodyid == 0``, which selects nothing in
-    mjlab, whose floor is the static body "terrain" - the ground then keeps MuJoCo's friction 1.0 and, by the
-    max-of-pair rule, masks the whole sampled range below it (every local run so far). True (upstream 0897936):
-    the geoms of the bodies welded to the world, which includes that floor: the ground gets
-    ``friction_range[0]`` and the robot's sampled friction decides the contact. Opt-in, because it changes the
-    contact dynamics of every existing run; --dr_torsion / --terrain turn it on (they need the ground)."""
+    """How the ground geoms are selected. False: ``geom_bodyid == 0``, which selects nothing in mjlab, whose floor is
+    the static body "terrain" - the ground then keeps MuJoCo's friction 1.0 and, by the max-of-pair rule, masks the
+    whole sampled range below it (every run before V2.15). True (upstream 0897936): the geoms of the bodies welded to
+    the world, which includes that floor: the ground gets ``friction_range[0]`` and the robot's sampled friction
+    decides the contact. ``train.py`` resolves it per run and records the resolved bool in args.json: a new run gets
+    True, a run continued with --init / --resume keeps its checkpoint's value, --ground_weld / --no-ground_weld force
+    it (a historical run is reproduced with --no-ground_weld). --dr_torsion / --terrain need it and turn it on."""
     joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
     """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q + bias and
     the PD target moves by -bias, as on a robot whose encoder zero is off."""
@@ -60,10 +109,18 @@ class DomainRandCfg:
     damping_range: tuple[float, float] | None = None
     """Per-joint scale of the rotor armature / passive joint damping, per episode."""
     torsion_range: tuple[float, float] | None = None
-    torsion_geoms: str = ".*_foot_.*_collision"
+    torsion_geoms: str = ".*foot[0-9]*_.*collision"
     torsion_eval: float = 0.01
     """Torsional friction (m) of ``torsion_geoms``, once per env (evaluation: torsion_eval); the ground's is set to the
-    bottom of the range, since MuJoCo takes the max of a pair. None: the MJCF's (RP1: 0.2, which holds a foot's yaw)."""
+    bottom of the range, since MuJoCo takes the max of a pair (unless one geom has the higher priority, which then
+    decides alone: mjlab's G1 feet do). None: the MJCF's (RP1: 0.2, which holds a foot's yaw).
+    The regex covers both foot naming conventions: RP1 / RP1H ``left_foot_center_collision`` and G1
+    ``left_foot1_collision`` (upstream's ``.*_foot_.*_collision`` matches neither of G1's), with or without mjlab's
+    ``robot/`` prefix. A robot whose collision geoms are unnamed (g1, the URDF-converted MJCF) falls back to the
+    colliding geoms of ``TORSION_FOOT_BODIES``.
+    MuJoCo reads the torsional component only from contacts with condim >= 4 (the geoms' MJCFs declare 3), so the
+    randomizer raises the condim of these geoms to 4; without that the term would be written and never used.
+    tools/check_contact_friction.py verifies the resulting contacts."""
     static: bool = False
     """Draw solref, PD gains, armature and damping once per env (startup) instead of per episode: the collection
     graph's masked reset supports no per-episode terms."""
@@ -110,6 +167,35 @@ class DomainRandCfg:
     target_clip: float | None = None
     """Deployment-guard semantics: the PD target is clamped to [hard lo + margin, hard hi - margin] (rad) before it reaches the
     actuator, as the C++ runner's guard does (None: the policy's target is passed through unclamped, as in training so far)."""
+
+
+def apply_cli(robot: RobotSpec, a_: dict) -> RobotSpec:
+    """``robot`` with the command-line domain-randomization switches of the run arguments ``a_`` applied: the same spec
+    train.py builds (``--wrist_payload``, ``--dr_kp`` / ``--dr_kd``, ``--dr_solref`` / ``--dr_dampratio``,
+    ``--dr_armature``, ``--dr_damping``, ``--dr_torsion``), so an evaluation reproduces the run's randomization instead of
+    silently dropping its terms. Keys missing from ``a_`` (a historical run) count as off. The ground selection
+    (``--ground_weld``) is left to the caller: it also depends on --terrain."""
+    rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
+
+    if a_.get("wrist_payload", 0) > 0:
+        robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=a_["wrist_payload"],
+                                                                 payload_p0=a_.get("payload_p0", 0.25)))
+    terms = {}
+    if a_.get("dr_kp"):
+        groups = len(robot.robot_cfg().articulation.actuators)  # mjlab actuator groups; gains drawn per joint within each
+        terms["pd_gain_scale"] = ((tuple(range(groups)), rng(a_["dr_kp"]), rng(a_.get("dr_kd") or a_["dr_kp"])),)
+    if a_.get("dr_solref"):
+        terms.update(solref_geoms=".*_collision", solref_timeconst=rng(a_["dr_solref"]),
+                     solref_dampratio=rng(a_.get("dr_dampratio") or "1,1"))  # fmt: skip
+    if a_.get("dr_armature"):
+        terms["armature_range"] = rng(a_["dr_armature"])
+    if a_.get("dr_damping"):
+        terms["damping_range"] = rng(a_["dr_damping"])
+    if a_.get("dr_torsion"):
+        terms["torsion_range"] = rng(a_["dr_torsion"])
+    if terms:
+        robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **terms))
+    return robot
 
 
 def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[float]:
@@ -213,19 +299,37 @@ class DomainRandomizer:
         self.friction_geoms = (ent.indexing.geom_ids if c.friction_geoms is None else
                                ent.indexing.geom_ids[[i for i, n in enumerate(geom_names) if re.fullmatch(c.friction_geoms, n)]])  # fmt: skip
         mj = sim.mj_model  # ground: geoms of the world body (local) or of the bodies welded to it (upstream, --ground_weld)
-        _ground = mj.body_weldid[mj.geom_bodyid] == 0 if c.ground_weld else mj.geom_bodyid == 0
-        self.ground_geoms = torch.nonzero(torch.as_tensor(_ground, device=dev)).flatten()
+        self.ground_geoms = torch.nonzero(torch.as_tensor(ground_geom_mask(mj, c.ground_weld), device=dev)).flatten()
         if c.solref_geoms is not None:
-            sel = [i for i, n in enumerate(geom_names) if re.fullmatch(c.solref_geoms, n)]
+            sel = [i for i, n in enumerate(geom_names) if n and re.fullmatch(c.solref_geoms, n)]
             if not sel:  # unnamed collision geoms (g1: the URDF-converted MJCF): every colliding geom of the robot
                 g = ent.indexing.geom_ids.cpu().numpy()
                 sel = [i for i, j in enumerate(g) if mj.geom_contype[j] or mj.geom_conaffinity[j]]
                 print(f"solref DR: no robot geom matches {c.solref_geoms!r}; using its {len(sel)} colliding geoms", flush=True)
             self.solref_geoms = ent.indexing.geom_ids[sel]
         if c.torsion_range is not None:
-            sel = [i for i, n in enumerate(geom_names) if re.fullmatch(c.torsion_geoms, n)]
-            assert sel, f"torsion DR: no robot geom matches {c.torsion_geoms!r}"
+            sel = [i for i, n in enumerate(geom_names) if n and re.fullmatch(c.torsion_geoms, n)]
+            if not sel:  # unnamed collision geoms (g1: the URDF-converted MJCF): the colliding geoms of the foot bodies
+                feet = [b for b in TORSION_FOOT_BODIES if b in ent.body_names]
+                foot_ids = set(ent.indexing.body_ids[[ent.body_names.index(b) for b in feet]].cpu().numpy().tolist())
+                g = ent.indexing.geom_ids.cpu().numpy()
+                sel = [i for i, j in enumerate(g) if mj.geom_bodyid[j] in foot_ids and (mj.geom_contype[j] or mj.geom_conaffinity[j])]
+                assert sel, f"torsion DR: no robot geom matches {c.torsion_geoms!r} and no colliding geom on {feet}"
+                print(f"torsion DR: no robot geom matches {c.torsion_geoms!r}; using the {len(sel)} colliding geoms of {feet}", flush=True)
             self.torsion_geoms = ent.indexing.geom_ids[sel]
+            # MuJoCo uses the torsional component only for contacts with condim >= 4, and a geom with the higher priority
+            # decides its contact's condim alone: the MJCFs declare 3, so the term has to raise it or it is inert.
+            # raise_torsion_condim() does that on the model before it is put on the device (the only place where the
+            # batched solver's row budget is sized for it); reaching this branch means the sim was built without it.
+            old = sorted({int(mj.geom_condim[j]) for j in self.torsion_geoms.cpu().numpy()})
+            if min(old) < 4:
+                ids = self.torsion_geoms
+                sim.model.geom_condim[ids] = 4
+                mj.geom_condim[ids.cpu().numpy()] = 4
+                print("WARNING: torsion DR raised condim 3 -> 4 after the model was put on the device: MuJoCo-Warp sizes "
+                      "its constraint rows for the condim at put_model time, so these contacts run with a stale budget and "
+                      "the dynamics do not match MuJoCo's CPU reference. Build the sim through env.TrackingSim (or call "
+                      "partymimic.dr.raise_torsion_condim on the compiled model) instead.", flush=True)
         self.dof_ids = ent.indexing.joint_v_adr
         assert list(ent.joint_names) == list(robot.joint_names), "xi's per-joint slices index the entity's joints"
 

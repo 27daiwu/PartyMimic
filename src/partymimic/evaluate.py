@@ -27,6 +27,12 @@ parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument("--terrain_dir", type=str, default="", help="directory of terrain.json (default: <motion_dir>_terrain; a legacy "
+                    "<motion_dir>/terrain.json is still read)")
+parser.add_argument("--ground_weld", type=str, default="auto", choices=["auto", "on", "off"],
+                    help="select the ground geoms as the geoms of the bodies welded to the world, so the robot's sampled friction "
+                         "decides the contact instead of MuJoCo's floor 1.0 (max of the pair); auto = as the run was trained "
+                         "(args.json; off for a run before V2.15), on / off = force it (--terrain needs on)")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
 parser.add_argument("--dr_from", type=str, default=None, help="evaluate under this robot's training randomization ('self': own)")
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
@@ -43,6 +49,7 @@ import numpy as np
 import torch
 
 import partymimic.networks as networks
+import partymimic.dr as pm_dr
 from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
@@ -50,6 +57,7 @@ from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import RobotSpec, get_robot
+from partymimic import terrain_infer
 import partymimic.grip as grip
 import partymimic.terrain as terrain
 
@@ -80,23 +88,31 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
-robot = get_robot(args.robot)
+_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
+_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+robot = pm_dr.apply_cli(get_robot(args.robot), _run_args)  # the run's own --dr_* switches (missing keys: off)
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
-kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
-motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
 grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
-if _run_args.get("ground_weld") or _run_args.get("dr_torsion") or terrain.enabled:
-    # the run selected the ground as the bodies welded to the world (the floor "terrain"); evaluation must agree,
-    # otherwise the ground's torsional friction stays at the MJCF's (RP1: 0.2, which holds a foot's yaw)
+if args.ground_weld == "auto":  # as the run was trained: on for a V2.15 run, off for an older one (key absent)
+    args.ground_weld = "on" if _run_args.get("ground_weld") or _run_args.get("dr_torsion") else "off"
+if args.ground_weld == "on" or terrain.enabled:
+    # the ground is selected as the bodies welded to the world (the floor "terrain"), so the robot's sampled friction
+    # decides the contact and the ground's torsional friction is not the MJCF's (RP1: 0.2, which holds a foot's yaw);
+    # --terrain needs those ground geoms whatever the flag says
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
+print(f"ground_weld: {robot.dr.ground_weld} (run: {bool(_run_args.get('ground_weld'))}, --ground_weld {args.ground_weld}"
+      f"{', terrain' if terrain.enabled else ''})", flush=True)
+kin = Kinematics(robot, dev)
+MOTION_DIR = args.motion_dir or robot.motion_dir
+TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(MOTION_DIR, args.terrain_dir) if terrain.enabled else ("", [])
+motion = MotionLib.from_dir(MOTION_DIR, robot, kin, dev, exclude=TERRAIN_SKIP)
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 if terrain.enabled:
-    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
+    print(f"terrain: {motion.set_terrain(TERRAIN_DIR)} of {len(motion.names)} clips"
+          f"{f', {len(TERRAIN_SKIP)} clips of the build left out' if TERRAIN_SKIP else ''}", flush=True)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 N = C * args.repeats
