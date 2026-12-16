@@ -178,11 +178,13 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
                             source=str(d.source_dir), motion_npz=str(run.motion_npz), padded_npz=str(run.motion_padded_npz),
                             motion_npz_sha256=sha256(run.motion_npz), padded_npz_sha256=sha256(run.motion_padded_npz))
         return run
-    live = [w for w in live_windows(run)]
     procs = train_procs(run.train)
     sess = live_session(run)
     # ---- already running (adopt): do not start a second trainer on the same run directory
-    if procs or "train" in live:
+    # A `train` window is no evidence by itself: it outlives its trainer (the window's shell sleeps after the command ends)
+    # and the session name is shared by every run whose run-id equals its train-cfg name (pm-<dance>), so the window of a
+    # finished run made the next `pm run` attach to a trainer that does not exist and wait for it forever.
+    if procs or _supervisor_alive(run, d):
         args_json = read_json(run.train / "args.json", {})
         running_target = int(args_json.get("iterations", target))
         say(f"[pm] training of '{d.name}/{run.id}' is ALREADY RUNNING (it {run.iteration()}/{running_target}; tmux session '{sess}'): attaching, not starting a second trainer")
@@ -228,6 +230,13 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
         if return_code:
             die(f"supervisor rc={return_code}", return_code)
         return run
+    if "train" in tmux_windows(sess):
+        # tmux_window() leaves an existing window alone, so the window of a finished or dead trainer would swallow the start.
+        # It is removed only when nothing of this dance is training: another run's live trainer that shares the session name
+        # (run-id == train-cfg name) is never touched.
+        if train_procs(d.dir / "runs") or train_procs(d.dir / "training") or _supervisor_procs(d.name):
+            die(f"the tmux session '{sess}' still runs the trainer of another run of '{d.name}'; stop it (`./pm stop {d.name} --run-id <id>`) or give this run its own session name", 8)
+        tmux_kill_window(sess, "train")
     res = tmux_window(sess, "train", cmd)
     say(f"[pm] training started: dance={d.name} run={run.id} cfg={tcfg['name']} iters={target} GPU{g['index']} ({g['name']}, {g['free_gib']} GiB free) num_envs={num_envs} tmux={sess}:train ({res})")
     ensure_support_windows(run, sess, g["index"], a)
@@ -929,9 +938,31 @@ def _find_run(a) -> Run | None:
     return None
 
 
+def _supervisor_lines(ps_out: str, dance: str, run_id: str | None = None) -> list[str]:
+    """`ps -eo comm=,args=` lines of live pmpipe.supervisor processes of a dance (of one run, if given)."""
+    out = []
+    for line in ps_out.splitlines():
+        comm, _, args = line.strip().partition(" ")
+        toks = args.split()
+        if not comm.startswith("python") or "-m" not in toks:
+            continue
+        i = toks.index("-m")
+        if toks[i + 1: i + 2] != ["pmpipe.supervisor"] or dance not in toks or (run_id is not None and run_id not in toks):
+            continue
+        out.append(line)
+    return out
+
+
+def _supervisor_procs(dance: str, run_id: str | None = None) -> list[str]:
+    """Live pmpipe.supervisor processes of a dance. `pgrep -f` alone is not enough: the tmux window's shell keeps the
+    supervisor's command line in its own argv and sleeps after the supervisor exits, so a finished run's window would look
+    alive forever (and a stale window made `pm run` attach to a trainer that does not exist)."""
+    r = subprocess.run(["ps", "-eo", "comm=,args="], capture_output=True, text=True)
+    return _supervisor_lines(r.stdout, dance, run_id)
+
+
 def _supervisor_alive(run: Run, d: Dance) -> bool:
-    r = subprocess.run(["pgrep", "-f", f"pmpipe.supervisor --dance {d.name} --run-id {run.id}"], capture_output=True, text=True)
-    return bool(r.stdout.split())
+    return bool(_supervisor_procs(d.name, run.id))
 
 
 def _wait_stage(run: Run, d: Dance, marker: str, log, poll: int = 20):

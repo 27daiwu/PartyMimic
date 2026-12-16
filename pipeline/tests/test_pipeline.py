@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 os.environ.setdefault("PM_RESULTS", tempfile.mkdtemp(prefix="pmtest_"))
-from pmpipe import core, package, post, prepare, supervisor  # noqa: E402
+from pmpipe import cli, core, package, post, prepare, supervisor  # noqa: E402
 
 
 def score(b, f, surv=1.0, nom=1.0):
@@ -306,6 +306,28 @@ class TestV151(unittest.TestCase):
         self.assertIn("graveyard", t)
 
 
+
+
+class SupervisorProcScan(unittest.TestCase):
+    """`pm run` adopts a running trainer instead of starting a second one; only a live supervisor process counts as one.
+    The tmux window's shell keeps the supervisor's command line in its own argv and sleeps after the supervisor exits, and
+    the session name is shared by runs whose run-id equals their train-cfg name, so a window alone must never be trusted."""
+    PS = """python /repo/.venv/bin/python -u -m pmpipe.supervisor --dance tyt_c3 --run-id v215_base --iterations 6000 --num-envs 4096 --gpu 0
+bash bash -lc 'set -o pipefail; cd /repo; /repo/.venv/bin/python -u -m pmpipe.supervisor --dance tyt_c3 --run-id v215_staticdr --iterations 6000; rc=$?; sleep 86400'
+python /repo/.venv/bin/python -u -m pmpipe.supervisor --dance tyt_c3x --run-id v215_base --iterations 6000
+python /repo/.venv/bin/python -u -m partymimic.train --run_dir /repo/results/tyt_c3/runs/v215_base/train
+tee tee -a /repo/results/tyt_c3/runs/v215_base/logs/supervisor.stdout
+"""
+
+    def test_only_a_real_supervisor_process_matches(self):
+        self.assertEqual(len(cli._supervisor_lines(self.PS, "tyt_c3")), 1)
+        self.assertEqual(len(cli._supervisor_lines(self.PS, "tyt_c3", "v215_base")), 1)
+        self.assertEqual(len(cli._supervisor_lines(self.PS, "tyt_c3x")), 1)  # dance names are compared as whole tokens
+
+    def test_sleeping_window_shell_and_trainer_are_not_supervisors(self):
+        self.assertEqual(cli._supervisor_lines(self.PS, "tyt_c3", "v215_staticdr"), [])  # only the finished window's shell has it
+        self.assertEqual(cli._supervisor_lines(self.PS, "kun"), [])
+        self.assertEqual(cli._supervisor_lines("", "tyt_c3"), [])
 
 
 if __name__ == "__main__":
