@@ -360,10 +360,21 @@ def pick_gpu(spec: str = "auto", want_envs: int = 4096) -> dict:
     return dict(index=best["index"], name=best["name"], num_envs=n, free_gib=round(free, 1), util=best["util"], warnings=warn)
 
 
+def is_python_proc(pid: str | int) -> bool:
+    """True when `pid` is a python process.  The tmux window's shell keeps the command it ran in its own argv and sleeps
+    after that command exits, so a `pgrep -f` hit is not evidence that the process itself is alive."""
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip().startswith("python")
+    except (OSError, ValueError):  # the process ended between pgrep and this read
+        return False
+
+
 def train_procs(run_dir: Path | None = None) -> list[str]:
-    """Live partymimic.train processes (optionally those writing to run_dir)."""
+    """Live partymimic.train processes (optionally those writing to run_dir), as `pgrep -af` lines (PID first, because
+    `./pm stop` kills what is left by PID).  Only python processes count: the `train` window's shell outlives its trainer
+    and would otherwise make a finished run look like it is still training (attach / stop / status / the next run)."""
     r = subprocess.run(["pgrep", "-af", "partymimic.train"], capture_output=True, text=True)
-    lines = [l for l in r.stdout.splitlines() if "-m partymimic.train" in l and "pgrep" not in l]
+    lines = [l for l in r.stdout.splitlines() if "-m partymimic.train" in l and "pgrep" not in l and is_python_proc(l.split(" ", 1)[0])]
     if run_dir is not None:
         lines = [l for l in lines if str(run_dir) in l]
     return lines

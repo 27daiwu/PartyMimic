@@ -957,7 +957,7 @@ def _supervisor_procs(dance: str, run_id: str | None = None) -> list[str]:
     """Live pmpipe.supervisor processes of a dance. `pgrep -f` alone is not enough: the tmux window's shell keeps the
     supervisor's command line in its own argv and sleeps after the supervisor exits, so a finished run's window would look
     alive forever (and a stale window made `pm run` attach to a trainer that does not exist)."""
-    r = subprocess.run(["ps", "-eo", "comm=,args="], capture_output=True, text=True)
+    r = subprocess.run(["ps", "-ww", "-eo", "comm=,args="], capture_output=True, text=True)  # -ww: the full command line (--run-id) must not be cut
     return _supervisor_lines(r.stdout, dance, run_id)
 
 

@@ -330,5 +330,25 @@ tee tee -a /repo/results/tyt_c3/runs/v215_base/logs/supervisor.stdout
         self.assertEqual(cli._supervisor_lines("", "tyt_c3"), [])
 
 
+class TrainProcScan(unittest.TestCase):
+    """`train_procs` decides whether a run is training (attach / stop / status / the next run of the same dance). A shell
+    that ran a trainer keeps that command line in its own argv and sleeps after the trainer exits, so it must not count."""
+
+    def test_shell_holding_the_trainer_command_is_not_a_trainer(self):
+        import subprocess
+        import time
+        p = subprocess.Popen(["bash", "-lc", "echo 'python -m partymimic.train --run_dir /nonexistent/run'; sleep 30"])
+        try:
+            time.sleep(0.7)
+            self.assertTrue(core.is_python_proc(os.getpid()))
+            self.assertFalse(core.is_python_proc(p.pid))  # comm is bash
+            self.assertFalse(core.is_python_proc(999999999))  # gone between pgrep and the read
+            self.assertEqual(core.train_procs(Path("/nonexistent/run")), [])
+            self.assertFalse(any(l.split(" ", 1)[0] == str(p.pid) for l in core.train_procs()))
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()
