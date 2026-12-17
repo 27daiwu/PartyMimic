@@ -93,6 +93,10 @@ ARMS = {
                 note="R4a + 支撑期悬空一致项；只在 D1 上跑（组合实验）"),
     "r5a": dict(kind="reward", data="D0", flags=["--v19_root_drift_w=1.0"],
                 note="根 XY 漂移惩罚（世界根位置为特权量，不进观测；仅训练期）"),
+    "r5c": dict(kind="reward", data="D0", flags=["--v19_root_drift_w=0.3"],
+                note="R5 低权重档（C2，PLAN §11.4：R5a 在 seed0 上破 yaw 护栏、seed3 上代价仍在带外）"),
+    "r5d": dict(kind="reward", data="D0", flags=["--v19_root_drift_w=0.1"],
+                note="R5 更低权重档（C2）"),
     "r5b": dict(kind="reward", data="D0", flags=["--v19_root_drift_w=5.0"], note="R5 权重扫描高档"),
     "w1": dict(kind="wrist", data="D0", flags=["--wrist_frame=pelvis", "--wrist_kernel=0.05"],
                note="骨盆坐标系手腕奖励低权重扫描（生产为 world 0.5）"),
@@ -116,6 +120,9 @@ STAGES = {
     # ---- C：组合实验（PLAN §8）：D1 + 最佳 R（r5a）、D1 + R3（摆动足高，只可在 D1）、D1 + R4a/R4b（足底接触特征 + 支撑悬空）。
     #      对照 = d1（B1/C1 自身）。R4 需要 --labels-dir（默认 research/v216/train/labels/<dkey>）。
     "C1": dict(dkey="tyt", arms=["d1", "r3", "r4a", "r4b", "d1r5a"], iters=6000, eval_its=(2000, 6000)),
+    # C2：R5 低权重扫描（TYT + KUN），两个种子各一档；只补未跑过的臂。
+    "C2": dict(dkey="tyt", arms=["r5c", "r5cs3", "r5d", "r5ds3"], iters=6000, eval_its=(2000, 6000)),
+    "C3": dict(dkey="kun", arms=["r5c", "r5cs3", "r5d", "r5ds3"], iters=6000, eval_its=(2000, 6000)),
 }
 
 # 逐键核对训练参数时关心的键（其余 train_args 不参与判定）
