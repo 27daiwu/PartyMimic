@@ -251,6 +251,13 @@ def select_and_validate(run: Run, ecfg: dict, dcfg: dict, log=None, procs: int =
     run.save_admission(adm)
     run.mark("post_done")
     write_selection_report(run, R, sel, adm, ecfg)
+    if adm["real_robot_admission"] == "PASS":   # an admitted run enters the library right away (training/eval/export/Sim2Sim done; no manual register)
+        from . import registry as REG
+        meta, why = REG.try_register(run, dcfg=dcfg, log=log)
+        if meta:
+            log(f"[registry] registered '{meta['name']}' in the dance library")
+        else:
+            log(f"WARNING: library registration failed ({why}); pack will retry on demand")
     return adm
 
 

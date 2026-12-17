@@ -16,14 +16,7 @@ MP4 ── Video2Robot ──▶ NPZ（50 Hz）── 训练 ──▶ Sim2Sim �
 
 ## 演示
 
-`docs/` 下的演示视频与项目主页均来自上游 Roboparty/PartyMimic，**不是本仓库的验证成果**：
-
-| | |
-|---|---|
-| [▶ G1 · 全身舞蹈](docs/static/videos/g1_dance.mp4) | [▶ G1 · 行走](docs/static/videos/g1_locomotion.mp4) |
-| [▶ G1 · 坐起（真机）](docs/static/videos/real_g1_sit_stand.mp4) | [▶ RP1 · 后空翻（真机）](docs/static/videos/real_rp1_backflip.mp4) |
-
-上游的方法、数据分析与消融实验见 [项目主页](https://roboparty.github.io/PartyMimic/)（`docs/index.html`）。本仓库自己的运行结果、报告与部署包都在 `results/`（git-ignored），不在 README 里复述。
+上游演示（**不是本仓库的验证成果**）：[G1 全身舞蹈](docs/static/videos/g1_dance.mp4) · [G1 行走](docs/static/videos/g1_locomotion.mp4) · [G1 坐起（真机）](docs/static/videos/real_g1_sit_stand.mp4) · [RP1 后空翻（真机）](docs/static/videos/real_rp1_backflip.mp4)。上游方法与消融实验见 [项目主页](https://roboparty.github.io/PartyMimic/)。本仓库自己的运行结果、报告与部署包都在 `results/`（git-ignored）。
 
 ---
 
@@ -47,7 +40,7 @@ MP4 ── Video2Robot ──▶ NPZ（50 Hz）── 训练 ──▶ Sim2Sim �
 | 动作精修 | 无 | **新增**：`postprocess` 步骤与 profile（源文件只读 + 硬不变量断言） |
 | 动力学可行性处理 | 无 | **新增**：`dynfeas` 系列（改写不可达的腾空窗口） |
 | C++ 真机部署 | 无 | **新增**：`deploy/partymimic_cpp` 固定模板 + `config.yaml`，遥控器组合键、guardian、退出策略 |
-| 多舞蹈管理 | 无 | **新增**：模型注册表 + `pack`（≤ 16 支/包，加舞不重编译） |
+| 多舞蹈管理 | 无 | **新增**：模型库 + `pack`（≤ 16 支/包，加舞不重编译；打包时自动登记已准入模型） |
 | 音频同步 | 无 | **新增**：时间轴计划 + 保音高变速 + `dance_t0` 对齐 |
 | 训练侧工程化修正 | 已有扭转摩擦 DR、地形课程等能力 | 在其基础上修正 / 新增（`ground_weld`、扭转摩擦 condim 修正、地形推断只读化等，按配置启用） |
 
@@ -150,7 +143,7 @@ ln -s ~/video2robot/mydance ~/motion_datasets/video/mydance
 ./partymimic.sh run mydance       # 等价：./partymimic.sh mydance
 ```
 
-阶段：`import → train → select → export → sim2sim → package → report`，在 tmux 后台运行；重复执行同一命令会从 `last.pt` 续跑并跳过已完成阶段。
+阶段：`import → train → select → export → sim2sim → package → report`，在 tmux 后台运行；重复执行同一命令会从 `last.pt` 续跑并跳过已完成阶段。`sim2sim` 阶段得到离线准入 PASS 后，最终模型自动登记到模型库（`library/<舞蹈名>/`），无需再手动 `register`。
 
 产物：
 
@@ -166,9 +159,13 @@ ln -s ~/video2robot/mydance ~/motion_datasets/video/mydance
 ### 3.3 多舞蹈打包
 
 ```bash
-./partymimic.sh pack                     # 终端交互选择 1..16 支舞
-./partymimic.sh pack mydance mydance2    # 或直接点名
+./partymimic.sh pack mydance             # 打包一支舞
+./partymimic.sh pack mydance mydance2    # 或一次多支
+./partymimic.sh pack --dances mydance,mydance2
+./partymimic.sh pack                     # 终端交互选择 1..16 支舞（模型库）
 ```
+
+未登记的舞蹈名会自动在该舞蹈的 run 中查找：取**离线准入通过**（`pm/admission.json`：Sim2Sim + ONNX 一致性 + 评估门槛全部 PASS）的最优 run，先登记再打包；没有已准入 run、或库内条目不满足准入时拒绝打包（`--allow-unadmitted` 仍只是显式选项，产物带 UNADMITTED 标记）。模型库（`library/`，`PM_LIBRARY`）中每个条目都自包含（策略三件套 + 记录 sha256 与准入信息的 `meta.json`），删掉 `results/` 仍可使用。
 
 产物：`dist/partymimic_cpp_pack_<舞蹈名…>_cpp_g1_v4.zip` + `.zip.sha256` + `.admission.json` + `.info.md`（等级为实验时文件名带 `_EXPERIMENTAL`）。每支舞自动分配一个遥控器组合键，永不分配 `L2+B`（紧急阻尼）。不解压检查包内容：`./partymimic.sh pack-info dist/<包名>.zip`。按键、加舞、等级等细节见 [§5.5 多舞蹈包细节](#55-多舞蹈包细节)。
 
@@ -324,6 +321,7 @@ tmux attach -t pm1c-mydance          # 进入会话（Ctrl-b d 退出）；run �
 | 训练没有启动 / GPU 被占用 | 同配方的已有任务会被接管而不是重复启动；确需并发用 `--allow-concurrent` |
 | 短程闸门 FAIL，训练不再继续 | 看 `reports/SHORT_RUN_GATE.md`；`--no-gate` 可跳过，但包等级变为 EXPERIMENTAL |
 | 包等级 EXPERIMENTAL | `pack-info` 会列出原因（轮次偏离默认配方、闸门未过、使用精修参考动作等）；包等级取所有启用成员的最低等级 |
+| `pack <舞蹈名>` 提示库里没有、也没有已准入 run | 该舞蹈尚无离线准入 PASS 的 run（评估 + ONNX 一致性 + Sim2Sim），先运行 `./partymimic.sh run <舞蹈名>`；未验证模型不会打包，`./pm register` 也不能绕过 |
 | 服务拒绝启动 | `config.yaml` 严格校验：未知键、模型文件被改动、缺文件、按键冲突、YAML 错误；同一包内所有舞蹈必须共用机器人级参数（kp / kd / 关节限位 / 力矩与速度上限） |
 | 按键没反应 | `F1+F3` 只在空闲时生效，舞蹈组合键只在舞蹈选择阶段生效；用 `./start.sh --keytest` 确认按键被识别 |
 | 新包启动失败 / 残留进程 | 先 `./start.sh --stop` 再解压新包；服务会自动谨慎清理本框架的旧进程（控制锁被占用时绝不动） |
@@ -442,8 +440,6 @@ uv run python -m partymimic.train -h
 ## 6. 鸣谢
 
 **首先感谢上游开源项目 [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) 及其贡献者。** 本仓库是在上游成果（动作跟踪算法、训练配方、仿真与数据工具链）基础上做的工程化二次开发：上游负责"怎么把动作学出来"，本仓库补齐"怎么从视频一路把它送到真机"。上游的演示、机型支持与基准结果属于上游，本仓库不将其计为自身的验证成果。
-
-其余鸣谢按继承与参考分开列出：
 
 **代码派生**
 

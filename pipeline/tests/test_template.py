@@ -130,6 +130,87 @@ class TestRegistry(unittest.TestCase):
                 os.environ.pop("PM_LIBRARY", None)
 
 
+class TestAutoRegister(unittest.TestCase):
+    """V2.17: an admitted run registers itself; `pack <dance>` finds the best admitted run, registers on demand and never packs an unverified model."""
+
+    def _run(self, td, admitted=True, run_id="robust_d_v1", dance="dd", iteration=40000, sim2sim_ok=True):
+        A = Path(td) / f"assets_{run_id}"; A.mkdir(exist_ok=True)
+        for f in ("policy.onnx", "policy_params.txt", "motion.bin"):
+            shutil.copy2(SSB / f, A / f)
+        npz = Path(td) / f"{run_id}.npz"; np.savez(npz, joint_pos=np.zeros((354, 29)), fps=np.array([50.0]))
+        adm = dict(real_robot_admission="PASS" if admitted else "FAILED", final=dict(assets=str(A), iteration=iteration, checkpoint="c.pt"),
+                   sim2sim={"passed": sim2sim_ok}, onnx_parity={"pass": True}, eval_gate={"passed": True})
+        return SimpleNamespace(id=run_id, dance=SimpleNamespace(name=dance), meta={}, motion_npz=npz, admission=lambda: adm, reports=Path(td),
+                               manifest=lambda: {"train_cfg": "robust_d_v1"}, iteration=lambda: iteration, done=lambda n: n == "gate_pass")
+
+    def test_admission_problems_lists_every_failed_gate(self):
+        from pmpipe import registry as R
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(R.admission_problems(self._run(td)), [])
+            self.assertTrue(R.admission_problems(self._run(td, admitted=False)))
+            bad = R.admission_problems(self._run(td, sim2sim_ok=False))
+            self.assertEqual(len(bad), 1); self.assertIn("Sim2Sim", bad[0])
+            missing = self._run(td, run_id="exp_i6000")
+            (Path(td) / "assets_exp_i6000" / "policy.onnx").unlink()
+            self.assertTrue(any("missing" in x for x in R.admission_problems(missing)))
+
+    def test_pack_registers_an_admitted_run_on_demand(self):
+        from pmpipe import registry as R, package as P
+        from pmpipe.core import load_cfg
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["PM_LIBRARY"] = str(Path(td) / "lib")
+            try:
+                d = SimpleNamespace(name="dd", dir=Path(td), index=lambda: {"runs": {"robust_d_v1": {}}})
+                run = self._run(td)
+                d.run = lambda rid: run
+                orig = (R.Dance, P.build_package)
+                R.Dance = lambda n: d
+                seen = {}
+                P.build_package = lambda entries, dcfg, pname, out_dir, grade="formal", grade_reasons=(), *a, **k: seen.update(entries=entries, grade=grade, pname=pname) or {}
+                try:
+                    P.bundle(["dd"], load_cfg("deploy", "cpp_g1_v4"), out_dir=Path(td) / "dist")
+                finally:
+                    R.Dance, P.build_package = orig
+                self.assertEqual([e["name"] for e in seen["entries"]], ["dd"])
+                self.assertTrue((Path(td) / "lib" / "dd" / "meta.json").is_file())          # registered without a manual `register`
+                self.assertTrue(seen["entries"][0]["admitted"])
+            finally:
+                os.environ.pop("PM_LIBRARY", None)
+
+    def test_pack_refuses_without_an_admitted_run(self):
+        from pmpipe import registry as R, package as P
+        from pmpipe.core import load_cfg
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["PM_LIBRARY"] = str(Path(td) / "lib")
+            try:
+                d = SimpleNamespace(name="dd", dir=Path(td), index=lambda: {"runs": {"robust_d_v1": {}}})
+                run = self._run(td, admitted=False)
+                d.run = lambda rid: run
+                orig = R.Dance
+                R.Dance = lambda n: d
+                try:
+                    with self.assertRaises(SystemExit) as cm:
+                        P.bundle(["dd"], load_cfg("deploy", "cpp_g1_v4"), out_dir=Path(td) / "dist")
+                finally:
+                    R.Dance = orig
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse((Path(td) / "lib" / "dd" / "meta.json").exists())        # nothing unverified entered the library
+            finally:
+                os.environ.pop("PM_LIBRARY", None)
+
+    def test_best_admitted_run_is_preferred(self):
+        from pmpipe import registry as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dance"; d.mkdir()
+            run = self._run(td)
+            orig = R.Dance
+            R.Dance = lambda n: SimpleNamespace(name=n, dir=d, index=lambda: {"runs": {"robust_d_v1": {}, "exp_i6000": {}}}, run=lambda rid: run)
+            try:
+                self.assertIs(R.find_admitted_run("dd"), run)
+            finally:
+                R.Dance = orig
+
+
 class TestRules(unittest.TestCase):
     def test_template_rules_pass_on_the_framework_and_refuse_violations(self):
         from pmpipe import package as P

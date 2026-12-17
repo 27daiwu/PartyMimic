@@ -16,14 +16,7 @@ MP4 ── Video2Robot ──▶ NPZ (50 Hz) ── training ──▶ Sim2Sim �
 
 ## Demo
 
-The videos under `docs/` and the project page come from upstream Roboparty/PartyMimic; they are **not verification results of this repository**:
-
-| | |
-|---|---|
-| [▶ G1 · full-body dance](docs/static/videos/g1_dance.mp4) | [▶ G1 · locomotion](docs/static/videos/g1_locomotion.mp4) |
-| [▶ G1 · sit-stand, real robot](docs/static/videos/real_g1_sit_stand.mp4) | [▶ RP1 · backflip, real robot](docs/static/videos/real_rp1_backflip.mp4) |
-
-Upstream method, data analysis and ablations: [project page](https://roboparty.github.io/PartyMimic/) (`docs/index.html`). This repository's own runs, reports and packages live in `results/` (git-ignored) and are not restated here.
+Upstream demos (not verification results of this repository): [G1 dance](docs/static/videos/g1_dance.mp4) · [G1 locomotion](docs/static/videos/g1_locomotion.mp4) · [G1 sit-stand, real robot](docs/static/videos/real_g1_sit_stand.mp4) · [RP1 backflip, real robot](docs/static/videos/real_rp1_backflip.mp4). Upstream method and ablations: [project page](https://roboparty.github.io/PartyMimic/). This repository's own runs, reports and packages live in `results/` (git-ignored).
 
 ---
 
@@ -32,8 +25,7 @@ Upstream method, data analysis and ablations: [project page](https://roboparty.g
 ### 1.1 Positioning
 
 - **Goal:** one monocular dance video all the way to hardware, with an offline gate and a traceable artifact at every step.
-- **What it does not do:** it does not change upstream's algorithm or recipe, and it does not treat offline admission as a real-robot conclusion.
-- **Offline end to end:** nothing from video to package ever connects to a robot; only `./start.sh` inside the package waits for remote-controller keys on the robot.
+- **Limits:** upstream's algorithm and recipe are unchanged; offline admission is not a real-robot conclusion. Nothing from video to package connects to a robot — only `./start.sh` in the package waits for remote-controller keys.
 
 ### 1.2 What this repository adds
 
@@ -47,7 +39,7 @@ Upstream method, data analysis and ablations: [project page](https://roboparty.g
 | Motion refinement | Absent | **Added:** `postprocess` steps and profiles (source files read-only + hard-invariant assertions) |
 | Dynamics feasibility | Absent | **Added:** the `dynfeas` family (rewrites unreachable flight windows) |
 | C++ real-robot deployment | Absent | **Added:** `deploy/partymimic_cpp` fixed template + `config.yaml`, remote chords, guardian, exit policy |
-| Multi-dance management | Absent | **Added:** model registry + `pack` (≤ 16 dances per package, add a dance without recompiling) |
+| Multi-dance management | Absent | **Added:** model library + `pack` (≤ 16 dances per package, add a dance without recompiling; packing auto-registers admitted models) |
 | Audio sync | Absent | **Added:** timeline plan + pitch-preserving time stretch + `dance_t0` alignment |
 | Training-side engineering fixes | Already has torsional-friction DR, terrain curriculum, etc. | Fixes / additions on top (`ground_weld`, torsional-friction condim fix, read-only terrain inference; all config-gated) |
 
@@ -150,7 +142,7 @@ Run this **inside the Video2Robot checkout** (the script does not live in this r
 ./partymimic.sh run mydance       # same as ./partymimic.sh mydance
 ```
 
-Stages: `import → train → select → export → sim2sim → package → report`, in a background tmux session; running the same command again resumes from `last.pt` and skips finished stages.
+Stages: `import → train → select → export → sim2sim → package → report`, in a background tmux session; running the same command again resumes from `last.pt` and skips finished stages. When the `sim2sim` stage finds offline admission PASS, the final model is registered in the library (`library/<dance>/`) automatically — no manual `register`.
 
 Artifacts:
 
@@ -166,9 +158,13 @@ Operations commands (status, logs, resuming) are in [chapter 4](#4-operations-de
 ### 3.3 Multi-dance packaging
 
 ```bash
-./partymimic.sh pack                     # interactive selection of 1..16 dances
-./partymimic.sh pack mydance mydance2    # or name them
+./partymimic.sh pack mydance             # pack one dance
+./partymimic.sh pack mydance mydance2    # or several
+./partymimic.sh pack --dances mydance,mydance2
+./partymimic.sh pack                     # interactive selection of 1..16 dances from the library
 ```
+
+A name that is not in the library yet is resolved to the best **offline-admitted** run of that dance (`pm/admission.json`: Sim2Sim + ONNX parity + evaluation gate PASS), registered and packed in one step — no manual `register`. No admitted run, or an unadmitted library entry, is refused (`--allow-unadmitted` still produces an explicitly marked UNADMITTED package).
 
 Artifacts: `dist/partymimic_cpp_pack_<dances…>_cpp_g1_v4.zip` + `.zip.sha256` + `.admission.json` + `.info.md` (the file name gains `_EXPERIMENTAL` when the grade is experimental). Each dance is assigned a remote chord automatically; `L2+B` is never assigned because it is the emergency damping chord. Inspect a package without unpacking: `./partymimic.sh pack-info dist/<package>.zip`. Chords, adding dances and grades are covered in [§5.5 Multi-dance package details](#55-multi-dance-package-details).
 
@@ -263,7 +259,7 @@ Cropping happens on the Video2Robot side (written to `<dance>_crop/`, never over
 ./pm validate mydance --run-id <run> --it <iter> --conds envelope --n-ref 8 --n-real 8 --procs 8
 ```
 
-Report: `results/mydance/runs/<run>/reports/UNIFIED_EVAL.md`. It reports **XY/yaw-anchored 14-link MPJPE** (translation and heading aligned, root height kept) separately from **global trajectory error** — the former cannot stand in for the latter — plus tilt, foot penetration (5 mm threshold), slip, root drift, torque saturation and per-condition diagnostics. GPU physics is not bit-reproducible; differences between repeated runs are numerical reproducibility differences.
+Report: `results/mydance/runs/<run>/reports/UNIFIED_EVAL.md`. It reports **XY/yaw-anchored 14-link MPJPE** (translation and heading aligned, root height kept) separately from **global trajectory error** — the former cannot stand in for the latter — plus tilt, foot penetration (5 mm threshold), slip, root drift, torque saturation and per-condition diagnostics. GPU physics is not bit-reproducible: differences between repeated runs are numerical reproducibility differences.
 
 ### 4.5 Package inspection
 
@@ -324,6 +320,7 @@ Stand the robot up in the factory WalkRun first, with a safety tether and the e-
 | Training does not start / GPU busy | An existing task with the same recipe is taken over rather than started twice; use `--allow-concurrent` if you really need concurrency |
 | Short-run gate FAIL, training not continued | Read `reports/SHORT_RUN_GATE.md`; `--no-gate` skips it, but the package grade becomes EXPERIMENTAL |
 | Package grade EXPERIMENTAL | `pack-info` lists the reasons (iterations off the default recipe, gate skipped, refined reference motion, …); the package grade is the worst grade among enabled members |
+| `pack <dance>` says no model and no admitted run | The dance has no run with offline admission PASS yet (evaluation + ONNX parity + Sim2Sim). Run `./partymimic.sh run <dance>` first; an unverified model is never packaged and `./pm register` cannot bypass this |
 | Service refuses to start | `config.yaml` is parsed strictly: unknown key, altered model file, missing file, key conflict or YAML error; all dances in one package must share the robot-level parameters (kp / kd / joint limits / torque and velocity caps) |
 | Keys do nothing | `F1+F3` only works while idle and a dance chord only during dance selection; use `./start.sh --keytest` to confirm the keys are seen |
 | New package fails to start / stale processes | Run `./start.sh --stop` before unpacking the new package; the service carefully cleans its own stale processes (and never touches them while the control lock is held) |
@@ -346,9 +343,9 @@ Tags: **default** = part of the one-click pipeline; **optional** = off unless yo
 ./pm postprocess mydance --pp-steps ankle,velocity,ground     # pick individual steps
 ```
 
-Steps (fixed execution order): `rootdyn, smooth, mapcheck, velocity, ankle, selfcol, balance, dynfeas, contactret, contact, slip, root, ground`; `--pp-steps` picks a subset. Profiles: `conservative` (joint velocity 0.9× the hardware limit + ankle soft limit — **the only profile labelled validated**), `ground`, `contact`, `full`, `feasible` (+ 30 mm self-collision reconstruction), `feasible_safe` (45 mm), `feasible_dyn` (+ `balance`), `refined` / `refined_dyn` (+ `mapcheck` joint-mapping repair), `dynfeas` / `dynfeas_jump`, `contactret` (contact-consistent re-retargeting) — everything except `conservative` is experimental.
+Steps (fixed order): `rootdyn, smooth, mapcheck, velocity, ankle, selfcol, balance, dynfeas, contactret, contact, slip, root, ground`; `--pp-steps` picks a subset. Profiles: `conservative` (joint velocity 0.9× the hardware limit + ankle soft limit — **the only validated one**), `ground`, `contact`, `full`, `feasible` (+ 30 mm self-collision reconstruction), `feasible_safe` (45 mm), `feasible_dyn` (+ `balance`), `refined` / `refined_dyn` (+ `mapcheck` joint-mapping repair), `dynfeas` / `dynfeas_jump`, `contactret` (contact-consistent re-retargeting) — all others are experimental.
 
-Source files are never rewritten: the new reference goes to `results/mydance/motions/mydance_pp<tag>/` (and `_padded/`), and every run asserts hard invariants (50 Hz, contacts, rhythm, joint limits, protected flight windows) and refuses to write on failure; only `rootdyn` crops a lead / tail tracking-failure segment and changes the frame count, and it is always reported. Before/after comparison: `results/mydance/postprocess/<tag>/POSTPROCESS_<tag>.md` (with `metrics.json` and a comparison figure next to it). Any run trained on a refined reference is graded experimental and defaults to the run name `exp_pp<tag>`, so it never overwrites the formal run.
+Source files are never rewritten: the new reference goes to `results/mydance/motions/mydance_pp<tag>/` (and `_padded/`), and every run asserts hard invariants (50 Hz, contacts, rhythm, joint limits, protected flight windows) and refuses to write on failure; only `rootdyn` crops a lead / tail tracking-failure segment and changes the frame count, and it is always reported. Before/after comparison: `results/mydance/postprocess/<tag>/POSTPROCESS_<tag>.md` (with `metrics.json` and a comparison figure next to it). Any run trained on a refined reference is graded experimental and defaults to `exp_pp<tag>`, so it never overwrites the formal run.
 
 ### 5.2 Dynamics feasibility
 
@@ -442,8 +439,6 @@ Held-out benchmarks, recipe ablations and the evaluation protocol are on the ups
 ## 6. Acknowledgements
 
 **First and foremost, thanks to the upstream open-source project [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) and its contributors.** This repository is an engineering extension built on upstream's results (tracking algorithm, training recipe, simulation and data toolchain): upstream answers "how to learn the motion", this repository answers "how to get it from video to hardware". Upstream's demos, robot support and benchmark results belong to upstream and are not counted as this repository's verification results.
-
-The remaining acknowledgements are split into inheritance and references:
 
 **Code lineage**
 

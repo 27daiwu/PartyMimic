@@ -167,6 +167,35 @@ class TestOneclickRules(unittest.TestCase):
             state = json.loads((root / "oneclick_robust_d_v1.json").read_text())["train"]
             self.assertEqual((state["status"], state["gate"], state["iterations"]), ("STOPPED_GATE_FAIL", "FAIL", 6000))
 
+    def test_sim2sim_stage_registers_an_admitted_run_without_a_register_call(self):
+        from pmpipe import oneclick as O
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run = SimpleNamespace(done=lambda n: False, manifest=lambda: {"train_cfg": "robust_d_v1"}, iteration=lambda: 40000,
+                                  admission=lambda: {"real_robot_admission": "PASS", "final": {"iteration": 40000}, "sim2sim": {"passed": True},
+                                                     "onnx_parity": {"pass": True}, "eval_gate": {"passed": True}})
+            d = SimpleNamespace(name="kun_v2", dir=root, pm=root, npz=SimpleNamespace(exists=lambda: True), padded_npz=SimpleNamespace(exists=lambda: True),
+                                index=lambda: {"runs": {"robust_d_v1": {}}}, run=lambda rid: run,
+                                metrics=root, reports=root, deploy=root / "deploy")
+            a = SimpleNamespace(name="kun_v2", train_cfg="robust_d_v1", stages="sim2sim", init_from=None, resume=False, allow_qa_fail=False,
+                                iters=None, gpu="auto", num_envs=None, smoke=False, allow_concurrent=False, no_gate=False, eval_cfg=None,
+                                procs=4, allow_unadmitted=False, experimental=False)
+            calls, reg = [], {}
+            def fake_call(*args, **kw):
+                calls.append(args[0])
+                return 0
+            def fake_reg(r, **kw):
+                reg["called"] = True
+                return {"name": "kun_v2"}, None
+            with mock.patch.object(O, "Dance", return_value=d), mock.patch.object(O, "load_cfg", return_value={"name": "robust_d_v1", "iterations": 40000}), \
+                 mock.patch.object(O, "resolve_run_id", return_value=("robust_d_v1", False)), mock.patch.object(O, "stage_list", return_value=["sim2sim"]), \
+                 mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=fake_call), \
+                 mock.patch.object(O, "summary", return_value=""), mock.patch("pmpipe.registry.try_register", side_effect=fake_reg):
+                O.run_stages(a)
+            self.assertNotIn("register", calls)       # no separate `pm register` subprocess any more
+            self.assertTrue(reg.get("called"))
+            self.assertTrue(json.loads((root / "oneclick_robust_d_v1.json").read_text())["register"]["ok"])
+
     def test_status_distinguishes_gate_fail_from_interrupted_pending(self):
         from pmpipe import oneclick as O
         with tempfile.TemporaryDirectory() as td:

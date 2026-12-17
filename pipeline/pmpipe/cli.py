@@ -488,11 +488,10 @@ def cmd_register(a):
     """V2.3: copy the admitted final model of a run into the dance library (library/<name>/) for template packages."""
     from . import registry as REG
     from .package import grade_package
-    d = _dance(a)
-    run = d.run(getattr(a, "run_id", None))
+    run = _dance(a).run(getattr(a, "run_id", None))
     dcfg = load_cfg("deploy", a.deploy_cfg) if getattr(a, "deploy_cfg", None) else load_cfg("deploy", "cpp_g1_v4")
     grade, why = grade_package(run, dcfg, force_experimental=a.experimental)
-    m = REG.register(run, name=a.name, grade=grade, grade_reasons=why, allow_unadmitted=a.allow_unadmitted, force=a.force)
+    m = REG.register_dance_run(run, name=a.name, grade=grade, grade_reasons=why, allow_unadmitted=a.allow_unadmitted, force=a.force)   # admission checked inside registry.register
     print(f"[pm] registered '{m['name']}' ({m['grade'].upper()}, admitted={m['admitted']}): {m['dir']}  window {m['window_s']:g} s" + ("  (" + "; ".join(m["grade_reasons"]) + ")" if m["grade_reasons"] else ""))
 
 
@@ -1309,8 +1308,8 @@ def build_parser():
     s = add("register", cmd_register, "V2.3：把已准入 run 的最终模型登记进模型注册表（library/<名>/），供模板包 / bundle 使用"); s.add_argument("--name", default=None, help="登记名（默认：正式 run=舞蹈名，其它=<舞蹈>_<run>）")
     s.add_argument("--force", action="store_true"); s.add_argument("--experimental", action="store_true"); s.add_argument("--allow-unadmitted", action="store_true"); s.add_argument("--deploy-cfg", default=None)
     for nm in ("pack", "bundle"):
-        s = sub.add_parser(nm, help="V2.6：舞蹈库 -> 一个多舞蹈模板包（--dances a,b,c；自动分配舞蹈键；无参数 = 交互选择；bundle = pack 的别名）"); s.set_defaults(fn=cmd_bundle)
-        s.add_argument("names", nargs="*"); s.add_argument("--dances", default=None, help="逗号分隔的库名（1..16 个）"); s.add_argument("--chords", default=None, help="name:KEY+KEY[,…] 覆盖自动分配的舞蹈键")
+        s = sub.add_parser(nm, help="V2.6：舞蹈库/已准入 run -> 一个多舞蹈模板包（name 或 --dances a,b,c；未登记自动查找已准入 run 并登记；自动分配舞蹈键；无参数 = 交互选择）"); s.set_defaults(fn=cmd_bundle)
+        s.add_argument("names", nargs="*", help="舞蹈名/库名（未登记时自动查找该舞蹈已准入的 run 并登记，再打包）"); s.add_argument("--dances", default=None, help="逗号分隔的库名或舞蹈名（1..16 个；未登记自动登记）"); s.add_argument("--chords", default=None, help="name:KEY+KEY[,…] 覆盖自动分配的舞蹈键")
         s.add_argument("--disable", default=None, help="逗号分隔：打进包但 enabled: false 的舞蹈（也可事后改 config.yaml 一行）")
         s.add_argument("--music", action="append", default=None, metavar="NAME=FILE", help="V2.6.1：该舞蹈的音乐（16 kHz 单声道 16-bit 的 .pcm / .wav）→ audio/<名>.pcm，config.yaml 写 music: true；也可把 music.pcm|wav 放进 library/<名>/ 自动带入")
         s.add_argument("--music-offset", action="append", default=None, metavar="NAME=SEC", help="音频同步偏移（秒，[-5,30]；>0 晚于舞蹈开始，<0 提前，提前量不得超过 runtime.lead_in_s）；之后可直接改 config.yaml")

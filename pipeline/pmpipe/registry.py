@@ -13,7 +13,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .core import REPO, RESULTS, Run, die, now, read_json, say, sha256, write_json
+from .core import REPO, RESULTS, Dance, Run, die, now, read_json, say, sha256, write_json
 
 FILES = ("policy.onnx", "policy_params.txt", "motion.bin")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,40}")
@@ -58,6 +58,28 @@ def load(name: str) -> dict:
     return m
 
 
+def admission_problems(run: Run) -> list[str]:
+    """Why this run is NOT eligible for the library (empty = eligible). The admission record is the single source of truth, but its
+    recorded sub-gates must agree with a PASS and the exported final assets must still exist (never register/pack an unverified model)."""
+    adm = run.admission() or {}
+    bad = []
+    if adm.get("real_robot_admission") != "PASS":
+        bad.append(f"offline admission is '{adm.get('real_robot_admission', 'none')}'")
+    for key, field, label in (("sim2sim", "passed", "Sim2Sim"), ("onnx_parity", "pass", "ONNX parity"), ("eval_gate", "passed", "evaluation gate")):
+        rec = adm.get(key)
+        if rec and not rec.get(field):
+            bad.append(f"{label} FAIL")
+    fin = adm.get("final") or {}
+    if not fin:
+        bad.append("no exported final model")
+    else:
+        A = Path(fin.get("assets") or "")
+        miss = [f for f in FILES if not (A / f).is_file()]
+        if miss:
+            bad.append(f"final assets missing: {', '.join(miss)} ({A})")
+    return bad
+
+
 def list_models() -> list[dict]:
     """Rows of the library (cheap: reads meta.json only)."""
     out = []
@@ -92,6 +114,127 @@ def migrate(src: Path, dst: Path | None = None, rename: dict | None = None) -> l
     return done
 
 
+def try_register(run: Run, name: str | None = None, experimental: bool = False, dcfg: dict | None = None, log=None) -> tuple[dict | None, str | None]:
+    """Register an admitted run automatically (training/evaluation/export/sim2sim chain). Never fatal: returns (meta, None) on success or
+    (None, reason) when the run is not eligible or registration fails - the caller reports a warning and the workflow continues."""
+    from .package import grade_package
+    from .core import load_cfg
+    try:
+        bad = admission_problems(run)
+        if bad:
+            return None, "; ".join(bad)
+        grade, why = grade_package(run, dcfg or load_cfg("deploy", "cpp_g1_v4"), force_experimental=experimental)
+        return register(run, name=name, grade=grade, grade_reasons=why, force=True, log=log), None
+    except SystemExit as e:
+        return None, f"registration refused (exit {e.code})"
+    except Exception as e:   # registration is a convenience, never a reason to lose a finished training run
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _run_rank(run: Run, adm: dict) -> tuple:
+    """Best eligible run first: a run whose admission PASSed, fewer experimental deviations, formal before experimental, then the latest."""
+    from .package import grade_package
+    from .core import load_cfg
+    try:
+        grade, why = grade_package(run, load_cfg("deploy", "cpp_g1_v4"))
+    except Exception:
+        grade, why = "experimental", ["grade unavailable"]
+    it = (adm.get("final") or {}).get("iteration") or run.iteration()
+    return (0 if grade == "formal" else 1, len(why), -int(it or 0), 0 if run.id == "robust_d_v1" and not run.meta.get("clip") and not run.meta.get("init_from") else 1, run.id)
+
+
+def find_admitted_run(dance_name: str) -> Run | None:
+    """The best run of a dance that passes the offline admission check (admission_problems is empty). None when there is none."""
+    try:
+        d = Dance(dance_name)
+    except SystemExit:
+        return None
+    if not d.dir.exists():
+        return None
+    idx = d.index()
+    cands = []
+    for rid in idx.get("runs", {}):
+        try:
+            run = d.run(rid)
+            if not admission_problems(run):
+                cands.append(run)
+        except SystemExit:
+            continue
+    return min(cands, key=lambda r: _run_rank(r, r.admission())) if cands else None
+
+
+def run_status_table(dance_name: str) -> list[str]:
+    """One line per run of a dance: run id + admission state (for the error message when nothing can be packed)."""
+    out = []
+    try:
+        d = Dance(dance_name)
+    except SystemExit:
+        return out
+    if not d.dir.exists():
+        return out
+    for rid in d.index().get("runs", {}):
+        try:
+            run = d.run(rid)
+            adm = run.admission() or {}
+            bad = admission_problems(run)
+            out.append(f"  {rid}: admission {adm.get('real_robot_admission', 'none')}" + ("" if not bad else " (" + "; ".join(bad) + ")"))
+        except SystemExit:
+            continue
+    return out
+
+
+def resolve_model(name: str, auto_register: bool = True, allow_unadmitted: bool = False, log=None) -> dict:
+    """Library entry for `name`. When it is not registered yet, the best ADMITTED run of that dance is registered on the fly
+    (auto_register); an existing but UNADMITTED entry is replaced by such a run when one exists. An admitted entry is used as it is
+    (it is a verified, self-contained copy). Without an admitted run the pack is refused: a model that has not passed the offline
+    admission gates is never packaged."""
+    d = model_dir(name)
+    if (d / "meta.json").exists():
+        m = load(name)   # raises its own clear error when files are missing / edited after registration
+        if m.get("admitted") or allow_unadmitted:
+            return m
+        run = find_admitted_run(name) if auto_register else None
+        if run is not None:
+            (log or say)(f"[registry] '{name}' is an UNADMITTED entry: replacing it with admitted run {run.dance.name}/{run.id}")
+            m = _register_or_die(run, name=name, force=True, log=log)
+            if m.get("admitted"):
+                return m
+        die(f"library model '{name}' is not admitted: refusing to package it "
+            f"({'no admitted run exists' if auto_register else 'register an admitted run first'})", 5)
+    run = find_admitted_run(name) if (auto_register and not allow_unadmitted) else None
+    if run is None:
+        rows = run_status_table(name)
+        if not rows:   # no run at all: the historical "no model in the library" error
+            return load(name)
+        die(f"no model '{name}' in the library {registry_root()} and no admitted run of dance '{name}' in {RESULTS}:\n"
+            + "\n".join(rows) + f"\nonly an offline-admitted run (evaluation + ONNX parity + Sim2Sim PASS) can be packed: run `./partymimic.sh run {name}` first", 5)
+    (log or say)(f"[registry] '{name}' is not registered yet: registering admitted run {run.dance.name}/{run.id} (it{(run.admission().get('final') or {}).get('iteration')})")
+    m = _register_or_die(run, name=name, log=log)
+    if not m.get("admitted"):
+        die(f"library model '{name}' is not admitted: refusing to package it", 5)
+    return m
+
+
+def _register_or_die(run: Run, name: str | None = None, force: bool = False, log=None) -> dict:
+    """register() with a readable error instead of a traceback (the library copy is the package's only model source)."""
+    try:
+        return register(run, name=name, force=force, log=log)
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"registration of {run.dance.name}/{run.id} failed ({type(e).__name__}: {e}); the run stays in results/ and can be registered again later", 6)
+
+
+def register_dance_run(run: Run, name: str | None = None, grade: str | None = None, grade_reasons=(), allow_unadmitted: bool = False, force: bool = False, log=None) -> dict:
+    """CLI / auto-registration entry: grade the run, then copy it into the library. A grade passed explicitly is used as is (FORCE
+    experimental); otherwise the grade is derived from the run (same rule as `pm package`)."""
+    if grade is None:
+        from .package import grade_package
+        from .core import load_cfg
+        grade, grade_reasons = grade_package(run, load_cfg("deploy", "cpp_g1_v4"))
+    return register(run, name=name, grade=grade, grade_reasons=grade_reasons, allow_unadmitted=allow_unadmitted, force=force, log=log)
+
+
 def default_name(run: Run) -> str:
     """Formal default run -> the dance name; any other run -> <dance>_<run id> (an experiment never takes the dance's plain name)."""
     return run.dance.name if run.id == "robust_d_v1" and not run.meta.get("clip") and not run.meta.get("init_from") else f"{run.dance.name}_{run.id}"[:41]
@@ -101,9 +244,10 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
     """Copy run's exported final model into the registry. Refuses a run that is not admitted unless allow_unadmitted (then recorded admitted=false)."""
     import numpy as np
     adm = run.admission()
-    ok = adm.get("real_robot_admission") == "PASS"
+    bad = admission_problems(run)
+    ok = not bad
     if not ok and not allow_unadmitted:
-        die(f"run {run.dance.name}/{run.id}: admission is '{adm.get('real_robot_admission', 'none')}': only an admitted model can be registered (see {run.reports / 'SELECTION_REPORT.md'}); --allow-unadmitted records it as NOT admitted", 5)
+        die(f"run {run.dance.name}/{run.id}: {': '.join(bad)}: only an admitted model can be registered (see {run.reports / 'SELECTION_REPORT.md'}); --allow-unadmitted records it as NOT admitted", 5)
     fin = adm.get("final")
     if not fin:
         die(f"run {run.dance.name}/{run.id}: no exported final model (run `./pm sim2sim {run.dance.name}`)", 5)
@@ -121,7 +265,7 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
     new_hashes = {h: sha256(A / f) for f, h in (("policy.onnx", "onnx_sha256"), ("policy_params.txt", "params_sha256"), ("motion.bin", "motion_sha256"))}
     d = model_dir(nm)
     old = read_json(d / "meta.json") if d.exists() else None
-    if old and not force:
+    if old:
         if all(old.get(k) == v for k, v in new_hashes.items()) and old.get("grade") == grade and old.get("admitted") == ok:
             (log or say)(f"[registry] '{nm}' already registered with identical files: unchanged")
             if not (model_dir(nm) / "music.pcm").is_file():   # V2.14: an entry registered before the audio chain existed gets its music filled in (no re-registration, no retraining)
@@ -130,7 +274,8 @@ def register(run: Run, name: str | None = None, grade: str | None = None, grade_
                     old["audio"] = au; write_json(model_dir(nm) / "meta.json", old)
                     (log or say)(f"[registry] music '{nm}': {au['kind']} plan, {au['seconds']:.2f} s -> {model_dir(nm) / 'music.pcm'}")
             return load(nm)
-        die(f"registry already holds a different model named '{nm}' (run {old.get('run')} it{old.get('iteration')}, grade {old.get('grade')}); give --name or --force", 6)
+        if not force:
+            die(f"registry already holds a different model named '{nm}' (run {old.get('run')} it{old.get('iteration')}, grade {old.get('grade')}); give --name or --force", 6)
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
     for f in FILES:

@@ -876,9 +876,11 @@ def pack_grade(entries: list[dict], force_experimental: bool = False) -> tuple[s
 
 
 def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str | None = None, chords: dict | None = None, experimental: bool = False, allow_unadmitted: bool = False,
-           build_check: bool | None = None, log=None, disable: list[str] | None = None, music: dict | None = None) -> dict:
+           build_check: bool | None = None, log=None, disable: list[str] | None = None, music: dict | None = None, auto_register: bool = True) -> dict:
     """`./partymimic.sh pack --dances a,b,c`: ONE template package from library models. names[i] may carry its own trigger chord via `name:L1+B`; `chords` overrides; `disable` = dances shipped with
-    `enabled: false`. Chords are auto-assigned in CHORD_ORDER (never L2+B). The first ENABLED dance is the default (pre-warmed first)."""
+    `enabled: false`. Chords are auto-assigned in CHORD_ORDER (never L2+B). The first ENABLED dance is the default (pre-warmed first).
+    A name that is not in the library yet is resolved to the best offline-ADMITTED run of that dance and registered first (auto_register);
+    an unadmitted library entry is never packaged unless allow_unadmitted is given (marked UNADMITTED)."""
     from .core import RESULTS
     if not dcfg.get("template"):
         die(f"deploy config {dcfg.get('name')} is a pre-V2.3 config: use --deploy-cfg cpp_g1_v4 (the default)", 6)
@@ -886,7 +888,7 @@ def bundle(names: list[str], dcfg: dict, out_dir: Path | None = None, pname: str
     off = set(disable or [])
     for n in names:
         nm, _, c = n.partition(":")
-        m = REG.load(nm)
+        m = REG.resolve_model(nm, auto_register=auto_register, allow_unadmitted=allow_unadmitted, log=log)   # not in the library yet: best offline-admitted run of this dance, registered first
         if c:
             ch[nm] = c
         if (music or {}).get(nm) is None and not (Path(m["dir"]) / "music.pcm").is_file():

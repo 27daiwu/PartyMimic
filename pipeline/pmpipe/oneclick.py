@@ -189,12 +189,20 @@ def run_stages(a):
         if rc not in (0, 1):
             die(f"stage 'sim2sim' failed (rc={rc})", rc)
         if adm_ok or a.allow_unadmitted:   # V2.6: an admitted run is registered into the dance library right away (training and packaging are decoupled: `--to sim2sim` still leaves a library entry)
-            rr = call_pm(log, "register", d.name, *common, *(["--experimental"] if a.experimental else []), *(["--allow-unadmitted"] if (a.allow_unadmitted and not adm_ok) else []), "--force")
-            if rr == 0:
-                say(f"[partymimic] registered in the dance library: ./partymimic.sh list   (pack: ./partymimic.sh pack --dances ...)")
-                st.set("register", ok=True)
-            else:
-                say("[partymimic] WARNING: library registration failed (see the log above); `./partymimic.sh register` can be repeated")
+            if adm_ok:
+                from . import registry as REG
+                meta, why = REG.try_register(d.run(rid), experimental=a.experimental, log=log)
+                if meta:
+                    say(f"[partymimic] registered in the dance library as '{meta['name']}': ./partymimic.sh list   (pack: ./partymimic.sh pack " + d.name + ")")
+                    st.set("register", ok=True, name=meta["name"])
+                else:
+                    say(f"[partymimic] WARNING: library registration failed ({why}); `./partymimic.sh register {d.name}` can be repeated")
+            else:   # unadmitted: only the explicit --allow-unadmitted records it (as NOT admitted)
+                rr = call_pm(log, "register", d.name, *common, *(["--experimental"] if a.experimental else []), "--allow-unadmitted", "--force")
+                if rr == 0:
+                    st.set("register", ok=True, admitted=False)
+                else:
+                    say("[partymimic] WARNING: library registration failed (see the log above)")
         if not adm_ok:
             say(f"[partymimic] offline admission is {adm.get('real_robot_admission')}: no formal or experimental package unless --allow-unadmitted (UNADMITTED, inspection only). See {d.run(rid).reports / 'SELECTION_REPORT.md'}")
             if not a.allow_unadmitted and "package" in stages:
@@ -427,6 +435,7 @@ def build_parser():
                                        "  ./partymimic.sh run kun --from sim2sim             # 从已有结果继续，不重训\n"
                                        "  ./partymimic.sh run /path/kun_v2_crop.npz --name kun_v2_crop --use crop  # 修正动作用独立名，严禁复用 raw 旧 run\n"
                                        "  ./partymimic.sh status kun                         # gate: PASS / FAIL / PENDING\n"
+                                       "  ./partymimic.sh pack shuo_ai_ni                     # 自动查找已准入模型，未登记则先登记再打包\n"
                                        "  ./partymimic.sh pack --dances shuo_ai_ni,diy,kun,ssb,diy_full\n"
                                        "  ./partymimic.sh stop kun                           # 停训；重跑原命令幂等恢复\n"
                                        "说明: 默认动作精修/V2.8 phase-aware 均关闭；仅在明确传参时启用。V2.9 部署按动作时长写超时，不改变按键/退出保护。\n"
