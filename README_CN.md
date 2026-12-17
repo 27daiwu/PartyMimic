@@ -6,434 +6,487 @@
 
 # PartyMimic
 
-**把一段舞蹈视频变成人形机器人策略，再打成一个能直接上机运行的 C++ 部署包 —— 从视频到仿真再到真机。**
+**把一段舞蹈视频变成人形机器人策略和可部署的 C++ 包 —— Video → Sim → Real 全流程打通。**
 
-输入一段真人跳舞的单目 MP4。PartyMimic 把动作重定向到机器人，训练一个全身跟踪策略，在仿真里验证整条部署链，最后打包成一个 C++ 程序：在机器人上编译一次，用原厂遥控器按键触发。离线流水线全程不连接机器人。
+本仓库是 [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) 的**工程化二次开发**：上游提供动作跟踪算法与训练配方，本仓库在其之上补齐"从视频到真机"的完整流水线（Video2Robot 接入 → 一键训练与选模 → Sim2Sim 验证 → C++ 真机部署 → 多舞蹈与音频同步）。**本仓库不提出新的训练算法**，训练配方沿用上游；新增的是工程链路、离线验证与真机部署能力。差异明细见 [§1.2 与上游的区别](#12-与上游的区别)，来源与许可见 [第六章 鸣谢](#6-鸣谢) 与 [第七章 许可证](#7-许可证)。
 
 ```
 MP4 ── Video2Robot ──▶ NPZ（50 Hz）── 训练 ──▶ Sim2Sim ──▶ C++ 部署包 ──▶ 真机
 ```
 
-PartyMimic 是**在优秀开源项目之上搭建的工程化流水线**，不是从零发明的方法。训练配方属于 SuperMimic 家族；代码派生自 [BlinkMimic](https://github.com/fuyichen0725/blinkmimic)（其又基于 [supermimic_vibed](https://github.com/zita-ch/supermimic_vibed) 与 [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack)）；仿真基于 [mjlab](https://github.com/mujocolab/mjlab) 与 [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp)；视频转动作来自我们的 [video2robot](https://github.com/27daiwu/video2robot)，它封装了 [PromptHMR](https://github.com/yufu-wang/PromptHMR) 与 [GMR](https://github.com/YanjieZe/GMR)。详见[致谢](#5-致谢)。请尊重原作者及其许可证。
-
 ## 演示
+
+`docs/` 下的演示视频与项目主页均来自上游 Roboparty/PartyMimic，**不是本仓库的验证成果**：
 
 | | |
 |---|---|
-| [▶ G1 · 全身舞蹈](docs/static/videos/g1_dance.mp4) | [▶ G1 · 运动/行走](docs/static/videos/g1_locomotion.mp4) |
-| [▶ G1 · 起立坐下（真机）](docs/static/videos/real_g1_sit_stand.mp4) | [▶ RP1 · 后空翻（真机）](docs/static/videos/real_rp1_backflip.mp4) |
+| [▶ G1 · 全身舞蹈](docs/static/videos/g1_dance.mp4) | [▶ G1 · 行走](docs/static/videos/g1_locomotion.mp4) |
+| [▶ G1 · 坐起（真机）](docs/static/videos/real_g1_sit_stand.mp4) | [▶ RP1 · 后空翻（真机）](docs/static/videos/real_rp1_backflip.mp4) |
 
-更多视频、数据多样性分析、配方消融与留出集评测：[项目主页](https://roboparty.github.io/PartyMimic/)（`docs/index.html`）。
+上游的方法、数据分析与消融实验见 [项目主页](https://roboparty.github.io/PartyMimic/)（`docs/index.html`）。本仓库自己的运行结果、报告与部署包都在 `results/`（git-ignored），不在 README 里复述。
 
 ---
 
 ## 1. 项目介绍
 
-### 流水线做什么
+### 1.1 项目定位
 
-| 环节 | 内容 | 入口 |
+- **目标**：一段单目舞蹈视频一路走到真机，中间每一步都有离线门槛与可追溯产物。
+- **不做的事**：不改动上游的训练算法与配方；不把离线准入当作真机结论。
+- **全流程离线**：从视频到部署包都不连接机器人；只有包内的 `./start.sh` 在机器人上等待遥控器按键。
+
+### 1.2 与上游的区别
+
+| 能力 | 上游 Roboparty/PartyMimic | 本仓库 |
 |---|---|---|
-| 视频转动作 | 单目 MP4 → 机器人 50 Hz 原生 NPZ | [video2robot](https://github.com/27daiwu/video2robot)（独立仓库，见 §2.1） |
-| 导入 + QA | 运动学质量闸门；源文件不被修改 | `./partymimic.sh run <舞蹈>` |
-| 训练 | 全身跟踪策略，默认 40000 轮，从仓库自带 G1 权重热启动 | 同上 |
-| 选模 | 独立种子集复评，取平衡优先的最优候选 | 同上 |
-| Sim2Sim | 在 MuJoCo 中跑部署链闭环：15 种工况 × 24 个初态 | 同上 |
+| 动作跟踪算法与训练配方 | 原创（mjlab + MuJoCo Warp，41 h 动作库通用策略，G1 / RP1） | 沿用，不改算法 |
+| 单动作 ONNX 导出 | `tools/export_deploy_onnx.py` | 接入流水线（`pm export`），增加 PyTorch / ONNX 一致性校验 |
+| Sim2Real 评估 | 需要外部 `sim2real` 仓库 + `tools/sim2real.patch` | 自带部署链 Sim2Sim 闭环（15 工况 × 24 初态）与独立 `pm validate` |
+| Video2Robot 接入 | 无 | **新增**：50 Hz 原生 NPZ 输入、数据根约定、运动学 QA |
+| 一键训练与选模 | 无（`scripts/train.sh` 手动） | **新增**：`./partymimic.sh run`（import → … → report）、短程闸门、平衡优先选模 |
+| 动作精修 | 无 | **新增**：`postprocess` 步骤与 profile（源文件只读 + 硬不变量断言） |
+| 动力学可行性处理 | 无 | **新增**：`dynfeas` 系列（改写不可达的腾空窗口） |
+| C++ 真机部署 | 无 | **新增**：`deploy/partymimic_cpp` 固定模板 + `config.yaml`，遥控器组合键、guardian、退出策略 |
+| 多舞蹈管理 | 无 | **新增**：模型注册表 + `pack`（≤ 16 支/包，加舞不重编译） |
+| 音频同步 | 无 | **新增**：时间轴计划 + 保音高变速 + `dance_t0` 对齐 |
+| 训练侧工程化修正 | 已有扭转摩擦 DR、地形课程等能力 | 在其基础上修正 / 新增（`ground_weld`、扭转摩擦 condim 修正、地形推断只读化等，按配置启用） |
+
+### 1.3 流水线做什么
+
+| 阶段 | 内容 | 入口 |
+|---|---|---|
+| 视频 → 动作 | 单目 MP4 → 机器人 50 Hz 原生 NPZ | [video2robot](https://github.com/27daiwu/video2robot)（独立仓库，§2.1） |
+| 导入 + QA | 运动学质量门槛；源文件永不修改 | `./partymimic.sh run <舞蹈名>` |
+| 训练 | 全身跟踪策略，默认 40000 轮，从随仓库分发的 G1 权重热启动 | 同上 |
+| 选模 | 独立种子集硬复评 + 平衡优先筛选 | 同上 |
+| Sim2Sim | 部署链闭环（C++ 守卫等价 + 200 Hz PD + MuJoCo），15 工况 × 24 初态 | 同上 |
 | 打包 | 固定 C++ 模板 + `config.yaml` + 模型三件套 + 音乐 → zip | 同上 |
-| 真机 | 机载编译一次，遥控器组合键武装 | `./build.sh`、`./start.sh` |
+| 真机 | 机载编译一次，遥控器按键武装 | `./build.sh`、`./start.sh` |
 
-除最后一行外全部离线完成。**离线准入不等于真机结论** —— 见 [§3.5 遥控器操作](#35-遥控器操作) 中的上机安全说明。
+除最后一行外全部离线。离线准入**不等于**真机结论，见 [§3.5 遥控器操作](#35-遥控器操作) 与 [§4.8 首次真机分阶段验证](#48-首次真机分阶段验证)。
 
-### 核心功能
+### 1.4 机型支持与实验环境
 
-- **一条命令走完全程。** `./partymimic.sh run <舞蹈>` 依次执行导入 → 训练 → 选模 → 导出 → Sim2Sim → 打包 → 报告，在 tmux 中后台运行，可断点续训、幂等重跑。
-- **单卡、分钟到小时级。** 36.9 s 的舞蹈在单张 RTX 4090 上约 1.5 小时训练完成；默认配方从 `tools/download_data.sh` 获取的预训练权重热启动。
-- **是闸门，不是演示。** 只有 Sim2Sim 在 C++ 等价控制链（200 Hz PD + MuJoCo）上通过才出包；失败会阻断打包，而不是静默下发。
-- **多舞蹈包。** 一个包最多 16 支舞，每支一个独立组合键；往已装好的包里加舞蹈不需要重新编译。
-- **音乐始终与动作同步。** 音乐按动作的时间轴切片、保持音调地变速、逐帧对齐；不改变时间轴的精修则逐位保留原音轨。
-- **可复现。** 每次运行冻结配置、记录输入哈希，并可用 `./pm snapshot` 生成可重建的复现快照。
-
-### 支持机型
-
-| 环节 | 支持的机器人 |
+| 范围 | 机型 |
 |---|---|
-| 部署包（真机运行） | **Unitree G1** —— 29 自由度，Unitree SDK2 + CycloneDDS，机载 aarch64 电脑 |
-| 训练 / Sim2Sim / 评估 | **Unitree G1**（29 自由度）、**RoboParty RP1**（28 自由度） |
+| 本仓库完整流水线（Video → Sim → Real，含 C++ 部署包） | **仅 Unitree G1**（29 DoF，Unitree SDK2 + CycloneDDS，机载 aarch64）做过实际验证 |
+| 训练 / Sim2Sim / 评估（沿用上游能力） | Unitree G1（29 DoF）、RoboParty RP1（28 DoF） |
 
-视频侧支持更多机型，见 [video2robot 支持机型](https://github.com/27daiwu/video2robot/blob/main/README_CN.md#6-支持机型与输出格式)。
+RP1 的真机演示与上游支持的其他机型属于上游成果，**不计为本仓库的真机验证**。视频侧支持的机型更多，见 [video2robot 的支持机型说明](https://github.com/27daiwu/video2robot)。
+
+**实验环境**（本仓库的实测环境，不是通用性能承诺）：CPU Intel Core i9-14900KF；GPU NVIDIA GeForce RTX 4090（24 GB）。在该环境下，一支约 37 s 的舞蹈按默认配方训练约 1.5 小时；换机器、换动作长度或换配方都会改变这个数字。
 
 ---
 
 ## 2. 环境部署
 
-### 2.1 Video2Robot（视频转动作）
+### 2.1 Video2Robot（视频 → 动作）
 
-直接使用 [27daiwu/video2robot](https://github.com/27daiwu/video2robot)，按**它的** README 安装与配置 —— 两个 conda 环境、模型下载、PromptHMR / GMR 的配置都在那边，这里不重复。
-
-```bash
-git clone https://github.com/27daiwu/video2robot.git
-cd video2robot            # 安装方式见该仓库 README
-```
-
-PartyMimic 只消费它的输出目录：
+安装与配置（两个 conda 环境、模型下载、PromptHMR / GMR 配置）见 [27daiwu/video2robot](https://github.com/27daiwu/video2robot) 的 README。PartyMimic 只消费它的输出目录：
 
 ```
-<数据根>/<舞蹈名>/partymimic/<舞蹈名>/<舞蹈名>.npz                    原始片段，50 Hz
-<数据根>/<舞蹈名>/partymimic/<舞蹈名>_padded/<舞蹈名>_padded.npz      前后各 1 s 保持的训练片段
-<数据根>/<舞蹈名>/partymimic/<舞蹈名>_crop/<舞蹈名>_crop.npz          可选的裁剪版
+<数据根>/<舞蹈名>/partymimic/<舞蹈名>/<舞蹈名>.npz                  原始片段，50 Hz
+<数据根>/<舞蹈名>/partymimic/<舞蹈名>_padded/<舞蹈名>_padded.npz    1 s 保持 + 片段 + 1 s 保持
+<数据根>/<舞蹈名>/partymimic/<舞蹈名>_crop/<舞蹈名>_crop.npz        可选裁剪版
 ```
 
 ### 2.2 PartyMimic（训练与打包）
 
-**环境要求**
+**要求**
 
-- Linux x86_64（训练、Sim2Sim、打包都在 PC 上完成）
-- NVIDIA GPU + CUDA 12.8 驱动（默认安装 torch 2.9.0 + warp-lang 1.16.0）
-- [uv](https://docs.astral.sh/uv/)；Python 3.10–3.13 由 uv 自动准备
+- 训练 / Sim2Sim / 打包：Linux x86_64
+- NVIDIA GPU + CUDA 12.8 驱动（默认装 torch 2.9.0 + warp-lang 1.16.0）
+- [uv](https://docs.astral.sh/uv/)（Python 3.10–3.13 由 uv 管理）
 - 只有训练需要 GPU
 
 ```bash
 git clone https://github.com/27daiwu/PartyMimic.git partymimic && cd partymimic
-uv sync                    # mjlab、MuJoCo Warp、torch(CUDA 12.8)、onnxruntime 等
-tools/download_data.sh     # 预训练权重 + G1 模型描述 + LAFAN1 动作 + RP1 网格与 MJCF（一次性，需联网）
-./pm doctor                # 自检：venv、Sim2Sim 栈、C++ 模板、GPU、数据根目录
+uv sync                    # mjlab、MuJoCo Warp、torch（CUDA 12.8）、onnxruntime ...
+tools/download_data.sh     # 预训练权重 + G1 描述 + LAFAN1 片段 + RP1 网格与 MJCF（一次性，需要网络）
+./pm doctor                # 自检：venv、Sim2Sim 栈、C++ 模板、GPU、数据根
 ```
 
-`tools/download_data.sh` 按 commit 固定来源、校验权重哈希，只下载公开产物，可重复执行。模型权重与数据集刻意不纳入本仓库 Git。
+`tools/download_data.sh` 按 commit 固定来源并校验权重校验和，只拉取公开产物，可重复执行；权重与数据集不入库。
 
 ### 2.3 动作数据放哪里
 
-Video2Robot 的产物按**舞蹈名**放在数据根目录下：
-
-| 环境变量 | 默认值 | 内容 |
+| 变量 | 默认 | 内容 |
 |---|---|---|
-| `PM_DATASETS` | `~/motion_datasets/video` | `<舞蹈名>/partymimic/...`，一支舞一个目录 |
-| `PM_AUDIO_DIR` | `~/motion_datasets/audio` | `<舞蹈名>.pcm` 或 `<舞蹈名>.wav`，16 kHz 单声道 16-bit（可选） |
+| `PM_DATASETS` | `~/motion_datasets/video` | `<舞蹈名>/partymimic/...`，一支舞蹈一个目录 |
+| `PM_AUDIO_DIR` | `~/motion_datasets/audio` | `<舞蹈名>.pcm` 或 `.wav`，16 kHz 单声道 16-bit（可选） |
 | `PM_RESULTS` | `results/` | 运行产物、报告、部署包 |
-| `PM_LIBRARY` | `library/` | 已准入模型，与 `results/` 解耦 |
+| `PM_LIBRARY` | `library/` | 已准入模型（与 `results/` 解耦） |
 
-Video2Robot 自己的数据根默认也是 `~/motion_datasets/video`，所以两者都用默认值时，`./video2robot.sh input.mp4` 的产物可以直接当舞蹈名 `input` 使用。若两个根目录不同，把项目目录链接进数据根即可：
+Video2Robot 的数据根默认也是 `~/motion_datasets/video`，因此默认配置下它的输出可直接按舞蹈名寻址。两边根目录不同时，用软链接把项目目录挂进数据根（目录名 = 舞蹈名）：
 
 ```bash
 mkdir -p ~/motion_datasets/video
-ln -s ~/video2robot/mydance ~/motion_datasets/video/mydance    # 目录名 = 舞蹈名
+ln -s ~/video2robot/mydance ~/motion_datasets/video/mydance
 ```
 
-PartyMimic 接受四种输入：舞蹈名、Video2Robot 项目目录、`partymimic/` 目录、单个 `.npz` 文件。它**不会**对已有片段重新重采样、裁剪或 padding：只接受 50 Hz 原生 NPZ，非 50 Hz 文件会被拒绝并提示回 Video2Robot 重新导出。
+输入接受四种形式：舞蹈名、Video2Robot 项目目录、`partymimic/` 目录、单个 `.npz`。流水线**不重采样、不重裁剪、不重补帧**：必须是 50 Hz 原生 NPZ，非 50 Hz 会被拒绝并提示回 Video2Robot 重新导出。
 
-### 2.4 机载电脑（部署包运行环境）
+### 2.4 机载电脑（部署运行时）
 
-只在机器人上需要，且需要先有部署包：
-
-- aarch64、`g++` ≥ 7、`cmake` ≥ 3.16、Eigen3、Unitree SDK2 + CycloneDDS（安装在 `/usr/local`）
-- ONNX Runtime：系统已安装则用系统的，否则用包里自带的 aarch64 版
-- 不需要 root，运行时不需要联网
+拿到部署包之后才需要：aarch64、`g++` ≥ 7、`cmake` ≥ 3.16、Eigen3、Unitree SDK2 + CycloneDDS（装在 `/usr/local`）；ONNX Runtime 用系统的或包内自带的 aarch64 版本；不需要 root，运行期不需要网络。
 
 ---
 
-## 3. 快速开始
+## 3. 快速开始（Video → Sim → Real）
 
-以下命令都在 PartyMimic 仓库根目录执行。示例舞蹈名：`mydance`。
+除特别说明外，命令都在 PartyMimic 仓库根目录执行。示例舞蹈名统一为 `mydance`。
 
 ### 3.1 视频转动作
 
-在 Video2Robot 仓库里：
+在 **Video2Robot 仓库**里执行（该脚本不在本仓库）：
 
 ```bash
-./video2robot.sh input.mp4     # -> <数据根>/input/partymimic/input/input.npz（50 Hz）
+./video2robot.sh mydance.mp4      # -> <数据根>/mydance/partymimic/mydance/mydance.npz（50 Hz）
 ```
 
-### 3.2 一键训练 + Sim2Sim + 打包
+### 3.2 一键训练、Sim2Sim、打包
 
 ```bash
-./partymimic.sh run mydance    # 等价写法：./partymimic.sh mydance
+./partymimic.sh run mydance       # 等价：./partymimic.sh mydance
 ```
 
-阶段：`import → train → select → export → sim2sim → package → report`。在 tmux 中后台运行；重跑同一条命令会从 `last.pt` 续训，已完成的阶段直接复用。
+阶段：`import → train → select → export → sim2sim → package → report`，在 tmux 后台运行；重复执行同一命令会从 `last.pt` 续跑并跳过已完成阶段。
 
-```bash
-./partymimic.sh status mydance     # 轮次、评估分数、准入结果、包路径
-./partymimic.sh logs mydance -f    # 跟随流水线日志
-tmux attach -t pm1c-mydance        # 进入后台会话（Ctrl-b d 退出，不影响运行）
-./partymimic.sh stop mydance       # 暂停（保留 last.pt）
-```
+产物：
 
-产物在 `results/mydance/`（已被 git 忽略），部署包在 `results/mydance/runs/<run>/deploy/*.zip`。
+| 内容 | 路径 |
+|---|---|
+| 运行目录（git-ignored） | `results/mydance/` |
+| 部署包 | `results/mydance/runs/<run>/deploy/partymimic_cpp_*.zip`（最新一个记在同目录 `latest.json`） |
+| 选模 / 闸门 / 独立验证报告 | `results/mydance/runs/<run>/reports/` |
+| 准入记录 | `results/mydance/runs/<run>/pm/admission.json` |
+
+训练状态、日志、断点续训等运维命令见 [第四章](#4-运维调试与故障排查)。
 
 ### 3.3 多舞蹈打包
 
 ```bash
-./partymimic.sh pack                 # 终端交互选择 1..16 支舞
-./partymimic.sh pack mydance kun     # 或者直接点名
-./partymimic.sh pack-info dist/<包名>.zip   # 不解压查看等级 / 按键 / 校验 / 体积
+./partymimic.sh pack                     # 终端交互选择 1..16 支舞
+./partymimic.sh pack mydance mydance2    # 或直接点名
 ```
 
-组合键自动分配（**永不使用 `L2+B`**，它是紧急阻尼）。输出 `dist/<包名>.zip` + `.sha256` + 准入记录，一个包最多 16 支舞。
+产物：`dist/partymimic_cpp_pack_<舞蹈名…>_cpp_g1_v4.zip` + `.zip.sha256` + `.admission.json` + `.info.md`（等级为实验时文件名带 `_EXPERIMENTAL`）。每支舞自动分配一个遥控器组合键，永不分配 `L2+B`（紧急阻尼）。不解压检查包内容：`./partymimic.sh pack-info dist/<包名>.zip`。按键、加舞、等级等细节见 [§5.5 多舞蹈包细节](#55-多舞蹈包细节)。
 
-### 3.4 机载编译与启动
+### 3.4 真机部署
 
 ```bash
-# PC 上：看包，然后拷贝（IP / 用户名按实际）
+# PC 上：检查后拷贝（IP / 用户名按现场）
 ./partymimic.sh pack-info dist/<包名>.zip
 scp dist/<包名>.zip dist/<包名>.zip.sha256 unitree@<机器人IP>:~/
 
-# 机载电脑上：校验 -> 解压 -> 编译 -> 启动
+# 机载电脑：校验 → 解压 → 编译 → 启动
 ssh unitree@<机器人IP>
 sha256sum -c <包名>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new \
   && unzip -q <包名>.zip -d ~/pm_new && cd ~/pm_new/partymimic_cpp
-./build.sh --jobs 4        # 编译 + check + selfcheck，必须全 PASS
-./start.sh                 # 启动服务：只监听，机器人不动
+./build.sh --jobs 4      # 编译 + check + 离线自检，必须全 PASS
+./start.sh               # 启动服务：只监听遥控器，机器人不动
 ```
 
-包里只有两个脚本，运维全部是 `start.sh` 的参数：
-
-```
-./start.sh --list          # 组合键 ↔ 舞蹈对照表
-./start.sh --status        # 服务 / 状态 / 急停锁存 / 自启动 / 最近一次运行摘要
-./start.sh --stop | --restart | --estop | --clear-estop
-./start.sh --autostart [on|off|status]     # 用户级 systemd 服务，无需 sudo
-./start.sh --export-logs   # -> export/partymimic_logs_<主机>_<时间>.tar.gz
-./start.sh --mode check|hold|exit|clip2|clip4|dance
-./start.sh --keytest       # 只监听并记录识别到的组合，永不武装
-```
+`./build.sh` 与 `./start.sh` 是包内仅有的两个脚本，其余运维全部是 `start.sh` 的参数，见 [§4.6 服务管理](#46-服务管理)。
 
 ### 3.5 遥控器操作
 
-```bash
-./start.sh                 # 服务开始监听："程序启动成功"
-# F1+F3        -> 进入舞蹈待选（只做准入检查，机器人不动）
-# <该舞蹈组合键> -> 加载、播报、接管并播放
-# 双击 START    -> 任何阶段中断，交还 WalkRun
-# L2+B（≥0.1 s）-> 紧急阻尼（PASSIVE），独立通道
-```
+机器人先用原厂遥控器站稳在 WalkRun。
 
-没有独立的执行键，也没有二次确认：`F1+F3` 之后按该舞蹈自己的组合键即开始。所有结束路径都会自动交还 WalkRun 并回到监听 —— 再按 `F1+F3` 即可，不用重启程序。
+| 按键 | 作用 |
+|---|---|
+| `F1+F3` | 进入舞蹈选择并做实时准入检查（只读，机器人不动）；播报"检查中"→"舞蹈准备就绪" |
+| 该舞蹈自己的组合键 | 加载该舞蹈 → 播报"开始舞蹈，请保持安全距离" → 从 WalkRun 接管并播放（组合键就是启动键，没有第二次确认） |
+| 双击 `START` | 任何阶段中断，立即交还 WalkRun |
+| `L2+B`（≥ 0.1 s） | 运行期紧急阻尼（PASSIVE），独立通道 |
 
-**首次上机：** 机器人先用原厂遥控器站稳在 WalkRun，吊带与急停在手。先 `./start.sh --mode hold`（接管后保持首帧再交还），再 `--mode exit`（验证运动中退出），最后跑完整舞蹈；模式之间先 `./start.sh --stop`。
+一次运行结束后服务自动回到监听状态，再按 `F1+F3` 即可，不需要重启；空闲状态下按舞蹈组合键不做任何事。
 
-安全第一：程序不会替你切换机器人的 FSM；且通过 Sim2Sim、ONNX 一致性与评估器**并不等于**动作在真机上安全。上机时保持安全距离。
+**安全**：包不会替你切换机器人状态机；通过 Sim2Sim、ONNX 一致性与评估器**不等于**动作在真机上安全。首次上机按 [§4.8](#48-首次真机分阶段验证) 分阶段验证，并保持安全距离。
 
 ---
 
-## 4. 高级用法
+## 4. 运维、调试与故障排查
 
-标签说明：**默认** = 一键流水线的一部分；**可选** = 不传参不启用；**实验** = 可用，但会产出 `_EXPERIMENTAL` 等级的包，且不声称能提升跟踪效果。
-
-### 4.1 动作预览与裁剪 —— 可选
+### 4.1 训练状态与断点续训
 
 ```bash
-./pm prepare mydance            # 只做导入 + 运动学 QA（一键流水线会自动做）
-./pm preview mydance --video    # 预览视频 -> results/mydance/reports/mydance_preview.mp4
+./partymimic.sh status mydance               # 轮次、评估分、准入状态、部署包路径
+./pm status mydance --watch                  # 持续刷新
+./partymimic.sh stop mydance                 # 停训并保留 last.pt
+./partymimic.sh run mydance                  # 重新执行 = 幂等续跑
+./partymimic.sh run mydance --iters 60000    # 追加预算后继续
+./pm resume mydance --iters 60000            # 只续训练
+./partymimic.sh run mydance --from sim2sim   # 只跑 export 之后的阶段
+./partymimic.sh run mydance --only export
+./partymimic.sh run mydance --stages train,select,export
+./partymimic.sh stages                       # 列出阶段名
+./partymimic.sh repack mydance               # 重新打包最终模型（不重训、不重评）
 ```
 
-只想要其中几秒，就在 Video2Robot 侧裁剪 —— 存在裁剪版时 PartyMimic 会自动优先使用它：
+阶段与 `./pm` 的对应：`import` = `pm prepare`、`train` = `pm train`、`select` = `pm eval --select`、`export` = `pm export`、`sim2sim` = `pm sim2sim`、`package` = `pm package`、`report` = `pm analyze` + `pm quality`。
+
+### 4.2 日志查看
 
 ```bash
-./video2robot.sh crop mydance                              # GUI：I/O 设起止帧，S 保存
-./video2robot.sh crop mydance --start 100 --end 600        # 无界面，按帧
-./video2robot.sh crop mydance --start-time 8 --end-time 12 # 无界面，按秒
+./partymimic.sh logs mydance -f      # 跟随流水线日志
+tmux attach -t pm1c-mydance          # 进入会话（Ctrl-b d 退出）；run 名不同时会话名为 pm1c-mydance-<run>
 ```
 
-裁剪结果写到原动作旁边的 `<舞蹈名>_crop/`，不覆盖原件；对应的音乐在打包时按同一帧网格切出。然后用独立名字训练：
+训练曲线在 `results/mydance/runs/<run>/tb/`；报告在同目录的 `reports/`（`SELECTION_REPORT.md`、`SHORT_RUN_GATE.md`、`UNIFIED_EVAL.md`）与 `analysis/TRAINING_ANALYSIS.md`。
+
+### 4.3 动作预览与裁剪
 
 ```bash
-./partymimic.sh run mydance --use crop --name mydance_intro
+./pm prepare mydance                 # 只做导入 + 运动学 QA
+./pm preview mydance --video         # -> results/mydance/reports/mydance_preview.mp4
 ```
 
-（`--use raw` 强制使用未裁剪的原始版；`--name` 让裁剪模型单独成一个 run。）
-
-### 4.2 动作精修 —— 可选 / 实验
+裁剪在 Video2Robot 侧做（写 `<舞蹈名>_crop/`，不覆盖原件），流水线存在裁剪版时自动优先使用：
 
 ```bash
-./partymimic.sh postprocess mydance --profile conservative   # 只生成新的参考文件，不训练
-./partymimic.sh run mydance --postprocess conservative       # 用精修后的参考训练
-./pm postprocess mydance --pp-steps ankle,velocity,ground    # 单独选步骤
+./video2robot.sh crop mydance --start 100 --end 600          # 无界面，按帧
+./video2robot.sh crop mydance --start-time 8 --end-time 12   # 无界面，按秒
+./partymimic.sh run mydance --use crop --name mydance_intro  # 用独立名字训练裁剪版
 ```
 
-步骤（执行顺序固定）：`smooth, velocity, ankle, selfcol, contact, slip, root, ground`。Profile 包括 `conservative`（速度限幅 + 踝 roll 软限位，唯一有闭环正信号的组合）、`ground`、`contact`、`full`、`feasible*`（自碰撞重构，30 mm / 45 mm）、`refined*`（+ 关节映射修复）、`dynfeas*`、`contactret`（接触一致重定向）。源文件永不被改写；每次运行都断言硬不变量（帧数、50 Hz、接触时序、舞蹈节奏、关节限位、受保护的腾空窗口），任一失败则不落盘。前后对比见 `results/<舞蹈>/postprocess/<tag>/POSTPROCESS_<tag>.md`。
+`--use raw` 强制使用未裁剪原件。
 
-用精修参考训练的 run 一律按**实验**等级出包。
+### 4.4 仿真验证
 
-### 4.3 动力学可行性处理 —— 实验
+**准入用的 Sim2Sim**（流水线 `sim2sim` 阶段）：部署链闭环，15 工况 × 24 初态。只有评估合格 + ONNX 一致 + Sim2Sim 全过，`pm/admission.json` 才会写 `real_robot_admission: PASS`，否则不打包。
 
-参考动作里的跳跃如果不是物理可行的（人腾空的时间远长于骨盆升高所对应的时长），策略会尽力起跳、提前落地，然后在中途被终止。`dynfeas` 不去假装这些动作可达，而是重写这些窗口：
+**独立验证**（只出报告，不改准入）：
+
+```bash
+./pm validate mydance --run-id <run> --it <迭代>       # 18 条件 × 16 初态，CPU，约 6 分钟
+./pm validate mydance --run-id <run> --it <迭代> --conds envelope --n-ref 8 --n-real 8 --procs 8
+```
+
+报告：`results/mydance/runs/<run>/reports/UNIFIED_EVAL.md`。它把 **XY/yaw 锚定 14-link MPJPE**（平移与朝向对齐、保留 root 高度）与**全局轨迹误差**分开报告——前者不能替代后者——并给出倾角、足部穿透（门槛 5 mm）、滑移、根漂移、力矩饱和与分工况诊断。GPU 物理不是逐位可复现的，重复运行的差异属于数值重复性差异。
+
+### 4.5 部署包检查
+
+```bash
+./partymimic.sh pack-info dist/<包名>.zip   # 等级 / 舞蹈 / 按键 / sha256 / 体积，不解压
+./partymimic.sh list                        # 舞蹈库：来源、轮数、时长、等级、准入
+./start.sh --list                           # 机载：组合键 ↔ 舞蹈
+./start.sh --keytest                        # 机载：只监听并记录组合键，永不武装
+```
+
+### 4.6 服务管理
+
+```bash
+./start.sh --status                       # 服务 / 状态 / 急停闩锁 / 自启动 / 上次运行摘要
+./start.sh --stop                         # 停服务（运行中立即交还 WalkRun，并清理残留旧进程）
+./start.sh --restart
+./start.sh --estop                        # 置位操作员急停闩锁并停服务
+./start.sh --clear-estop                  # 清除闩锁
+./start.sh --autostart [on|off|status]    # 用户级 systemd 服务，不需要 sudo
+./start.sh --mode check|hold|exit|clip2|clip4|dance
+```
+
+### 4.7 日志导出与分析
+
+```bash
+./start.sh --export-logs        # 机载：-> export/partymimic_logs_<主机>_<时间>.tar.gz
+./pm analyze mydance --run-id <run> --logs partymimic_logs_<主机>_<时间>.tar.gz
+./pm analyze mydance            # 训练 / 评估分析
+./pm quality mydance            # 动作质量 + 闭环回放四宫格
+./pm replay mydance --run-id <run>   # 只要回放视频
+```
+
+一次运行的目录里有 `run_report.json`（结果与退出原因）、`field_summary.txt`（一页摘要）、`manifest.json`（版本与模型哈希）、`events.jsonl`（状态迁移、故障、音频 / 灯光事件）、`trace_compact.csv`（10 Hz，关键帧必留）、`safety_clips.csv`、`dance_t0.json`，故障时还有 `fault_snapshot.json`；`log_mode: full` 额外保留 50 Hz 的 `trace.csv`、`obs.bin`、`state_stream.bin`。
+
+### 4.8 首次真机分阶段验证
+
+机器人先用原厂遥控器站稳在 WalkRun，保护绳与急停按钮在手边。模式互相独立、任何顺序都可以，建议由轻到重：
+
+```bash
+./start.sh --mode check     # 只读检查，永不武装
+./start.sh --stop
+./start.sh --mode hold      # 接管后保持首帧再交还 WalkRun
+./start.sh --stop
+./start.sh --mode exit      # 验证运动中退出
+./start.sh --stop
+./start.sh --mode clip2     # 只播前 2 秒
+./start.sh --stop
+./start.sh                  # 默认 dance：完整舞蹈
+```
+
+### 4.9 常见故障排查
+
+| 现象 | 原因与处理 |
+|---|---|
+| 训练启动即退出，QA FAIL | 运动学硬门槛未过。`--allow-qa-fail` 只放行"其它硬 QA 全过、仅时长 > 60 s"的实验训练，包等级仍为 EXPERIMENTAL |
+| 提示非 50 Hz / 找不到动作 | 流水线不重采样：回 Video2Robot 重新导出；确认 `PM_DATASETS` 根目录与"目录名 = 舞蹈名"，`./pm doctor` 可自检数据根 |
+| 拒绝复用旧 checkpoint（退出码 6） | 参考动作已变更（哈希或导入时间不一致）。用新的 `--name` 重新训练，不要复用旧评估 |
+| 训练没有启动 / GPU 被占用 | 同配方的已有任务会被接管而不是重复启动；确需并发用 `--allow-concurrent` |
+| 短程闸门 FAIL，训练不再继续 | 看 `reports/SHORT_RUN_GATE.md`；`--no-gate` 可跳过，但包等级变为 EXPERIMENTAL |
+| 包等级 EXPERIMENTAL | `pack-info` 会列出原因（轮次偏离默认配方、闸门未过、使用精修参考动作等）；包等级取所有启用成员的最低等级 |
+| 服务拒绝启动 | `config.yaml` 严格校验：未知键、模型文件被改动、缺文件、按键冲突、YAML 错误；同一包内所有舞蹈必须共用机器人级参数（kp / kd / 关节限位 / 力矩与速度上限） |
+| 按键没反应 | `F1+F3` 只在空闲时生效，舞蹈组合键只在舞蹈选择阶段生效；用 `./start.sh --keytest` 确认按键被识别 |
+| 新包启动失败 / 残留进程 | 先 `./start.sh --stop` 再解压新包；服务会自动谨慎清理本框架的旧进程（控制锁被占用时绝不动） |
+| 音乐无声或不同步 | `audio/` 内必须是 16 kHz 单声道 16-bit 的 `.pcm` / `.wav`；真机音频缓冲延迟用 `offset_s` 标定；音乐 / 灯光失败只记日志，不影响舞蹈 |
+| 评估很慢 | `pm validate` 是 CPU 独立评估，用 `--procs` 调并发；`pm quality` / `pm replay` 只在需要视频时跑 |
+
+---
+
+## 5. 高级用法
+
+标注：**默认** = 一键流水线的一部分；**可选** = 不主动开启；**实验** = 可用，但包等级为 `_EXPERIMENTAL`，不声称改善跟踪。
+
+### 5.1 动作精修
+
+**可选 / 实验**
+
+```bash
+./partymimic.sh postprocess mydance --profile conservative    # 只写新参考文件，不训练
+./partymimic.sh run mydance --postprocess conservative        # 用精修参考训练
+./pm postprocess mydance --pp-steps ankle,velocity,ground     # 只挑部分步骤
+```
+
+步骤（固定执行顺序）：`rootdyn, smooth, mapcheck, velocity, ankle, selfcol, balance, dynfeas, contactret, contact, slip, root, ground`，`--pp-steps` 可只挑其中几步。profile：`conservative`（速度 0.9× 硬件上限 + 踝关节软限位，**唯一被标记为已验证的 profile**）、`ground`、`contact`、`full`、`feasible`（+ 30 mm 自碰撞重建）、`feasible_safe`（45 mm）、`feasible_dyn`（+ `balance`）、`refined` / `refined_dyn`（+ 关节映射修复 `mapcheck`）、`dynfeas` / `dynfeas_jump`、`contactret`（接触一致的重定向）——除 `conservative` 外全部为实验等级。
+
+源文件永不改写：新参考写到 `results/mydance/motions/mydance_pp<tag>/`（与 `_padded/`），每次运行断言硬不变量（50 Hz、接触、节奏、关节限位、受保护腾空窗口），不满足则拒绝写入；只有 `rootdyn` 会在首尾跟踪失败段裁剪并改变帧数，且必在报告中列出。前后对比见 `results/mydance/postprocess/<tag>/POSTPROCESS_<tag>.md`（同目录还有 `metrics.json` 与对比图）。用精修参考训练的 run 一律为实验等级，run 名默认 `exp_pp<tag>`，不会覆盖正式 run。
+
+### 5.2 动力学可行性处理
+
+**实验**
+
+参考动作里的跳跃若不物理（腾空时间远超骨盆高度所能支撑），策略会起跳、提前落地并被中途截断。`dynfeas` 改写这些窗口，而不是假装它们可达：
 
 ```bash
 ./pm postprocess mydance --profile dynfeas --pp-dyn-yaw 4 --pp-dyn-swing 0.3 --pp-dyn-tilt 25
-./pm postprocess mydance --profile dynfeas_jump --pp-dyn-vz 1.0    # 改为弹道小跳
+./pm postprocess mydance --profile dynfeas_jump --pp-dyn-vz 1.0     # 改为弹道式低跳
 ```
 
-帧数、50 Hz、以及窗口外的所有帧逐位不变。代价是明确的：策略此后跟的是「落地版」动作，而不是原始重定向结果。自碰撞（`selfcol`）与平衡（`balance`，仅在 `feasible_dyn` 中）属于同一类可选步骤。
+`dynfeas` 步骤本身保持帧数、50 Hz 与窗口外的帧逐位不变（profile 里同时运行的 `rootdyn` 仍可能裁掉首尾跟踪失败段，见 §5.1）。代价是明确的：策略跟的是"落地版"舞蹈，不是原始重定向。自碰撞（`selfcol`）与平衡（`balance`，仅 `feasible_dyn`）属于同一 opt-in 家族。
 
-### 4.4 训练参数
+### 5.3 自定义训练参数
 
-默认值来自 `pipeline/configs/train/robust_d_v1.yaml`。需要改动时请复制成新文件，不要原地修改 —— 每次运行都会冻结一份配置副本与它的 sha256。
+**可选**
+
+默认值来自 `pipeline/configs/train/robust_d_v1.yaml`；要改就复制一份，不要原地编辑——每次运行都会冻结一份拷贝并记录 sha256。
 
 ```bash
-./partymimic.sh run mydance --iters 60000     # 偏离正式配方 -> 自动使用实验 run 名
-./partymimic.sh run mydance --num-envs 2048   # 降低显存占用
+./partymimic.sh run mydance --iters 60000        # 偏离默认配方 -> exp_* run 名
+./partymimic.sh run mydance --num-envs 2048      # 降低显存占用
 ./partymimic.sh run mydance --gpu 1
-./partymimic.sh run mydance --eval-cfg staged_40k_v1   # 长程评估阶梯，随 run 记录
-./partymimic.sh run mydance --no-gate         # 跳过短程闸门（-> 实验）
-./partymimic.sh run mydance --smoke           # 100 轮，只验流程
-./partymimic.sh run mydance --init-from checkpoints/g1_mlp.pt   # 热启动（或 <舞蹈>/<run>@<迭代>）
+./partymimic.sh run mydance --eval-cfg staged_40k_v1
+./partymimic.sh run mydance --no-gate            # 跳过短程闸门（-> 实验）
+./partymimic.sh run mydance --smoke              # 100 轮，只验证流程
+./partymimic.sh run mydance --init-from checkpoints/g1_mlp.pt
+./pm finetune mydance --from-ckpt 40000 --iters 20000   # 在已有 run 的完整状态上微调
 ```
 
-任何偏离正式配方的做法都会自动获得独立的 `exp_*` run 名，不会污染正式 run。研究工作流（`scripts/train.sh`、`--ref_enc xattn`、`--interface sparse5`、项目主页配方）见[在完整动作库上训练](#在完整动作库上训练)。
+任何偏离正式配方的运行都会自动拿到独立的 `exp_*` run 名，不会污染正式 run。研究型训练（`scripts/train.sh`、`--ref_enc xattn`、`--interface sparse5`）见 [§5.7](#57-在完整动作库上训练)。
 
-### 4.5 断点恢复与分阶段执行 —— 默认
+### 5.4 音乐同步与灯光
 
-```bash
-./partymimic.sh stop mydance                  # 优雅停止，保留 last.pt
-./partymimic.sh run mydance                   # 重跑同一条命令 = 幂等恢复
-./partymimic.sh run mydance --iters 60000     # 或调大总轮次继续训练
-./pm resume mydance --iters 60000
-./partymimic.sh run mydance --from sim2sim    # 只做 export 之后的阶段
-./partymimic.sh run mydance --only export
-./partymimic.sh run mydance --stages train,select,export
-./partymimic.sh stages                        # 列出阶段名
-./partymimic.sh repack mydance                # 重新打包最终模型：不重训、不重评
-```
+**可选**
 
-| 阶段 | 内容 | 对应 `./pm` |
-|---|---|---|
-| `import` | NPZ 识别 + 运动学 QA（FAIL 阻断训练） | `pm prepare` |
-| `train` | 训练 + 短程闸门 + 周期评估 | `pm train` |
-| `select` | 硬复评 + 平衡优先选模 | `pm eval --select` |
-| `export` | ONNX + PyTorch 一致性校验 + 部署资产 | `pm export` |
-| `sim2sim` | 15 种工况 × 24 个初态闭环 | `pm sim2sim` |
-| `package` | C++ 部署包（准入 PASS 才出包） | `pm package` |
-| `report` | 训练分析 + 质量/回放报告 | `pm analyze`、`pm quality` |
+把音频放在 `~/motion_datasets/audio/mydance.pcm|wav`（16 kHz 单声道 16-bit；`ffmpeg -i song.mp3 -ar 16000 -ac 1 -f s16le song.pcm`），或打包时显式指定：`./partymimic.sh pack --dances mydance --music mydance=song.pcm`。
 
-### 4.6 Sim2Sim 与独立验证 —— 默认
+每个动作带一份时间轴计划（输出帧 → 源帧，`null` = 静音），存在 `mydance.audio.json` 与包内元数据：
 
-Sim2Sim 跑的就是部署链本身（C++ 守卫等价实现 + 200 Hz PD + MuJoCo），是出包闸门：只有评估合格、ONNX 一致、Sim2Sim 通过三者同时满足，`pm/admission.json` 里的 `real_robot_admission` 才是 `PASS`。
-
-`./pm validate` 是**独立的、仅报告**的闭环评估（18 种条件 × 16 个初态，CPU，约 6 分钟），不改变准入：
-
-```bash
-./pm validate mydance --run-id <run> --it <迭代>
-./pm validate mydance --run-id <run> --it <迭代> --conds nominal --n-ref 8 --n-real 8 --procs 8
-```
-
-报告：`reports/UNIFIED_EVAL.md`。它把 **XY/yaw 锚定 14-link MPJPE**（平移与朝向对齐、保留 root 高度）与**全局轨迹误差**分开报告 —— 前者不能替代后者 —— 另外还有倾角、足底穿透、足滑、根漂移、力矩饱和及各工况的诊断。
-
-### 4.7 音乐同步 —— 默认
-
-把音频放到 `~/motion_datasets/audio/<舞蹈名>.pcm|wav`（16 kHz 单声道 16-bit；`ffmpeg -i song.mp3 -ar 16000 -ac 1 -f s16le song.pcm`）。或在打包时显式指定：`./partymimic.sh pack --dances mydance --music mydance=song.pcm`。
-
-每个动作带一张时间轴计划（输出帧 → 源帧，`null` = 静音），记录在 `<名>.audio.json` 并随包元数据一起下发：
-
-| 情形 | 音频结果 |
+| 情况 | 音频结果 |
 |---|---|
-| 裁剪片段 | 只含该时间段的音乐，两端补静音，与动作逐帧对齐 |
-| 局部变速 / 拉伸 | 保持音调地变速（WSOLA），不是重采样 |
-| 不改变时间轴的精修 | 原音频逐位复制 |
-| padded 训练片段 | 首尾保持段为静音 |
+| 裁剪片段 | 只保留该段音乐，两端补静音，逐帧对齐 |
+| 局部变速 / 拉伸 | 保音高变速（WSOLA），不是重采样 |
+| 不改时间轴的精修 | 原音频逐位复制 |
+| 补帧后的训练片段 | 保持段静音 |
 
-查看或重建不需要重新训练：`./pm audio mydance`（`--build` 重算，`--src` 更换来源）。音乐或灯光故障只写日志，不影响舞蹈本身。
+查看或重算（不重训）：`./pm audio mydance`（`--build` 重算，`--src` 换源）。音乐与灯光失败只记日志，不影响舞蹈。
 
-### 4.8 打包细节 —— 默认
+### 5.5 多舞蹈包细节
+
+**默认**
 
 ```bash
-./partymimic.sh list                                   # 舞蹈库：来源、轮数、时长、等级、准入
-./partymimic.sh pack --dances a,b,c                    # 1..16 支，自动分配组合键
-./partymimic.sh pack --dances a,b,c --chords a:L1+A,b:L1+B,c:L1+X
-./partymimic.sh pack --dances a,b,c --disable b        # 打进包里但默认关闭
-./pm dance-entry <库名> --config <解压包>/partymimic_cpp/config.yaml   # 打印 YAML 块
-./pm dance-entry <库名> --apply  <解压包>/partymimic_cpp               # 直接改包目录
+./partymimic.sh pack --dances mydance,mydance2,mydance3                              # 1..16，组合键自动分配
+./partymimic.sh pack --dances mydance,mydance2,mydance3 --chords mydance:L1+A,mydance2:L1+B,mydance3:L1+X
+./partymimic.sh pack --dances mydance,mydance2 --disable mydance2                    # 打进包但 enabled: false
+./pm dance-entry <库名> --config <解压包>/partymimic_cpp/config.yaml                  # 打印 YAML 块与拷贝命令
+./pm dance-entry <库名> --apply  <解压包>/partymimic_cpp                             # 直接改包目录
 ```
 
-第一支舞是 `F1+F3` 之后的默认舞蹈，其余各占一个组合键。往已装好的包里加舞蹈 = 拷贝 `assets/<名>/`（+ 音乐）+ 一段 YAML，然后 `./start.sh --restart`，**不需要重新编译**；C++ 代码里没有任何舞蹈与按键的对应关系。包等级取所有已启用成员里最差的一个：训练轮数不等于配方默认值、短程闸门未通过、或参考经过后处理，都会让成员变成 `EXPERIMENTAL`，整包随之继承（文件名后缀 `_EXPERIMENTAL`）。
+第一支启用的舞蹈是默认舞蹈（服务启动即预热），其余各占一个组合键；组合键写在 `config.yaml` 里，C++ 代码不含舞蹈 ↔ 按键映射。给已安装的包加舞蹈 = 拷贝 `assets/<名>/`（+ 音乐）+ 一段 YAML + `./start.sh --restart`，不需要重新编译。包等级取所有启用成员的最低等级：轮次偏离默认、闸门未过或使用精修参考都会让成员变成 EXPERIMENTAL，包文件名带 `_EXPERIMENTAL`。
 
-### 4.9 日志分析 —— 默认
+### 5.6 可复现与测试
+
+**可选**
 
 ```bash
-./start.sh --export-logs                                    # 在机器人上
-./pm analyze mydance --run-id <run> --logs partymimic_logs_<主机>_<时间>.tar.gz
-./pm analyze mydance                                        # 训练/评估分析
-./pm quality mydance                                        # 动作质量 + 闭环回放四宫格视频
-./pm replay mydance --run-id <run>                          # 只生成四宫格回放视频
+./pm snapshot mydance [--verify]      # git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + REPRODUCE.md；--verify 在临时目录重建校验
+./pm-test                             # Python 回归测试（流水线、打包、精修、音频 ...）
+deploy/partymimic_cpp/dev/exit_paths.sh <build_dir> [场景...]   # C++ 回环退出路径，不接真机
 ```
 
-运行目录里有 `run_report.json`（结果、退出原因、准入明细）、`field_summary.txt`（一页摘要）、`manifest.json`（版本与模型哈希）、`events.jsonl`（状态切换、故障、音乐与灯光事件）、`trace_compact.csv`（10 Hz，故障等关键 tick 总是保留）、`safety_clips.csv`、`dance_t0.json`，故障时还有 `fault_snapshot.json`。`log_mode: full` 额外保留 50 Hz 的 `trace.csv`、`obs.bin`、`state_stream.bin`（用于回放与 Sim2Sim 初态）。
+### 5.7 在完整动作库上训练
 
-### 4.10 可复现与测试 —— 可选
+**上游配方**
 
-```bash
-./pm snapshot mydance                          # git HEAD + 完整补丁 + 未跟踪文件 + 环境 + 输入哈希 + REPRODUCE.md
-./pm snapshot mydance --verify                 # 在临时目录重建并校验
-./pm-test                                      # Python 回归测试（流水线、打包、精修、音频等）
-deploy/partymimic_cpp/dev/exit_paths.sh <build_dir> [场景...]   # C++ 退出路径回环，不连真机
-```
-
-### 在完整动作库上训练
-
-除单支舞蹈之外，仓库里也包含在多个公开数据集上训练通用策略的方法与数据配方（LAFAN1、多样性筛选的 BONES-SEED 子集、KungfuAthlete、XtremeMotion，加上我们自己的跪爬动作 —— 41 小时、10745 段）。
+除单支舞蹈外，仓库还保留了上游在多数据集动作库（LAFAN1、按多样性筛选的 BONES-SEED 子集、KungfuAthlete、XtremeMotion，以及自带的跪姿 / 爬行片段 —— 41 小时、10745 段）上训练通用策略的方法与数据配方：
 
 ```bash
-tools/data/build_library.sh g1                 # 从公开来源构建 data/motions/g1_mix
+tools/data/build_library.sh g1
 bash scripts/train.sh logs/g1_s0 --robot g1mj --motion_dir data/motions/g1_mix --seed 0
-uv run python -m partymimic.train -h           # 全部参数
+uv run python -m partymimic.train -h
 ```
 
-留出集评测表、配方消融、数据多样性分析与评测协议见[项目主页](https://roboparty.github.io/PartyMimic/)。
+留出集基准、配方消融与评估协议在上游 [项目主页](https://roboparty.github.io/PartyMimic/)。
 
 ---
 
-## 5. 致谢
+## 6. 鸣谢
 
-PartyMimic 建立在其他人的工作之上。下面把「代码继承」与「方法参考」分开列出：
+**首先感谢上游开源项目 [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) 及其贡献者。** 本仓库是在上游成果（动作跟踪算法、训练配方、仿真与数据工具链）基础上做的工程化二次开发：上游负责"怎么把动作学出来"，本仓库补齐"怎么从视频一路把它送到真机"。上游的演示、机型支持与基准结果属于上游，本仓库不将其计为自身的验证成果。
 
-**本项目代码派生自**
+其余鸣谢按继承与参考分开列出：
 
-- [BlinkMimic](https://github.com/fuyichen0725/blinkmimic)（Fuyi Chen）—— 直接上游。`src/partymimic/` 与 `tools/` 的部分代码来自它，MIT 许可。
-- [supermimic_vibed](https://github.com/zita-ch/supermimic_vibed)（Chong Zhang，ETH Zurich）与 [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack)（Huy-Quang-Dao）—— BlinkMimic 派生自这两个项目；它们的 MIT 声明已完整转载于 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`LICENSE`](LICENSE)。
+**代码派生**
 
-**参考的方法**
+- [BlinkMimic](https://github.com/fuyichen0725/blinkmimic)（Fuyi Chen，MIT）—— 直接上游，`src/partymimic/` 与 `tools/` 的部分代码来自它。
+- [supermimic_vibed](https://github.com/zita-ch/supermimic_vibed)（Chong Zhang, ETH Zurich）与 [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack)（Huy-Quang-Dao）—— BlinkMimic 派生自它们；MIT 声明全文见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`LICENSE`](LICENSE)。
+
+**参考方法**
 
 - **SuperMimic**（Liao et al.）—— 本配方所属的 model-based learner 家族。
-- **SHAC**（Xu et al., 2022）—— 带学习世界模型的短程 actor-critic。
-- **BeyondMimic**（Liao et al., 2025）—— 单动作导出器使用的 ONNX/部署布局。
+- **SHAC**（Xu et al., 2022）—— 短时域 actor-critic + 学习到的世界模型。
+- **BeyondMimic**（Liao et al., 2025）—— 单动作导出器使用的 ONNX / 部署布局。
 - **Muon**（Jordan et al., 2024）—— 策略与世界模型使用的优化器。
 
 **库与仿真器**
 
 - [mjlab](https://github.com/mujocolab/mjlab) 与 [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) —— 训练与 Sim2Sim 仿真。
-- MuJoCo、NVIDIA Warp、PyTorch、ONNX Runtime、Eigen、CycloneDDS —— 均遵循各自的许可证。
+- MuJoCo、NVIDIA Warp、PyTorch、ONNX Runtime、Eigen、CycloneDDS —— 各自许可证。
 - Unitree SDK2 —— G1 机载接口。
 
 **动作数据与重定向**
 
-- [human-humanoid-tools](https://github.com/Roboparty/human-humanoid-tools)（Apache-2.0）—— 用于 G1 → RP1 的 HHT 机器人间 IK。
-- [LAFAN1](https://github.com/ubisoft/ubisoft-laforge-animation-dataset)（Ubisoft La Forge）、[BONES-SEED](https://huggingface.co/datasets/bones-studio/seed)、[KungfuAthlete](https://huggingface.co/datasets/LuluCao/KungfuAthleteBot)、[XtremeMotion](https://github.com/Perkins729/OmniXtreme)、[MotionDecode](https://huggingface.co/datasets/CMRobot/MotionDecode) —— 许可证见下表。
-- [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco) 与 [Roboparty/rp1_description](https://github.com/Roboparty/rp1_description) —— 机器人模型描述。
+- [human-humanoid-tools](https://github.com/Roboparty/human-humanoid-tools)（Roboparty，Apache-2.0）—— G1 → RP1 重定向用的 HHT 机器人间 IK。
+- [LAFAN1](https://github.com/ubisoft/ubisoft-laforge-animation-dataset)（Ubisoft La Forge）、[BONES-SEED](https://huggingface.co/datasets/bones-studio/seed)、[KungfuAthlete](https://huggingface.co/datasets/LuluCao/KungfuAthleteBot)、[XtremeMotion](https://github.com/Perkins729/OmniXtreme)、[MotionDecode](https://huggingface.co/datasets/CMRobot/MotionDecode) —— 许可见下表。
+- [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco) 与 [Roboparty/rp1_description](https://github.com/Roboparty/rp1_description) —— 机器人描述。
 
 **视频侧**
 
-- [video2robot](https://github.com/27daiwu/video2robot)（本项目的姊妹仓库）—— 其本身建立在 [PromptHMR](https://github.com/yufu-wang/PromptHMR)（Meshcapade）与 [GMR](https://github.com/YanjieZe/GMR) 之上，二者的致谢与许可证在该仓库中说明。
+- [video2robot](https://github.com/27daiwu/video2robot)（姊妹仓库）—— 本身基于 [PromptHMR](https://github.com/yufu-wang/PromptHMR)（Meshcapade）与 [GMR](https://github.com/YanjieZe/GMR)，鸣谢与许可在该仓库内。
 
 ---
 
-## 6. 许可证
+## 7. 许可证
 
-| 范围 | 条款 |
-|---|---|
-| **本仓库代码**（`pipeline/`、`src/`、`tools/`、`deploy/partymimic_cpp/`、脚本） | MIT —— 见 [`LICENSE`](LICENSE)。派生部分保留其原有 MIT 声明。 |
-| **第三方声明** | 逐字转载于 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。 |
-| **`assets/motions/kneel_crawl` 中的跪爬动作** | 我们自己的，MIT。 |
-| **Python 依赖** | 不在本仓库再分发；从各自的发行版按其许可证安装（Apache-2.0、BSD-3-Clause 等）。 |
-| **Unitree G1 模型描述**（由 `tools/download_data.sh` 下载） | BSD-3-Clause。 |
-| **RP1 模型**（`assets/rp1_28dof_mjlab`，网格由 `download_data.sh` 获取） | [Roboparty/rp1_description](https://github.com/Roboparty/rp1_description) 的条款。 |
-| **随包分发的 ONNX Runtime** | MIT，许可证文件在包内。 |
+本仓库代码 MIT，见 [`LICENSE`](LICENSE)；第三方组件的声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。`assets/motions/kneel_crawl` 下的跪姿 / 爬行片段为 MIT。Python 依赖不随仓库分发，各自适用其许可证。G1 机器人模型为 BSD-3-Clause（Unitree）；RP1 模型适用 [Roboparty/rp1_description](https://github.com/Roboparty/rp1_description) 的许可；包内自带的 ONNX Runtime 为 MIT。
 
-**动作数据集不受本仓库 MIT 许可证覆盖。** 它们由 `tools/download_data.sh` / `tools/data/build_library.sh` 下载，遵循各自条款：
+动作数据集：
 
-| 数据集 | 用途 | 许可证 |
+| 数据集 | 用途 | 许可 |
 |---|---|---|
-| LAFAN1（G1 重定向版由 [lvhaidong](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset) 提供） | 训练（40 段） | CC BY-NC-ND 4.0 |
-| BONES-SEED（[bones-studio/seed](https://huggingface.co/datasets/bones-studio/seed)，需申请） | 训练（10000 段） | [BONES-SEED license](https://bones.studio/info/seed-license) |
-| KungfuAthlete | 训练 + Extreme 测试集 | Apache-2.0 |
-| XtremeMotion（[OmniXtreme](https://github.com/Perkins729/OmniXtreme) 精选子集） | 训练（14 段） | Apache-2.0（该仓库的许可证） |
-| MotionDecode | Loco / Mani / Dance / Ground 测试集 | 非商业访问条款 |
+| LAFAN1（[lvhaidong 重定向版](https://huggingface.co/datasets/lvhaidong/LAFAN1-G1)） | 训练 | CC BY-NC-ND 4.0（Ubisoft La Forge） |
+| BONES-SEED（需申请，[数据集页](https://huggingface.co/datasets/bones-studio/seed)） | 训练（10000 段） | [BONES-SEED 许可](https://bones.studio/info/seed-license) |
+| KungfuAthlete | 训练 + 极限测试 | Apache-2.0 |
+| XtremeMotion（[OmniXtreme](https://github.com/Perkins729/OmniXtreme) 筛选子集） | 训练（14 段） | Apache-2.0（该仓库的许可） |
+| MotionDecode | 行走 / 操作 / 舞蹈 / 地面测试 | 非商用访问条款 |
 
-**训练权重。** 预训练权重（由 `tools/download_data.sh` 获取，不纳入 Git）以及你自己产生的 checkpoint 与构建出的动作库，都派生自上述数据集。它们**不**受本仓库 MIT 许可证覆盖，而遵循其训练数据的条款（尤其是 LAFAN1 的 CC BY-NC-ND 4.0，排除了派生制品的商业使用）。`docs/static/videos/` 中的视频同理。若计划商业使用，请逐一核对各数据集条款并在需要时取得授权。
+**训练权重。** `tools/download_data.sh` 拉取的预训练权重（不入库）以及你产出的任何权重或动作库都派生自上述数据集，**不受本仓库 MIT 许可覆盖**，适用其训练数据的条款（LAFAN1 的 CC BY-NC-ND 4.0 尤其排除商用）。`docs/static/videos/` 下的视频同理。若计划商用，请逐个数据集核对条款并取得必要授权。
