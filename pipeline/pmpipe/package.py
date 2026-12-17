@@ -579,7 +579,8 @@ def manifest_lines(names_and_dirs) -> str:
 def dance_block(m: dict, chord: str, enabled: bool = True) -> str:
     n = m["name"]
     exp = "    experimental: true\n" if m.get("grade") not in (None, "formal") else ""
-    return (f"  - name: {n}\n    trigger: {chord}\n{'' if enabled else '    enabled: false\n'}{exp}    run_s: {m['window_s']:g}\n" + audio_block(n, m.get("_music")))
+    disabled = "" if enabled else "    enabled: false\n"
+    return (f"  - name: {n}\n    trigger: {chord}\n{disabled}{exp}    run_s: {m['window_s']:g}\n" + audio_block(n, m.get("_music")))
 
 
 
