@@ -23,7 +23,8 @@ TRACKED = ["pelvis", "left_hip_roll_link", "left_knee_link", "left_ankle_roll_li
            "left_shoulder_roll_link", "left_elbow_link", "left_wrist_yaw_link", "right_shoulder_roll_link", "right_elbow_link", "right_wrist_yaw_link"]
 KEYS = ["mpjpe_anchored_mm", "mpjpe_anchored_zfree_mm", "mpjpe_global_mm", "jmae_rad", "max_tilt_rad", "tilt_p95_rad", "pen_clear_max_mm", "pen_clear_p99_mm", "pen_contact_max_mm",
         "pen_gt5mm_frac", "pen_static_max_mm", "slip50_mean_mps", "slip50_p95_mps", "slip200_mean_mps", "drift_end_m", "drift_max_m", "drift_growth_mps", "root_z_err_mm",
-        "sat_frac_mean", "sat_frac_ankle", "sat_frac_hip_roll", "tau_peak_ratio_max", "tau_peak_ratio_p99", "guard_rewrite_share", "guard_dev_max_rad"]
+        "sat_frac_mean", "sat_frac_ankle", "sat_frac_hip_roll", "tau_peak_ratio_max", "tau_peak_ratio_p99", "guard_rewrite_share", "guard_dev_max_rad",
+        "mpjpe_residual_mm", "drift_cum_ms", "yaw_err_mean_deg", "yaw_err_p95_deg", "yaw_net_err_deg", "yaw_cum_err_deg", "rot_err_mean_deg", "rot_err_p95_deg"]
 DEFS = {
     "mpjpe_anchored_mm": "XY/yaw-anchored 14-link MPJPE (evaluator definition: reference rotated about its root by the root-yaw difference, translated to the simulated root XY, reference root height kept), mean over the dance span",
     "mpjpe_global_mm": "global trajectory error: reference rigidly aligned (yaw+XY, one transform per run) to the start pose of the run, no per-frame anchoring; NOT comparable with the anchored number",
@@ -34,6 +35,10 @@ DEFS = {
     "drift_*": "XY offset between the simulated root and the start-aligned reference root: at the end of the dance / maximum / linear-fit slope (m/s)",
     "sat_frac_*": "evaluator definition: share of physics substeps with |torque| >= 0.98 x the (condition-scaled) effort limit, mean over joints (dance span)",
     "guard_rewrite_share": "share of dance ticks where the guard changed the policy target by > 1e-6 rad",
+    "mpjpe_residual_mm": "V2.16: sqrt(max(mpjpe_anchored_mm^2 - root_z_err_mm^2, 0)); part of the anchored MPJPE that is not explained by the mean root-height error (both are dance-span means, so it is a quadrature decomposition, not a per-frame one)",
+    "drift_cum_ms": "V2.16: sum over dance ticks of the start-aligned XY offset x 1/50 s (m*s); time integral of drift_*",
+    "yaw_err_*_deg": "V2.16: |wrapped (sim root yaw - reference root yaw)| per tick; mean / p95 over the dance span. yaw_net_err_deg = the value at the last dance tick (absolute final error); yaw_cum_err_deg = |accumulated (unwrapped) net rotation error of the dance span| = |(yaw_sim(end)-yaw_sim(start)) - (yaw_ref(end)-yaw_ref(start))|, i.e. the start-to-end change of the yaw error, independent of the error already present at the first dance tick",
+    "rot_err_*_deg": "V2.16: SO(3) geodesic angle between the simulated and the reference root rotation (acos((trace(Rs Rr^T)-1)/2)); mean / p95 over the dance span. Unlike tilt_p95_rad (absolute tilt of the simulated root) it measures the tracking error of the full root attitude",
 }
 
 
@@ -104,6 +109,18 @@ def run_metrics(rec: dict, R: dict, meta: dict, ref: dict, rel: dict | None = No
                drift_end_m=float(fi["off"][-1]), drift_max_m=float(fi["off"].max()), drift_growth_mps=float(np.polyfit(tt, fi["off"], 1)[0]),
                root_z_err_mm=float(1000 * np.abs(R["root_p"][idx][:, 2] - ref["root_p"][f][:, 2]).mean()))
     pa, pb = R["pen_a"][idx].reshape(-1), R["pen_b"][idx].reshape(-1)
+    # ---- V2.16 additive metrics (mirror the evaluator keys of the same name; no pre-existing key is touched) ----
+    Rq_s = np.stack([quat_to_R(q) for q in R["root_q"][idx]]); Rq_r = np.stack([quat_to_R(q) for q in ref["root_q"][f]])
+    ys = np.arctan2(Rq_s[:, 1, 0], Rq_s[:, 0, 0]); yr = np.arctan2(Rq_r[:, 1, 0], Rq_r[:, 0, 0])
+    dyabs = np.abs(np.arctan2(np.sin(ys - yr), np.cos(ys - yr)))                   # wrapped |yaw error| per tick
+    rot = np.arccos(np.clip(((Rq_s * Rq_r).sum((-1, -2)) - 1.0) / 2.0, -1.0, 1.0))  # SO(3) geodesic root error: trace(Rs Rr^T) = sum(Rs * Rr)
+    ynet = (np.unwrap(ys)[-1] - np.unwrap(ys)[0]) - (np.unwrap(yr)[-1] - np.unwrap(yr)[0])   # accumulated (unwrapped) net rotation error
+    _mp, _rz = rec["mpjpe_anchored_mm"], rec["root_z_err_mm"]
+    rec.update(mpjpe_residual_mm=float(np.sqrt(max(_mp * _mp - _rz * _rz, 0.0))), drift_cum_ms=float(fi["off"].sum() / 50.0),
+               yaw_err_mean_deg=float(np.degrees(dyabs.mean())), yaw_err_p95_deg=float(np.degrees(np.percentile(dyabs, 95))),
+               yaw_net_err_deg=float(np.degrees(dyabs[-1])), yaw_cum_err_deg=float(np.degrees(abs(ynet))),
+               rot_err_mean_deg=float(np.degrees(rot.mean())), rot_err_p95_deg=float(np.degrees(np.percentile(rot, 95))))
+
     rec.update(pen_contact_max_mm=float(1000 * pa.max()), pen_clear_max_mm=float(1000 * pb.max()), pen_clear_p99_mm=float(1000 * np.percentile(pb, 99)), pen_clear_p95_mm=float(1000 * np.percentile(pb, 95)),
                pen_gt5mm_frac=float((pb > 0.005).mean()), pen_static_max_mm=float(1000 * R["pen_b"][10:PAD - 5].max()), attrib=meta.get("attrib"))
     cl = R["clr"][idx].reshape(-1, 14); over = (-cl.min(1)) > 0.005; hist = np.zeros(14, int)

@@ -252,7 +252,8 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
     if rc is None:
         feet = [list(robot.tracked_bodies).index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
         motion.set_ref_contact(feet); rc = motion.ref_contact
-    rec = {k: [] for k in ("mpjpe", "jmae", "tilt", "wrms", "alive", "zerr", "ss", "cagree", "gerr", "vxy")}
+    rec = {k: [] for k in ("mpjpe", "jmae", "tilt", "wrms", "alive", "zerr", "ss", "cagree", "gerr", "vxy",
+                           "mpz", "yaw_s", "yaw_r", "rot", "off")}  # V2.16: the last five are additive diagnostics (root-height-free MPJPE, yaw / SO(3) root error, start-aligned XY drift)
     wj = list(getattr(mdp, "wrist_j", []))  # V2.15: wrist-joint MAE, the read-out of the wrist-reward arms (absent on a robot without wrist joints)
     if wj:
         rec["jw"] = []
@@ -267,6 +268,12 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
     fail_hist = []  # V2.2: failed_eval after every control step -> first-failure time per env (graded survival)
     push_seen = torch.zeros(N, device=dev)
     nb = len(robot.tracked_bodies)
+    # ---- V2.16 additive: start pose of the run (state before tick 0) for the start-aligned drift / yaw caliber, identical to pmpipe.unieval ----
+    p0, R0 = env.state()[0], env.state()[1]
+    rp0, rR0 = motion.root_p[cs], motion.root_R[cs]
+    psi0 = torch.atan2(R0[:, 1, 0], R0[:, 0, 0]) - torch.atan2(rR0[1, 0], rR0[0, 0])
+    psi0 = torch.atan2(torch.sin(psi0), torch.cos(psi0))
+    c0, s0 = torch.cos(psi0), torch.sin(psi0)
     for step in range(T - 1):
         o = env.observe()
         history = o[:, None].repeat(1, H, 1) if history is None else torch.cat((history[:, 1:], o[:, None]), 1)
@@ -296,6 +303,15 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         rec["wrms"].append(w.norm(dim=-1))
         rec["vxy"].append(v[:, :2].norm(dim=-1))
         rec["zerr"].append((p[:, 2] - rp[:, 2]).abs())
+        # ---- V2.16 additive per-step diagnostics (read-only on the state already computed above; no RNG / no sim effect) ----
+        # mpz: per-frame ROOT-HEIGHT-ALIGNED 14-link MPJPE = unieval.mpjpe_anchored_zfree_mm (anchor = simulated root XY *and* Z)
+        ref_bz = p.unsqueeze(-2) + mv3(dR.unsqueeze(-3), motion.body_p[f1] - rp.unsqueeze(-2))
+        rec["mpz"].append((ref_bz - bp).norm(dim=-1).mean(-1))
+        rec["yaw_s"].append(torch.atan2(R[:, 1, 0], R[:, 0, 0]))
+        rec["yaw_r"].append(torch.atan2(rR[:, 1, 0], rR[:, 0, 0]))
+        rec["rot"].append(torch.acos((((R * rR).sum((-1, -2)) - 1) / 2).clamp(-1, 1)))   # SO(3) geodesic root error: trace(R rR^T) = sum(R * rR)
+        dxr, dyr = rp[:, 0] - rp0[0], rp[:, 1] - rp0[1]                                              # start-aligned reference XY (one transform per run)
+        rec["off"].append(torch.stack((p[:, 0] - (dxr * c0 - dyr * s0 + p0[:, 0]), p[:, 1] - (dxr * s0 + dyr * c0 + p0[:, 1])), -1).norm(dim=-1))
         if PH is not None:
             PH["root_p"].append(p.clone()); PH["root_q"].append(mat_to_quat(R)); PH["body"].append(bp.clone()); PH["q"].append(q.clone())
             PH["com"].append(sim.data.subtree_com[:, pel_id].clone() - env.scene.env_origins if pel_id is not None else None)
@@ -342,6 +358,26 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
     )
     if "jw" in S:
         res_env["jw"] = avg(S["jw"])
+    # ---- V2.16 additive metrics (new keys only: no pre-existing key, score or RNG stream is touched; definitions mirror pmpipe.unieval) ----
+    d_idx = torch.where(dmask[:, 0])[0]
+    if d_idx.numel() == 0:
+        d_idx = torch.arange(Tn, device=dev)
+    i0, i1 = int(d_idx[0]), int(d_idx[-1])                                  # first / last step of the dance span
+    ys, yr = S["yaw_s"], S["yaw_r"]
+    dyabs = torch.atan2(torch.sin(ys - yr), torch.cos(ys - yr)).abs()       # wrapped |yaw error| per step
+    unw = lambda t: torch.from_numpy(np.unwrap(t.detach().cpu().numpy(), axis=0)).to(dev)
+    net = (unw(ys)[i1] - unw(ys)[i0]) - (unw(yr)[i1] - unw(yr)[i0])         # accumulated (unwrapped) net rotation error of the dance span
+    offd = S["off"][d_idx]
+    tt = torch.arange(Tn, device=dev, dtype=torch.float32)[d_idx] / 50.0
+    tc = tt - tt.mean()
+    growth = (tc.unsqueeze(-1) * (offd - offd.mean(0))).sum(0) / (tc * tc).sum().clamp(min=1e-9)
+    p95d = lambda x: torch.quantile(x[d_idx], 0.95, dim=0)
+    res_env.update(
+        mpz=avg(S["mpz"]), resid=torch.sqrt(torch.clamp(avg(S["mpjpe"]) ** 2 - avg(S["zerr"]) ** 2, min=0.0)),
+        yaw_mean=avg(dyabs), yaw_p95=p95d(dyabs), yaw_net=dyabs[i1], yaw_cum=net.abs(), ss_yaw=avg(dyabs, ssm),
+        rot_mean=avg(S["rot"]), rot_p95=p95d(S["rot"]),
+        drift_end=S["off"][i1], drift_max=offd.amax(0), drift_cum=offd.sum(0) / 50.0, drift_growth=growth,
+    )
     rows = {}
     for ci, (name, _) in enumerate(CONDS):
         sl = slice(ci * reps, (ci + 1) * reps)
@@ -350,6 +386,8 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
         def mean_ok(x):  # mean over surviving envs (failed envs have meaningless tracking)
             xs = x[sl]
             return float(xs[ok].mean()) if bool(ok.any()) else None
+        mm = lambda x: None if not bool(ok.any()) else 1000 * mean_ok(x)                 # V2.16: metres -> millimetres
+        dg = lambda x: None if not bool(ok.any()) else 57.29577951308232 * mean_ok(x)   # V2.16: radians -> degrees
         sat = res_env["sat"][sl]
         rows[name] = dict(
             survival=float(sv.mean()), n=reps, mpjpe_mm=None if not bool(ok.any()) else 1000 * mean_ok(res_env["mpjpe"]),
@@ -363,6 +401,14 @@ def evaluate(ckpt_path, motion_dir, reps, seed, dev="cuda:0", log=print, hard=Fa
             torque_sat_frac_ankle=float(sat[ok][:, grp["ankle"]].mean()) if bool(ok.any()) else None,
             torque_sat_frac_hip_roll=float(sat[ok][:, grp["hip_roll"]].mean()) if bool(ok.any()) else None,
             torque_peak_ratio_p95=float(torch.quantile(res_env["taumax"][sl].amax(-1), 0.95)),
+            # ---- V2.16 additive keys (research/v216/PLAN.md §4.1; every pre-existing key above is unchanged) ----
+            mpjpe_zfree_mm=mm(res_env["mpz"]), mpjpe_residual_mm=mm(res_env["resid"]),
+            drift_end_m=mean_ok(res_env["drift_end"]), drift_max_m=mean_ok(res_env["drift_max"]),
+            drift_cum_ms=mean_ok(res_env["drift_cum"]), drift_growth_mps=mean_ok(res_env["drift_growth"]),
+            yaw_err_mean_deg=dg(res_env["yaw_mean"]), yaw_err_p95_deg=dg(res_env["yaw_p95"]),
+            yaw_net_err_deg=dg(res_env["yaw_net"]), yaw_cum_err_deg=dg(res_env["yaw_cum"]),
+            rot_err_mean_deg=dg(res_env["rot_mean"]), rot_err_p95_deg=dg(res_env["rot_p95"]),
+            ss_yaw_err_deg=dg(res_env["ss_yaw"]),
         )
     nom = rows["nominal"]; rob = [rows[c] for c in ROBUST]
     g = lambda k: [r[k] for r in rob if r[k] is not None]

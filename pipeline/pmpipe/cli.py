@@ -735,6 +735,22 @@ def cmd_contact_qa(a):
     sys.exit(0 if v["verdict"] == "PASS" else 1)
 
 
+def cmd_ground_calibrate(a):
+    """V2.16 item 1: automatic ground calibration of an EXISTING reference clip (root Z only, new derived files only) + pre-registered data QA gate."""
+    from . import groundcal as GC
+    p = _cr_params(a)
+    res = GC.run(a.dance, clip=a.clip, tag=a.tag, force=a.force, mode=a.mode, p=p)
+    for g in res["gates"]:
+        print(f"  [{'PASS' if g['ok'] else 'FAIL'}] {g['name']}: {json.dumps(g['value'], ensure_ascii=False, default=str)}")
+    m = res["metrics"]
+    print(f"[pm] ground-calibrate {'PASS' if res['ok'] else 'FAIL'}: ground {m['ground_range_mm']} mm, dz {m['dz_mm']}, lift {m['max_lift_mm']} mm, "
+          f"support hover {m['support_hover_before_mm'].get('p50')} -> {m['support_hover_after_mm'].get('p50')} mm")
+    if res["ok"]:
+        print(f"     {res['paths']['npz']}\n     {res['paths']['padded_npz']}\n     {Path(res['paths']['npz']).parent / 'GROUNDCAL.json'}")
+    else:
+        sys.exit(1)
+
+
 def cmd_finetune(a):
     """V1.6: fine-tune an existing run's full-state checkpoint on another reference-motion directory (tmux + supervisor + eval daemon). See finetune.py."""
     from . import finetune as FT
@@ -1335,6 +1351,12 @@ def build_parser():
     s.add_argument("--focus", type=int, default=320, help="重点窗口中心（舞蹈帧；真机/训练帧 = 舞蹈帧+50），默认 320 ≈ 真机 370"); s.add_argument("--video", action="store_true", help="渲染 原始 vs 修正 对照视频（全段 + 焦点慢放）"); s.add_argument("--no-full-video", action="store_true")
     s.add_argument("--set", nargs="*", default=None, help="覆盖算法参数 name=value（见 contact_refine/config.py::Params）")
     s = add("contact-qa", cmd_contact_qa, "V1.6 B1：对已有 <舞蹈>_contactfix.npz 独立重判数据QA门，输出 qa_verdict.json（PASS=0 / FAIL=1），B2 训练闸门"); s.add_argument("--src", default=None); s.add_argument("--fixed", default=None); s.add_argument("--set", nargs="*", default=None)
+    s = add("ground-calibrate", cmd_ground_calibrate, "V2.16：自动地面标定（只平移根 Z；足底几何 + 支撑状态 + 足端速度；保留合法腾空/踮脚/旋转；只写新文件 motions/<片段>_<tag>{,_padded}/ 与 GROUNDCAL.json，过预登记 QA 门才落盘）")
+    s.add_argument("--clip", default=None, help="源片段名（默认=舞蹈名；KUN 生产片段用 --clip kun_v2_ppcontactret）")
+    s.add_argument("--tag", default="gcal", help="输出名后缀：motions/<片段>_<tag>/ 与 _padded/（默认 gcal）")
+    s.add_argument("--mode", choices=["curve", "static"], default="curve", help="curve=ALS 下包络(静立锚定，预登记默认)；static=静立常数(已验证不可用)")
+    s.add_argument("--force", action="store_true", help="覆盖已存在的同名派生文件（原始与其它派生片段永不覆盖）")
+    s.add_argument("--set", nargs="*", default=None, help="覆盖算法参数 name=value（见 contact_refine/config.py::Params）")
     s = add("refprep", cmd_refprep, "V1.9 B1：参考预处理（踝roll软限位 / 根-足接触一致 / 地面标定 / 关节限速，各自可开关；只写新文件 motions/<舞蹈>_<tag>{,_padded}/ 与 v19/B_ref/refprep/<tag>/）")
     s.add_argument("--tag", required=True, help="输出名后缀：motions/<舞蹈>_<tag>/ 与 _padded/")
     s.add_argument("--ankle-margin", type=float, default=None, help="踝 roll 软限位余量 rad（候选 0.05/0.08/0.10）：平滑压缩到 ±(0.2618−margin)")
