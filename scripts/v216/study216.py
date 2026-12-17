@@ -112,7 +112,7 @@ STAGES = {
     #      TYT：A1 通过的是 r5a（漂移）；D1 虽在压力工况护栏破口，但它是预登记阶段 C 组合（D1+R3 / R4 / 最佳 R）的必需对照，故一并升到 6000。
     "B1": dict(dkey="tyt", arms=["d0", "d0s3", "d1", "d1s3", "r5a", "r5as3"], iters=6000, eval_its=(2000, 6000)),
     # KUN 没有 V2.15 的 seed3 对照，B2 新训 d0s3 与 r1as3。
-    "B2": dict(dkey="kun", arms=["d0", "d0s3", "r1a", "r1as3", "r5a", "r5as3"], iters=6000, eval_its=(2000, 6000)),
+    "B2": dict(dkey="kun", arms=["d0", "d0s3", "r1a", "r1as3", "r1b", "r1bs3", "r5a", "r5as3"], iters=6000, eval_its=(2000, 6000)),
     # ---- C：组合实验（PLAN §8）：D1 + 最佳 R（r5a）、D1 + R3（摆动足高，只可在 D1）、D1 + R4a/R4b（足底接触特征 + 支撑悬空）。
     #      对照 = d1（B1/C1 自身）。R4 需要 --labels-dir（默认 research/v216/train/labels/<dkey>）。
     "C1": dict(dkey="tyt", arms=["d1", "r3", "r4a", "r4b", "d1r5a"], iters=6000, eval_its=(2000, 6000)),
