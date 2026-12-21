@@ -274,6 +274,21 @@ class TestV151(unittest.TestCase):
             res = package.verify_zip_permissions(z, scripts)
             self.assertTrue(any(v.startswith("OK") for v in res["extractors"].values()) or shutil.which("unzip") is None)
 
+    def test_custom_package_root_roundtrip(self):
+        import zipfile
+        from pmpipe import package as P
+        with tempfile.TemporaryDirectory() as d:
+            st = self._stage(d)
+            files = sorted(p for p in st.rglob("*") if p.is_file())
+            z = Path(d) / "p.zip"
+            scripts = P.write_zip(z, st, files, root="partymimic_example")
+            self.assertEqual(P._zip_root([i.filename for i in zipfile.ZipFile(z).infolist()]), "partymimic_example")
+            with zipfile.ZipFile(z) as zf:
+                self.assertTrue(all(i.filename.startswith("partymimic_example/") for i in zf.infolist()))
+                self.assertIn("partymimic_example/start.sh", zf.namelist())
+            res = P.verify_zip_permissions(z, scripts, root="partymimic_example")
+            self.assertTrue(any(v.startswith("OK") for v in res["extractors"].values()) or shutil.which("unzip") is None)
+
     def test_verify_rejects_a_zip_without_exec_bits(self):
         import zipfile
         with tempfile.TemporaryDirectory() as d:

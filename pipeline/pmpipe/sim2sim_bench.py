@@ -31,7 +31,7 @@ import pm_stack  # noqa: E402
 import sim2sim_deploy  # noqa: E402
 
 if params:
-    # The simulation and the provenance summary must both use this run's params (not library/ssb or the stale dev example).
+    # The simulation and the provenance summary must both use this run's params (not library/ssb or the shipped example table).
     pm_stack.load_params.__defaults__ = (params,)  # sim2sim_deploy / eval_bench import the same function object
     pm_stack.resolved_params_path.__defaults__ = (params,)
 if padded:

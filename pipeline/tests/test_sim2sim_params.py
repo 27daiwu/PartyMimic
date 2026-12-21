@@ -1,12 +1,19 @@
-"""Sim2Sim must use the trained dynamics and the shipped parameter table.
+"""V2.13 E3: Sim2Sim must use the trained dynamics and the shipped parameter table.
 
-  * g1_robot.ARMATURE / kp equal the authoritative table in src/partymimic/g1/g1_constants.py;
-  * pm_stack.load_params() uses the repository's reference G1 table (hip-roll effort 139 N.m /
-    velocity 20 rad/s, waist velocity 37 rad/s);
-  * the authority ramp of the shipped runner is 0.3 s.
+The three mismatches were fixed in
+pipeline/sim2sim/{g1_robot,pm_stack,sim2sim_deploy}.py + pipeline/sim2sim/eval_bench.py:
+
+  M1  g1_robot.ARMATURE hip_pitch was the 7520-22 (2.466x the trained 7520-14) and wrist_pitch/yaw
+      the 5010 (0.513x the trained 4010)  -> now equal to the authoritative table in
+      src/partymimic/g1/g1_constants.py.
+  M2  pm_stack.load_params() defaulted to the STALE dev-tree table (hip_roll effort 88 vs 139 N.m,
+      hip_roll vel 32 vs 20, waist vel unknown->20 vs 37) -> now resolves library/ssb (the shipped
+      table) first and warns when it has to fall back.
+  M3  the authority ramp defaulted to 0.1 s; the shipped runner uses 0.3 s (recovered from the real
+      logs) -> defaults now 0.3 s.
 
 These tests are data-free (except the g1_constants cross-check, which is skipped when mjlab is
-unavailable): the numbers cannot drift back silently.
+unavailable): the point is that the numbers cannot drift back silently.
 """
 import os
 import sys
@@ -52,16 +59,17 @@ class TestArmature(unittest.TestCase):
 
 
 class TestParamsResolution(unittest.TestCase):
-    def test_prefers_the_reference_table(self):
-        p = pm_stack.resolved_params_path()
-        self.assertIn("deploy/partymimic_cpp/assets/example/policy_params.txt", p.replace(os.sep, "/"))
+    def test_prefers_the_shipped_table(self):
+        p = pm_stack.resolved_params_path().replace(os.sep, "/")
+        self.assertTrue(p.endswith("policy_params.txt"))
+        self.assertTrue(p.endswith("deploy/partymimic_cpp/assets/example/policy_params.txt"), p)
 
     def test_shipped_limits_are_the_deployed_ones(self):
         P = pm_stack.load_params()
         names = list(P["names"])
         i = names.index("left_hip_roll_joint")
-        self.assertAlmostEqual(P["effort_lim"][i], 139.0)
-        self.assertAlmostEqual(P["vel_lim"][i], 20.0)
+        self.assertAlmostEqual(P["effort_lim"][i], 139.0)          # the stale table said 88
+        self.assertAlmostEqual(P["vel_lim"][i], 20.0)              # the stale table said 32
         j = names.index("waist_roll_joint")
         self.assertAlmostEqual(P["vel_lim"][j], 37.0)              # the stale table said 0 -> 20 fallback
 
@@ -78,12 +86,14 @@ class TestParamsResolution(unittest.TestCase):
         self.assertEqual(len(d["effort_lim"]), 29)
 
     def test_trace_initial_state_needs_no_pandas(self):
-        trace = next((REPO / "pipeline/ref_data/walkrun_real_runs").glob("*/trace.csv"), None)
-        if trace is None:
-            self.skipTest("archived real trace missing")
+        import csv
+        import tempfile
         from unittest import mock
         import builtins
         from sim2sim_deploy import init_from_trace
+        names = pm_stack.load_params()["names"]
+        header = [f"q:{n}" for n in names] + [f"dq:{n}" for n in names] + ["quat_w", "quat_x", "quat_y", "quat_z", "gyro_x", "gyro_y", "gyro_z"]
+        row = [0.01] * 29 + [0.02] * 29 + [1.0, 0.0, 0.0, 0.0, 0.03, 0.04, 0.05]
         real_import = builtins.__import__
 
         def blocked(name, *args, **kwargs):
@@ -91,16 +101,21 @@ class TestParamsResolution(unittest.TestCase):
                 raise ModuleNotFoundError("pandas blocked for this test")
             return real_import(name, *args, **kwargs)
 
-        with mock.patch("builtins.__import__", side_effect=blocked):
+        with tempfile.TemporaryDirectory() as td, mock.patch("builtins.__import__", side_effect=blocked):
+            trace = Path(td) / "trace.csv"
+            with open(trace, "w", newline="") as f:
+                w = csv.writer(f); w.writerow(header); w.writerow(row)
             s = init_from_trace(str(trace))
         self.assertEqual(len(s["q"]), 29)
         self.assertEqual(len(s["dq"]), 29)
         self.assertEqual(len(s["quat"]), 4)
         self.assertEqual(len(s["gyro"]), 3)
+        self.assertAlmostEqual(float(s["q"][0]), 0.01)
+        self.assertAlmostEqual(float(s["quat"][0]), 1.0)
 
     def test_wrapper_makes_the_run_params_canonical(self):
         import subprocess
-        params = REPO / "deploy/partymimic_cpp/assets/ssb/policy_params.txt"
+        params = REPO / "deploy/partymimic_cpp/assets/example/policy_params.txt"
         code = ("import sys; sys.path[:0] = [%r, %r]; sys.argv = ['sim2sim_bench.py', '--params', %r]; "
                 "import sim2sim_bench, pm_stack; print(pm_stack.resolved_params_path())") % (
             str(REPO / "pipeline/sim2sim"), str(REPO / "pipeline/pmpipe"), str(params))
