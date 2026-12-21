@@ -13,6 +13,9 @@
 #   HHT=... tools/data/build_library.sh rp1_full
 #                                           after bones_full: its 65,374 originals G1 -> RP1 by R2R, the mirrors mirrored
 #                                           on RP1 -> data/motions/rp1_bones_full
+# Optional training-library inputs (BONES-SEED, KungfuAthlete, MotionDecode) are fetched from their current
+# Hugging Face revisions below; record those revisions if a bit-exact library is needed. XtremeMotion is SHA256-verified.
+# The core data download (tools/download_data.sh) is pinned by commit / dataset revision.
 # Needs tools/download_data.sh first. BONES-SEED is gated on Hugging Face: accept its terms, then `hf auth login` or
 # set HF_TOKEN. Disk: the 23.5 GB BONES archive (delete it after the bones step), 13 GB of G1 npz; RP1: 5 GB of csv,
 # 1 GB of npz.

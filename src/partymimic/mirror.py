@@ -28,8 +28,8 @@ class Mirror:
         self.sign = torch.tensor(robot.mirror_sign or sign, device=device)
         self.M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=device))
         self.xi_slices = xi_slices
-        # grip: scalars of the object between both hands, unchanged by the reflection
-        known = {"friction", "joint_offset", "com", "payload", "grip", "terrain", "solref", "torsion", *_PER_JOINT}
+        # grip: scalars of the object between both hands, unchanged by the reflection; delay / mass (local) are per-env scalars
+        known = {"friction", "joint_offset", "com", "payload", "grip", "terrain", "solref", "torsion", "delay", "mass", "effort", *_PER_JOINT}
         unknown = set(xi_slices) - known
         assert not unknown, f"mirror of sim-context entries {unknown} not defined"
 
@@ -52,6 +52,15 @@ class Mirror:
                 out[..., self.xi_slices[n]] = xi[..., self.xi_slices[n]][..., self.perm]
         if "payload" in self.xi_slices:  # left / right wrist
             out[..., self.xi_slices["payload"]] = xi[..., self.xi_slices["payload"]].flip(-1)
+        if "effort" in self.xi_slices:  # local: per-joint torque scales follow the joint permutation as well (positive scales: no sign)
+            sl = self.xi_slices["effort"]
+            out[..., sl] = xi[..., sl][..., self.perm]
         if "terrain" in self.xi_slices:
             out[..., self.xi_slices["terrain"]] = terrain.mirror(xi[..., self.xi_slices["terrain"]])
         return out
+
+    @staticmethod
+    def contact(x: torch.Tensor) -> torch.Tensor:
+        """Per-foot contact labels / confidences (..., 2) = [left, right] of the left-right mirrored clip: swap the foot axis. (The mirror augmentation of train.py acts on
+        world-model windows only and never touches MotionLib, so reference labels stay with the un-mirrored reference.)"""
+        return x.flip(-1)

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import glob
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import torch
 
+from . import phase_io
 from . import terrain
-from .kinematics import Kinematics
-from .robot import MotionArrays, RobotSpec
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
+
+if TYPE_CHECKING:  # annotations only: robot -> dr -> grip -> motion would be an import cycle (upstream's grip imports
+    # CONTROL_DT from here, and dr / env / mdp import grip), which broke `import partymimic.{dr,robot,kinematics,motion}`
+    from .kinematics import Kinematics
+    from .robot import MotionArrays, RobotSpec
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
@@ -45,11 +49,15 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 
 
 class MotionLib:
-    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
+    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
+                 phase_dir: str | None = None):
+        """``phase_dir``: optional directory searched first for the ``<clip>.phase.npz`` sidecars (see phase_io); the clip's own placement is the fallback."""
         self.device = device
+        self.files = list(files)
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
         lens = []
+        sidecars = []  # per clip the resampled phase sidecar dict or None
         for f in files:
             p, quat, j, src_fps = load_motion(f)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
@@ -65,6 +73,12 @@ class MotionLib:
             quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
             lens.append(n)
+            sc = phase_io.find_sidecar(f, phase_dir)
+            if sc is not None:
+                d = phase_io.read_sidecar(sc, T_src, src_fps)
+                sidecars.append((phase_io.resample_sidecar(d, t.numpy().astype(np.float64)), d["meta"], str(sc)))
+            else:
+                sidecars.append(None)
         self.clip_len = torch.tensor(lens, device=device)
         self.clip_start = torch.cumsum(torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0).to(device)  # dtype: one clip gives an empty (float) tensor
         self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
@@ -116,9 +130,48 @@ class MotionLib:
         self.bin_start = torch.tensor(bin_start, device=device)
         self.num_bins = len(bin_start)
         # bins tile every clip from its first frame, so a frame's bin is the last bin starting at or before it
+        # (upstream: searchsorted instead of the per-bin fill loop; same mapping, no Python loop over the bins)
         fr = torch.arange(self.num_frames, device=device)
         self.frame_bin = torch.searchsorted(self.bin_start, fr, right=True) - 1
         del fr
+        self._attach_phase(sidecars)
+
+    # ----  (T1): per-frame phase labels of the `X.phase.npz` sidecar; None / absent = the  motion library, bit for bit
+    phase = None  # (N,) long [0 support, 1 takeoff, 2 flight, 3 landing] (clips without a sidecar: 0)
+    ph_flight_id = None  # (N,) long, -1 none
+    ph_contact = None  # (N, 2) float [left, right foot contact]
+    ph_ground = None  # (N,) local ground height [m]
+    ph_com = None  # (N, 3) reference CoM of the labeller
+    ph_com_vel = None
+    ph_ang_mom = None
+    ph_valid = None  # (N,) bool: the frame's clip has a sidecar
+    phase_meta: dict | None = None  # clip name -> sidecar meta (label version, source sha, code head)
+
+    def _attach_phase(self, sidecars: list) -> None:
+        if not any(sc is not None for sc in sidecars):
+            return
+        dev, N = self.device, self.num_frames
+        phase = torch.zeros(N, dtype=torch.long)
+        fid = torch.full((N,), -1, dtype=torch.long)
+        contact, prob = torch.zeros(N, 2), torch.zeros(N, 2)
+        ground, com, cv, am = torch.zeros(N), torch.zeros(N, 3), torch.zeros(N, 3), torch.zeros(N, 3)
+        valid = torch.zeros(N, dtype=torch.bool)
+        self.phase_meta = {}
+        for c, sc in enumerate(sidecars):
+            if sc is None:
+                continue
+            d, meta, path = sc
+            s0, e0 = int(self.clip_start[c]), int(self.clip_end[c]) + 1
+            n = e0 - s0
+            assert len(d["phase"]) == n, (self.names[c], len(d["phase"]), n)
+            phase[s0:e0], fid[s0:e0] = torch.from_numpy(d["phase"]), torch.from_numpy(d["flight_id"])
+            contact[s0:e0], prob[s0:e0] = torch.from_numpy(d["contact"]), torch.from_numpy(d["contact_prob"])
+            ground[s0:e0], com[s0:e0] = torch.from_numpy(d["ground"]), torch.from_numpy(d["com"])
+            cv[s0:e0], am[s0:e0] = torch.from_numpy(d["com_vel"]), torch.from_numpy(d["ang_mom"])
+            valid[s0:e0] = True
+            self.phase_meta[self.names[c]] = dict(meta, sidecar=path)
+        self.phase, self.ph_flight_id, self.ph_contact, self.ph_contact_prob = phase.to(dev), fid.to(dev), contact.to(dev), prob.to(dev)
+        self.ph_ground, self.ph_com, self.ph_com_vel, self.ph_ang_mom, self.ph_valid = ground.to(dev), com.to(dev), cv.to(dev), am.to(dev), valid.to(dev)
 
     def bin_features(self) -> torch.Tensor:
         """(num_bins, 5) per 1 s bin of the reference: root height mean and std, log(1 + horizontal root speed),
@@ -147,11 +200,18 @@ class MotionLib:
         return torch.cdist(x, c).argmin(1)
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, phase_dir: str | None = None,
+                 exclude: list[str] | None = None) -> MotionLib:
+        """``exclude``: clip names (file stems) left out of the library - the clips a terrain build found unusable,
+        which stay in the motion directory."""
+        skip = set(exclude or ())
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        load = robot.load_motion
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
-        return MotionLib(files, kin, device, robot.load_motion)
+            files, load = sorted(glob.glob(os.path.join(path, "*.npz"))), load_npz
+        if skip:
+            files = [f for f in files if os.path.splitext(os.path.basename(f))[0] not in skip]
+        return MotionLib(files, kin, device, load, phase_dir)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
@@ -186,6 +246,58 @@ class MotionLib:
         """Load the clips' terrain (terrain.load) before set_ref_contact; returns the number of terrain clips."""
         self.terrain_boxes, n = terrain.load(motion_dir, self.names, self.device)
         return n
+
+    ref_conf = None  # contact_refine labels (set_contact_labels); None = legacy labels only
+    ref_contact_refine = None
+
+    def set_contact_labels(self, per_clip: list[dict], feet: list[int], sole_loc, sole_r: float, hi_conf: float = 0.7, stable_k: int = 3,
+                           zmp_lo: float = 0.02, zmp_hi: float = 0.10) -> None:
+        """attach contact_refine sidecar labels (one dict per clip in clip order: state (T,2) 0 swing / 1 stance / 2 uncertain, stance_prob, conf, zmp_margin_m, ground_mm), already
+        frame-aligned with the (padded) clip. Sets, all (num_frames, 2) float unless noted:
+          ref_contact_refine  hard 1 / 0 on certain stance / swing, the stance probability on uncertain frames (soft label)
+          ref_conf            confidence of the decided state
+          ref_hi_stance / ref_hi_swing   stance / swing with conf >= hi_conf
+          ref_stable          high-confidence stance for frames t-k .. t+k within the clip (no transition nearby)
+          ref_sole_h          lowest foot-sole point height of the reference [m] (tilt invariant)
+          ref_up              reference foot clearly lifted (sole > 27 mm)
+          ref_infeas (N,)     0..1 dynamic-infeasibility from the kinematic-ZMP margin (negative margin = ZMP outside the support polygon), 0.2 s box smoothed"""
+        dev = self.device
+        cat = lambda k, dt=torch.float32: torch.cat([torch.as_tensor(d[k]).to(dt) for d in per_clip]).to(dev)  # noqa: E731
+        assert sum(len(d["state"]) for d in per_clip) == self.num_frames, "label frames != motion frames"
+        state, prob, conf = cat("state", torch.int64), cat("stance_prob"), cat("conf")
+        # label weight for --contact_conf_weight: confidence, x0.3 on uncertain frames, 0 within +-3 frames of a stance<->non-stance toggle of the foot (C1: those frames carry most label errors)
+        st_b = (state == 1).float()
+        near = torch.zeros_like(st_b)
+        for c in range(len(self.names)):
+            s0, e0 = int(self.clip_start[c]), int(self.clip_end[c]) + 1
+            x = st_b[s0:e0].t().unsqueeze(0)
+            tog = (x[..., 1:] != x[..., :-1]).float()
+            tog = torch.nn.functional.pad(tog, (1, 0))
+            near[s0:e0] = torch.nn.functional.max_pool1d(tog, 7, 1, 3).squeeze(0).t()
+        self.ref_conf = conf * torch.where(state == 2, 0.3, 1.0) * (1 - near)
+        self.ref_contact_refine = torch.where(state == 1, torch.ones_like(prob), torch.where(state == 0, torch.zeros_like(prob), prob))
+        hs, hw = ((state == 1) & (conf >= hi_conf)).float(), ((state == 0) & (conf >= hi_conf)).float()
+        self.ref_hi_stance, self.ref_hi_swing = hs, hw
+        stable = torch.zeros_like(hs)
+        for c in range(len(self.names)):
+            s0, e0 = int(self.clip_start[c]), int(self.clip_end[c]) + 1
+            x = hs[s0:e0].t().unsqueeze(0)  # (1,2,T)
+            stable[s0:e0] = (-torch.nn.functional.max_pool1d(-x, 2 * stable_k + 1, 1, stable_k, ceil_mode=False)).squeeze(0).t()  # erosion with the clip edges treated as stance (+inf pad)
+        self.ref_stable = stable
+        # reference foot-sole height: ankle position + R sole_loc - r (lowest of the 14 points)
+        loc = torch.as_tensor(sole_loc, dtype=torch.float32, device=dev)  # (2,14,3)
+        fp, fR = self.body_p[:, feet], self.body_R[:, feet]  # (N,2,3), (N,2,3,3)
+        z = fp[..., 2].unsqueeze(-1) + torch.einsum("nfk,fpk->nfp", fR[..., 2, :], loc)
+        self.ref_sole_h = z.min(-1).values - sole_r - cat("ground_mm").unsqueeze(-1) / 1000  # over the calibrated ground curve (0 for the contact-fixed data)
+        self.ref_up = (self.ref_sole_h > 0.027).float()
+        zm = torch.nan_to_num(cat("zmp_margin_m"), nan=1.0)  # undefined (no support / flight) = not infeasible
+        inf = ((-zm - zmp_lo) / (zmp_hi - zmp_lo)).clamp(0, 1)
+        out = torch.zeros_like(inf)
+        for c in range(len(self.names)):
+            s0, e0 = int(self.clip_start[c]), int(self.clip_end[c]) + 1
+            x = inf[s0:e0].view(1, 1, -1)
+            out[s0:e0] = torch.nn.functional.avg_pool1d(torch.nn.functional.pad(x, (5, 5), mode="replicate"), 11, 1).view(-1)
+        self.ref_infeas = out
 
     interface = "joint"
     obs_err = "none"  # --obs_err: error block of the joint interface (mdp.obs_err_dim)

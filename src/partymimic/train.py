@@ -26,6 +26,8 @@ parser.add_argument("--init", type=str, default=None,
                          "optimizers, learning-rate control and reset statistics start fresh")
 parser.add_argument("--iterations", type=int, default=12000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
+parser.add_argument("--last_every", type=int, default=0,
+                    help="YTHN: also write the full resumable state last.pt every this many iterations (0: only at the end)")
 parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock (full state: last.pt, for --resume)")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
 parser.add_argument("--log_every", type=int, default=50)
@@ -47,36 +49,49 @@ parser.add_argument("--interface", type=str, default="joint", choices=("joint", 
 parser.add_argument("--obs_err", type=str, default="none", choices=("none", "kp"),
                     help="joint interface: kp = sparse5's wrist / ankle / head error block against the current reference "
                          "frame as a decoder input (newest step only, as sparse5's); computed from the deployed inputs")
-parser.add_argument("--wrist_kernel", type=float, default=0.5,
+parser.add_argument("--wrist_kernel", type=float, default=0.0,  # upstream default 0.5: off here, robust_d_v1 and the local arms reproduce bit for bit
                     help="weight of an extra wrist position kernel in the tracking reward (0 = off)")
 parser.add_argument("--wrist_std_mult", type=float, default=0.5,
                     help="--wrist_kernel: its std as this x the body position std (after --std_scale)")
-parser.add_argument("--wrist_std", type=float, default=0.05,
+parser.add_argument("--wrist_std", type=float, default=0.0,  # upstream default 0.05: 0 keeps --wrist_std_mult
                     help="--wrist_kernel: absolute std (m), independent of --std_scale (0 = --wrist_std_mult)")
-parser.add_argument("--wrist_frame", choices=["world", "pelvis"], default="pelvis",
-                    help="wrist kernels: world = against the root-re-anchored reference (leg / root errors count), "
+parser.add_argument("--wrist_frame", choices=["world", "pelvis"], default="world",  # upstream default pelvis: world keeps the local wrist semantics
+                    help="wrist kernels: world = against the root-re-anchored reference (leg / root errors count; the local default), "
                          "pelvis = wrist poses in the robot's / reference's own pelvis frame")
-parser.add_argument("--wrist_ori_kernel", type=float, default=0.5,
-                    help="weight of a wrist orientation kernel in the tracking reward (0 = off)")
-parser.add_argument("--wrist_ori_std", type=float, default=0.3, help="--wrist_ori_kernel: its std (rad)")
+parser.add_argument("--wrist_ori_kernel", type=float, default=0.0,  # upstream default 0.5: upstream's name of --w_wrist_ori
+                    help="upstream name of --w_wrist_ori: weight of a wrist orientation kernel in the tracking reward (0 = off); "
+                         "--wrist_ori_std (registered with --w_wrist_ori below) is its std")
 parser.add_argument("--rate_ref", type=float, default=0.0,
                     help="penalty weight of the leg setpoint change beyond the reference's (RewardCfg.w_rate_ref; 0 = off)")
 parser.add_argument("--foot_stance", type=float, default=0.0,
                     help="weight of the bounded foot rocking / slip reward in reference stance (RewardCfg.w_foot; 0 = off)")
 parser.add_argument("--contact_floor", action="store_true",
                     help="contact reward: simulated contact against the clip's foot floor, not the fixed 4.5 cm")
-parser.add_argument("--wrist_payload", type=float, default=2.0,
+parser.add_argument("--wrist_payload", type=float, default=0.0,  # upstream default 2.0: off here
                     help="hidden payload randomization: up to this many kg at each wrist, once per env (0 = off)")
 parser.add_argument("--payload_p0", type=float, default=0.25, help="--wrist_payload: share of envs without payload")
 parser.add_argument("--dr_kp", type=str, default="", help="lo,hi: per-joint PD stiffness scale, once per env ('' = off)")
 parser.add_argument("--dr_kd", type=str, default="", help="lo,hi: per-joint PD damping scale (with --dr_kp; '' = as --dr_kp)")
-parser.add_argument("--dr_solref", type=str, default="0.01,0.03", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off)")
-parser.add_argument("--dr_dampratio", type=str, default="1,1", help="lo,hi: its damping ratio (with --dr_solref)")
-parser.add_argument("--dr_armature", type=str, default="0.8,1.2", help="lo,hi: per-joint rotor armature scale, once per env ('' = off)")
-parser.add_argument("--dr_damping", type=str, default="0.8,1.2", help="lo,hi: per-joint passive damping scale, once per env ('' = off)")
-parser.add_argument("--dr_torsion", type=str, default="auto",
+parser.add_argument("--dr_solref", type=str, default="", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off; upstream default 0.01,0.03)")
+parser.add_argument("--dr_dampratio", type=str, default="", help="lo,hi: its damping ratio (with --dr_solref; upstream default 1,1)")
+parser.add_argument("--dr_armature", type=str, default="", help="lo,hi: per-joint rotor armature scale, once per env ('' = off; upstream default 0.8,1.2)")
+parser.add_argument("--dr_damping", type=str, default="", help="lo,hi: per-joint passive damping scale, once per env ('' = off; upstream default 0.8,1.2)")
+parser.add_argument("--dr_torsion", type=str, default="",  # upstream default auto: off here
                     help="lo,hi: torsional friction (m) of the feet, once per env ('' = the MJCF's; auto = 0.002,0.02 "
                          "on RP1, whose MJCF gives the feet 0.2, off on G1, whose foot contacts have no torsion)")
+parser.add_argument("--ground_weld", action="store_true", default=None,  # upstream 0897936 selects the ground this way
+                    help="select the ground geoms as the geoms of the bodies welded to the world, so mjlab's floor "
+                         "('terrain') gets friction_range[0] and the robot's sampled friction decides the contact "
+                         "(default: on for a new run, a run continued with --init / --resume keeps its checkpoint's "
+                         "value; the resolved bool is recorded in args.json). Implied by --dr_torsion / --terrain")
+parser.add_argument("--no-ground_weld", dest="ground_weld", action="store_false",
+                    help="the local ground selection, which finds no ground geom and leaves the floor at MuJoCo's 1.0, "
+                         "masking the sampled friction by the max-of-pair rule: what every run before  was "
+                         "trained with (use it to reproduce a historical run)")
+parser.add_argument("--jacobian", type=str, default=None, choices=["auto", "dense", "sparse"],
+                    help="constraint Jacobian of the solver (default: dense when --dr_torsion is on, else mjlab's auto; "
+                         "MuJoCo-Warp's sparse Newton path returns NaN for condim >= 4 contacts, so a torsion run needs dense. "
+                         "Use it to run a dense control arm next to a torsion arm)")
 parser.add_argument("--kp_skip", action=ON, default=None,
                     help="sparse5 (default on): reference-action skip on an estimated reference, a = kp2q(goal) / alpha + dec(...), "
                          "kp2q an MLP from the goal to q_ref(f+1) - q0 fit to the motion library before training, frozen")
@@ -87,17 +102,67 @@ parser.add_argument("--kp_aux", type=float, default=None,
                          "predicting the goal frames' joint positions (rad, mean squared error)")
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
-parser.add_argument("--action_noise", type=float, default=0.0)
-parser.add_argument("--act_lag", type=str, default="1,4",
+parser.add_argument("--action_noise", type=float, default=0.1)  # upstream default 0.0: the local default is kept
+parser.add_argument("--act_lag", type=str, default="0,0",  # upstream default 1,4: off here (it switches the world model's use_prev_action on)
                     help="min,max command lag in physics substeps (5 ms), drawn per control step and env in training "
                          "(0,0 = off); without it the policy amplifies the latency of a topic-based deployment stack")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- reward and resets ----
-parser.add_argument("--std_scale", type=float, default=0.35,
+parser.add_argument("--std_scale", type=float, default=0.6,  # upstream default 0.35: the local default is kept (robust_d_v1 /  reproduce bit for bit)
                     help="training reward only: scale of the body / root position and orientation kernel widths "
                          "(evaluation keeps SuperMimic's reward)")
+parser.add_argument("--w_target_limit", type=float, default=0.0,
+                    help="YTHN: weight (NEGATIVE = penalty, like w_joint_limit) per rad on the PD target beyond the hard joint limits (deployment guard clamps it); 0 = off")
+# ----  reward ablations (PD targets lead the measured joints by 0.5-1.8 rad at 5-10 Hz; wrists 0.6-1.0 rad off the reference).
+# All OFF by default (RewardCfg defaults): robust_d_v1 is bit-identical. Ablation configs: pipeline/configs/train/v12_{lead,rate,rate_hi,wrist}.yaml.
+parser.add_argument("--w_action_rate", type=float, default=-0.1,  # RewardCfg().w_action_rate (the dataclass is imported after the parser)
+                    help="weight (NEGATIVE = penalty) on sum_j (a - a_prev)^2 per tick; -0.1 = the robust_d_v1 value ( (b) ablation: -0.3 / -1.0)")
+parser.add_argument("--w_target_lead", type=float, default=0.0,
+                    help=" (a): NEGATIVE penalty weight on the PD-target lead mean_j |default_q + alpha*a - q| [rad] of the same tick; 0 = off")
+parser.add_argument("--w_target_lead_rate", type=float, default=0.0,
+                    help=" (a): NEGATIVE penalty weight on the lead's first difference per tick mean_j (alpha*(a - a_prev) - qd*dt)^2; 0 = off")
+parser.add_argument("--w_wrist_ori", type=float, default=0.0,
+                    help=" (c): weight of a wrist ORIENTATION kernel exp(-e / --wrist_ori_std^2) on the two wrist links (squared SO(3) log error vs the reference); 0 = off")
+parser.add_argument("--wrist_ori_std", type=float, default=0.3, help="--w_wrist_ori / --wrist_ori_kernel kernel width [rad]")
+parser.add_argument("--w_wrist_joint", type=float, default=0.0,
+                    help=" (c): weight of a wrist JOINT-ANGLE kernel exp(-e / --wrist_joint_std^2) on the 6 wrist roll / pitch / yaw joints vs the reference joint positions; 0 = off")
+parser.add_argument("--wrist_joint_std", type=float, default=0.3, help="--w_wrist_joint kernel width [rad]")
 parser.add_argument("--contact_reward", type=float, default=0.25,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
+parser.add_argument("--contact_source", type=str, default="legacy", choices=["legacy", "refine"],
+                    help="reference foot-contact label of the contact reward: legacy = MotionLib.set_ref_contact (clip-floor quantile + speed); refine = contact_refine sidecar "
+                         "<clip>_contact.npz in --contact_labels (stance / swing, soft stance probability on uncertain frames)")
+parser.add_argument("--contact_labels", type=str, default="", help="directory with the <clip>_contact.npz sidecars (pmpipe/contact_refine/labels.py); needed by any option below except legacy defaults")
+parser.add_argument("--contact_feat", type=str, default="ankle", choices=["ankle", "sole"],
+                    help="simulated contact indicator c_sim: ankle = ankle-roll-link origin below 4.5 cm; sole = lowest sole point below --contact_sole_h (tilt invariant, no flat-foot bias)")
+parser.add_argument("--contact_sole_h", type=float, default=0.012)
+parser.add_argument("--contact_conf_weight", type=float, default=0.0, help="r_contact *= (1-cw) + cw*label confidence (0 = off)")
+parser.add_argument("--cr_consist", type=float, default=0.0, help=" (a) weight: confident-stance sole-on-floor + confident-swing no-drag consistency")
+parser.add_argument("--cr_slip", type=float, default=0.0, help=" (b) weight: narrow (--cr_slip_std m/s) contact-point speed kernel on stable high-confidence stance")
+parser.add_argument("--cr_slip_std", type=float, default=0.1)
+parser.add_argument("--cr_smooth", type=float, default=0.0, help=" (c) weight: c_sim change-rate (load-flicker proxy) kernel on stable stance")
+parser.add_argument("--cr_foot_xy", type=float, default=0.0, help=" (d1) weight: stable-stance foot world XY vs reference footprint (L1, capped 0.5 m)")
+parser.add_argument("--cr_root_l1", type=float, default=0.0, help=" (d2) weight: root world XY drift, L1 shape capped at 1 m")
+parser.add_argument("--cr_zmp_relax", type=float, default=0.0, help=" (e): position kernels widen by 1 + x * infeasibility(ZMP margin of the reference) (<= 1 + x)")
+parser.add_argument("--cr_zmp_lo", type=float, default=0.10)
+parser.add_argument("--cr_zmp_hi", type=float, default=0.25)
+# ---- training-side constraint terms (all OFF by default =  behaviour; weights are penalty magnitudes > 0; see partymimic/v19.py)
+parser.add_argument("--v19_soft_pos_w", type=float, default=0.0, help=" a: smooth soft position-limit penalty weight on the PD target (+ measured q) inside [limit - margin, limit]")
+parser.add_argument("--v19_soft_pos_margin", type=float, default=0.08, help="rad")
+parser.add_argument("--v19_soft_pos_joints", type=str, default=r".*_ankle_roll_joint", help="regex of the joints under the soft limit (default: ankle rolls; .* = all)")
+parser.add_argument("--v19_soft_pos_on_q", action=ON, default=True)
+parser.add_argument("--v19_soft_sat_margin", type=float, default=0.0, help=" a: action->target tanh soft saturation margin [rad] in the simulator (0 = off). NOT deployable (C++ guard is a hard clamp)")
+parser.add_argument("--v19_soft_sat_joints", type=str, default=r".*_ankle_roll_joint")
+parser.add_argument("--v19_slip_w", type=float, default=0.0, help=" b: horizontal speed of the actually grounded sole point")
+parser.add_argument("--v19_slip_std", type=float, default=0.15)
+parser.add_argument("--v19_root_drift_w", type=float, default=0.0, help=" b: world-XY root drift vs the reference root (L1, capped)")
+parser.add_argument("--v19_root_drift_cap", type=float, default=1.0)
+parser.add_argument("--v19_pen_w", type=float, default=0.0, help=" c: sole penetration below the floor")
+parser.add_argument("--v19_pen_tol", type=float, default=0.001)
+parser.add_argument("--v19_swing_w", type=float, default=0.0, help=" c: swing-phase sole height tracking")
+parser.add_argument("--v19_swing_std", type=float, default=0.03)
+parser.add_argument("--v19_vel_w", type=float, default=0.0, help=" d: joint velocity above vel_factor x hardware limit")
+parser.add_argument("--v19_vel_factor", type=float, default=0.9)
 parser.add_argument("--fail_reset", type=float, default=0.3,
                     help="share of resets sampled one bin before recent termination points (anti-forgetting of hard clips)")
 parser.add_argument("--div_k", type=int, default=24,
@@ -128,16 +193,16 @@ parser.add_argument("--cover_start", type=int, default=0, help="first allocation
 parser.add_argument("--cover_prior", type=int, default=1, choices=(0, 1),
                     help="1 = feasible x angular-speed score of --motion_prior, 0 = feasible only")
 # ---- long-training stability (all off by default)
-parser.add_argument("--v_clip", type=float, default=10.0,
+parser.add_argument("--v_clip", type=float, default=0.0,  # upstream default 10.0: off here, as before the merge
                     help="clip of the critic's value to [-c, c] wherever it is used (bootstrap, GAE targets, critic loss, "
                          "SIL baseline): no gradient beyond the largest return; 0 = off (the largest return is 0.1 / (1 - gamma) = 10)")
-parser.add_argument("--v_clip_raw", action=ON, default=True,
+parser.add_argument("--v_clip_raw", action=ON, default=False,  # upstream default True: off here, as before the merge (--no-v_clip_raw is new)
                     help="with --v_clip, as official SuperMimic: the GAE targets are computed from the unclipped value "
                          "and then clipped, and the critic loss is on the unclipped output, so an output beyond the "
                          "clip is still pulled back (the bootstrap and the other uses stay clipped)")
-parser.add_argument("--wm_guard", type=float, default=5.0,
+parser.add_argument("--wm_guard", type=float, default=0.0,  # upstream default 5.0: off here, as before the merge
                     help="skip a world-model update whose loss exceeds this x its running mean (0 = off)")
-parser.add_argument("--v_guard", type=float, default=5.0,
+parser.add_argument("--v_guard", type=float, default=0.0,  # upstream default 5.0: off here, as before the merge
                     help="skip a critic minibatch step whose loss exceeds this x its running mean (0 = off)")
 parser.add_argument("--ckpt_at", type=str, default="",
                     help="comma-separated iterations with an extra policy checkpoint (evaluation along a long run)")
@@ -206,10 +271,17 @@ parser.add_argument("--lr_decay_len", type=int, default=300)
 parser.add_argument("--lr_decay_by", type=int, default=1400,
                     help="with --lr_decay_ret: start the decay at this iteration at the latest, also if the training return "
                          "has not reached --lr_decay_ret (0 = no deadline)")
+from partymimic.phase_cfg import PhaseCfg  # noqa: E402  (no torch: the flags are registered before the heavy imports)
+
+PhaseCfg.add_arguments(parser)  #  (T1): --pa_term / --pa_reward / --pa_sample / --pa_all + hyper-parameters (all off by default)
 parser.add_argument("--terrain", action="store_true",
-                    help="static box terrain of the clips (<motion_dir>/terrain.json, partymimic.terrain): placed in the "
+                    help="static box terrain of the clips (terrain.json, partymimic.terrain): placed in the "
                          "simulator, seen by the world model and critic as a height scan (not by the policy); built by "
-                         "partymimic.terrain_infer when missing, which also moves the clips failing its check out of the library")
+                         "partymimic.terrain_infer when missing, into --terrain_dir, and the clips failing its check "
+                         "are left out of the library (the motion data itself is never moved or written)")
+parser.add_argument("--terrain_dir", type=str, default="",
+                    help="--terrain: directory of terrain.json / terrain_report.json / terrain_summary.json "
+                         "(default: <motion_dir>_terrain; a legacy <motion_dir>/terrain.json is still read)")
 parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
@@ -235,13 +307,14 @@ if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
-args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
+assert not args.v_clip_raw or args.v_clip > 0, "--v_clip_raw needs --v_clip"  # (upstream turns it off silently instead)
 
 import torch
 import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
-from partymimic.dr import XiLayout
+from partymimic.dr import XiLayout, layout_from_args, widen_cols
+from partymimic import dr
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -250,6 +323,7 @@ import partymimic.networks as networks
 import partymimic.rotations as rotations
 from partymimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
 from partymimic.mirror import Mirror
+from partymimic.contact import ContactCfg, attach_labels
 from partymimic.objective import actor_objective
 from partymimic.mdp import flatten_state
 from partymimic.robot import get_robot
@@ -277,48 +351,62 @@ dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
+if args.ground_weld is None:  # auto: a new run gets the welded ground selection, a continued one keeps its checkpoint's value
+    _src = args.resume or args.init
+    _ck = torch.load(_src, map_location="cpu", weights_only=False) if _src else {}
+    args.ground_weld = bool(_ck.get("args", {}).get("ground_weld", False)) if _src else True
+    del _ck
+    print(f"ground_weld: {args.ground_weld} ({'inherited from ' + _src if _src else 'new run'})", flush=True)
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
+json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)  # the resolved bool
 
-robot = get_robot(args.robot)
-if args.wrist_payload > 0:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
-                                                              payload_p0=args.payload_p0))
-_rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
-_dr = {}
-if args.dr_kp:
-    _groups = len(robot.robot_cfg().articulation.actuators)  # mjlab actuator groups; gains drawn per joint within each
-    _dr["pd_gain_scale"] = ((tuple(range(_groups)), _rng(args.dr_kp), _rng(args.dr_kd or args.dr_kp)),)
-if args.dr_solref:
-    _dr.update(solref_geoms=".*_collision", solref_timeconst=_rng(args.dr_solref), solref_dampratio=_rng(args.dr_dampratio))
-if args.dr_armature:
-    _dr["armature_range"] = _rng(args.dr_armature)
-if args.dr_damping:
-    _dr["damping_range"] = _rng(args.dr_damping)
-if args.dr_torsion:
-    _dr["torsion_range"] = _rng(args.dr_torsion)
-if _dr:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
+robot = dr.apply_cli(get_robot(args.robot), vars(args))  # --wrist_payload / --dr_kp / --dr_solref / --dr_armature / --dr_damping / --dr_torsion
+if args.ground_weld or args.dr_torsion or args.terrain:  # they all write to / read from the ground geoms
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, ground_weld=True))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
-if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
-    from partymimic.terrain_infer import build as build_terrain
+MOTION_DIR = args.motion_dir or robot.motion_dir
+TERRAIN_DIR, TERRAIN_SKIP = "", []
+if args.terrain:  # derived files live outside the motion directory; the clips failing the check are left out of the library
+    from partymimic import terrain_infer
 
-    print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+    TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(MOTION_DIR, args.terrain_dir)
+    if not os.path.exists(os.path.join(TERRAIN_DIR, "terrain.json")):
+        print("terrain_infer:", json.dumps(terrain_infer.build(MOTION_DIR, args.robot, out_dir=TERRAIN_DIR)), flush=True)
+        TERRAIN_DIR, TERRAIN_SKIP = terrain_infer.resolve(MOTION_DIR, args.terrain_dir)
+    if TERRAIN_SKIP:
+        print(f"terrain: {len(TERRAIN_SKIP)} clips left out of the library ({', '.join(TERRAIN_SKIP[:5])}"
+              f"{', ...' if len(TERRAIN_SKIP) > 5 else ''}); the motion data is untouched", flush=True)
+motion = MotionLib.from_dir(MOTION_DIR, robot, kin, dev, phase_dir=args.phase_dir or None, exclude=TERRAIN_SKIP)
+PA_CFG = PhaseCfg.from_args(args)
+if PA_CFG.term or PA_CFG.reward:
+    assert motion.phase is not None, "--pa_term / --pa_reward need the phase sidecars (<clip>.phase.npz, see --phase_dir / pmpipe.motionproc.sidecar_path): none found in the motion directory"
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
-    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
+    print(f"terrain: {motion.set_terrain(TERRAIN_DIR)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
-                    w_wrist=args.wrist_kernel,
-                    wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
-                    wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
-                    w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor))
+                    w_wrist=args.wrist_kernel, wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
+                    wrist_frame=args.wrist_frame,
+                    w_target_limit=args.w_target_limit, w_action_rate=args.w_action_rate,
+                    w_target_lead=args.w_target_lead, w_target_lead_rate=args.w_target_lead_rate,
+                    # --w_wrist_ori and upstream's --wrist_ori_kernel are the same weight: one term, either flag
+                    w_wrist_ori=args.w_wrist_ori or args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
+                    w_wrist_joint=args.w_wrist_joint, wrist_joint_std=args.wrist_joint_std,
+                    w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor))  # upstream opt-ins
+mdp.action_alpha = torch.tensor(robot.action_scale_list(), device=dev)  # = mdp.alpha (--w_target_limit /  and --rate_ref)
+PA = None
+if PA_CFG.any:  # static per-frame tables (hold frames of --pa_sample need no labels); attached to the MDP here, to the simulator after it is built
+    from partymimic.phase_tables import PhaseAware
+
+    PA = PhaseAware(PA_CFG, motion, kin, robot.mjcf_path, mdp.cfg.term_height, mdp.cfg.term_tilt)
+    mdp.pa = PA
+    print("phase-aware:", PA_CFG, "| labels:", json.dumps({k: {x: v.get(x) for x in ("label_version", "source_npz_sha256", "code_head")} for k, v in (motion.phase_meta or {}).items()}),
+          f"| windows {PA.n_windows}, hold frames {int(PA.hold.sum())}/{motion.num_frames}", flush=True)
 if GRIP:
     _wb = [next(n for n in robot.tracked_bodies if "_wrist_" in n and n.startswith(s)) for s in ("left", "right")]
     GRIP_OFF = grip.capsule_offsets(robot.mjcf_path, _wb).to(dev)
@@ -491,31 +579,48 @@ def grip_surgery(ck: dict) -> dict:
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
-DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
 
 
-_DR_ARG = {"solref": "dr_solref", "kp": "dr_kp", "kd": "dr_kp", "armature": "dr_armature", "damping": "dr_damping",
-           "torsion": "dr_torsion"}
+def ckpt_layout(ck: dict) -> dict | None:
+    """The xi slices the checkpoint was trained with, rebuilt from its arguments. None when they cannot rebuild it
+    (no robot, a spec that no longer loads, ...): its weights are then loaded unchanged and load_state_dict reports
+    any real mismatch. The checkpoint's arguments alone do not tell which slices it has -- kp / kd are in the layout
+    of a robot with pd_gain_startup whatever --dr_kp says."""
+    a_ = ck.get("args", {})
+    if not a_.get("robot"):
+        return None
+    try:
+        return layout_from_args(a_, dev).slices
+    except Exception as e:  # noqa: BLE001 - any failure here just means "no surgery"
+        print(f"--init: the checkpoint's sim-context layout could not be rebuilt ({e}); its weights are loaded unchanged",
+              flush=True)
+        return None
 
 
-def dr_surgery(ck: dict) -> dict:
-    """--init --dr_* from a run without some of them (checkpoints before the static DR defaults, or before
-    --dr_torsion): their xi slices in the world model's and the critic's input, zero weights at first; the policy does
-    not see xi."""
-    new = [n for n in DR_SLICES if n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n])]
-    if not new:
+def dr_surgery(ck: dict, old: dict | None) -> dict:
+    """--init from a checkpoint whose sim context is narrower than this run's (the static DR terms, --dr_torsion, ...):
+    the xi slices this run adds get zero weights in the world model's and the critic's input; the policy does not see
+    xi. ``old`` = the checkpoint's xi slices (ckpt_layout)."""
+    if old is None:
         return ck
-    fresh = torch.zeros(layout.dim, dtype=torch.bool)
-    for n in new:
-        fresh[layout.slices[n]] = True
-    keep = lambda p, dim: torch.cat((torch.arange(p), p + torch.nonzero(~fresh).flatten(),  # noqa: E731
-                                     torch.arange(p + layout.dim, dim))).to(dev)
+    fresh = [n for n in layout.slices if n not in old]
+    if not fresh:
+        return ck
+    grown = layout.dim - sum(s.stop - s.start for s in old.values())
+    w_old, c_old = ck["wm"]["net.0.weight"].shape[1], ck["critic"]["net.0.weight"].shape[1]
+    if w_old != wm.in_dim - grown or c_old != CRITIC_IN - grown:
+        raise SystemExit(f"--init {args.init}: the checkpoint's world model / critic input is {w_old} / {c_old} wide, this "
+                         f"run expects {wm.in_dim - grown} / {CRITIC_IN - grown} without {fresh} or {wm.in_dim} / "
+                         f"{CRITIC_IN} with them; init from a checkpoint of the same recipe")
+    try:
+        wc = widen_cols(old, layout.slices, inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim)
+        cc = widen_cols(old, layout.slices, inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN)
+    except ValueError as e:
+        raise SystemExit(f"--init {args.init}: {e}") from e
     ck = dict(ck)
-    ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm",
-                      keep(inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim))
-    ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm",
-                          keep(inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN))
-    print(f"--init --dr: widened the world model and critic (+{int(fresh.sum())} sim context {new})", flush=True)
+    ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm", wc.to(dev))
+    ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm", cc.to(dev))
+    print(f"--init --dr: widened the world model and critic (+{grown} sim context {fresh})", flush=True)
     return ck
 
 
@@ -547,13 +652,14 @@ elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
+    old = ckpt_layout(ck)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
-    _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
+    _dr_new = old is not None and any(n not in old for n in layout.slices)
     assert not (_grip_new and _dr_new), (
         "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
     if _grip_new:
         ck = grip_surgery(ck)
-    ck = dr_surgery(ck)
+    ck = dr_surgery(ck, old)
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     except RuntimeError as e:
@@ -586,11 +692,38 @@ def _wm_rollout(s, a, a_prev, xi):
 _FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 FEET = [robot.tracked_bodies.index(b) for b in _FEET] if all(b in robot.tracked_bodies for b in _FEET) else []
 mdp.feet = FEET
-mdp.alpha = torch.tensor(robot.action_scale_list(), device=dev)
 mdp.legs = [j for j, n in enumerate(robot.joint_names) if any(k in n for k in ("_hip_", "_knee_", "_ankle_"))]
 assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
 assert args.foot_stance == 0 or FEET, "--foot_stance needs foot bodies (g1)"
 motion.set_ref_contact(FEET)
+mdp.ccfg = ContactCfg(source=args.contact_source, feat=args.contact_feat, sole_h=args.contact_sole_h, conf_weight=args.contact_conf_weight, w_consist=args.cr_consist,
+                      w_slip=args.cr_slip, slip_std=args.cr_slip_std, w_smooth=args.cr_smooth, w_foot_xy=args.cr_foot_xy, w_root_l1=args.cr_root_l1, zmp_relax=args.cr_zmp_relax, zmp_lo=args.cr_zmp_lo, zmp_hi=args.cr_zmp_hi)
+if mdp.ccfg.needs_labels or mdp.ccfg.feat == "sole":
+    assert FEET and args.contact_labels, "--contact_source refine / --contact_feat sole / --cr_* need foot bodies and --contact_labels"
+    CONTACT_LABEL_META = attach_labels(motion, args.contact_labels, FEET, robot.mjcf_path, mdp.ccfg)
+    mdp.sole_loc, mdp.sole_r = torch.tensor(motion.sole_loc, dtype=torch.float32, device=dev), motion.sole_r
+    print("contact labels:", json.dumps(CONTACT_LABEL_META), "| cfg:", mdp.ccfg, flush=True)
+
+from partymimic import v19 as V19  # noqa: E402
+
+V19CFG = V19.V19Cfg(soft_pos_w=args.v19_soft_pos_w, soft_pos_margin=args.v19_soft_pos_margin, soft_pos_joints=args.v19_soft_pos_joints, soft_pos_on_q=args.v19_soft_pos_on_q,
+                    soft_sat_margin=args.v19_soft_sat_margin, soft_sat_joints=args.v19_soft_sat_joints, slip_w=args.v19_slip_w, slip_std=args.v19_slip_std,
+                    root_drift_w=args.v19_root_drift_w, root_drift_cap=args.v19_root_drift_cap, pen_w=args.v19_pen_w, pen_tol=args.v19_pen_tol, swing_w=args.v19_swing_w,
+                    swing_std=args.v19_swing_std, vel_w=args.v19_vel_w, vel_factor=args.v19_vel_factor)
+if PA_CFG.reward and PA_CFG.contact_sidecar and args.contact_reward > 0 and mdp.sole_loc is None:
+    V19CFG_NEEDS_SOLE = True  # the sidecar contact label is compared with the robot's sole-based contact (tilt invariant), see MDP.reward
+else:
+    V19CFG_NEEDS_SOLE = False
+if (V19CFG.needs_sole or V19CFG_NEEDS_SOLE) and mdp.sole_loc is None:  # foot terms need the sole sample points (label-free; --contact_feat sole already set them)
+    from partymimic.contact import sole_points
+
+    _loc, _r = sole_points(robot.mjcf_path)
+    mdp.sole_loc, mdp.sole_r = torch.tensor(_loc, dtype=torch.float32, device=dev), _r
+if V19CFG.reward_enabled:
+    assert FEET, "--v19_* foot terms need foot bodies"
+    mdp.v19 = V19.V19Terms(V19CFG, robot.joint_names, mdp)
+if V19CFG.enabled:
+    print(" constraint terms:", V19CFG, flush=True)
 
 
 def _wm_err(S_hat, s1, mask):
@@ -621,7 +754,7 @@ def _imag_goals(f):
 
 
 def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
+    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, train=True), mdp.soft_termination(S, f)
 
 
 def _gae_targets(V, rews, dones):
@@ -778,12 +911,18 @@ def sample_valid_starts(B: int):
     # starts within H frames of a clip end are invalid, < 1% of a large library); fewer than B valid ones (a library of
     # a few short clips) are repeated cyclically
     lp = args.start_alloc == "lp"
-    s, h = buffer.sample_starts((4 if lp else 2) * B, Hh)
+    s, h = buffer.sample_starts((4 if (lp or (PA is not None and PA_CFG.sample and PA_CFG.start_reweight)) else 2) * B, Hh)
     f = s["f"]
     ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
     if lp:  # B starts without replacement, probability ~ target share / data share of their group (Gumbel top-k)
         gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
         key = torch.where(ok, ALLOC.start_weight(f).log() + gum, torch.full_like(gum, -1e9))
+        idx = torch.topk(key, B).indices
+        idx = torch.where(ok[idx], idx, idx[0])
+        return {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
+    if PA is not None and PA_CFG.sample and PA_CFG.start_reweight:  # B starts without replacement, probability ~ frame weight (hold frames down, pre-takeoff / pre-landing windows up)
+        gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
+        key = torch.where(ok, PA.wf[f.clamp(max=motion.num_frames - 1)].log() + gum, torch.full_like(gum, -1e9))
         idx = torch.topk(key, B).indices
         idx = torch.where(ok[idx], idx, idx[0])
         return {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
@@ -1097,13 +1236,15 @@ def policy_update():
 
 
 # ------------------------------------------------------------------------------------------------
-sim_cfg = make_sim(robot)
+sim_cfg = make_sim(robot, jacobian=args.jacobian)
 # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=args.div_k, div_tau=args.div_tau)
-env.set_act_lag(*ACT_LAG)
+env.pa = PA  #  --pa_sample (the MDP got its tables above)
+env.v19_soft_sat = V19.make_soft_sat(V19CFG, robot.joint_names, kin.q_lo, kin.q_hi)
+env.set_act_lag(*ACT_LAG)  # upstream --act_lag (0,0 = off by default)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
 PROF_T = {"collect": 0.0, "wm": 0.0, "pi": 0.0, "n": 0}
@@ -1624,6 +1765,21 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
+    if args.last_every and not final_ck and (it + 1) % args.last_every == 0:
+        ckpt_wait(drain=True)
+        ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict(), "pi_live": pi_l.state_dict(), "critic": critic.state_dict(),
+              "opt_wm": opt_wm.state_dict(), "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
+              "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
+              "pi_avg": pi_avg.state_dict() if pi_avg is not None else None,
+              "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
+        ck["ctrl"] = {"decay_at": DECAY_AT[0],
+                      "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
+        if ALLOC is not None:
+            ck["ctrl"]["alloc"] = ALLOC.state_dict()
+        last = os.path.join(args.log_dir, "last.pt")
+        torch.save(ck, last + ".tmp")
+        os.replace(last + ".tmp", last)
+        del ck
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break

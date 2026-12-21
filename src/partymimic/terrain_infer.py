@@ -17,20 +17,23 @@ feet may hover a few cm).
 Boxes are shrunk (walls pushed back) away from body geoms inside them. A clip passes the self-check when no box holds
 a body geom (ladders: the hands hold the rungs; other limbs for at most 0.3 s) and every stretch of more than 0.8 s
 with the lowest point off the floor rests on a box top. Clips that fail (also those with no inferred box and an
-unsupported stretch: hanging, climbing something not modeled) are moved out of the library, so they are not trained.
+unsupported stretch: hanging, climbing something not modeled) are left out of the library, so they are not trained.
 
-``build(motion_dir, robot)`` writes ``<motion_dir>/terrain.json`` (clip -> boxes, partymimic.terrain's layout),
-``<motion_dir>/terrain_report.json`` (every clip with an inferred support or a failed check: kinds, ok, boxes) and
-moves the failed clips to ``<motion_dir>_dropped/``. train.py --terrain runs it when terrain.json is missing.
+``build(motion_dir, robot)`` never touches the motion data: nothing is moved, written or overwritten in
+``motion_dir``. It writes ``terrain.json`` (clip -> boxes, partymimic.terrain's layout), ``terrain_report.json``
+(every clip with an inferred support or a failed check: kinds, ok, boxes) and ``terrain_summary.json``
+(``dropped_clips``: the clips to leave out) into ``<motion_dir>_terrain`` (or ``out_dir``), and the failed clips stay
+where they are - ``MotionLib.from_dir(..., exclude=dropped_clips)`` skips them. ``resolve()`` gives that directory
+and list (a legacy ``<motion_dir>/terrain.json`` of an earlier build is still read, never written). train.py
+--terrain runs the build when terrain.json is missing.
 
-    python -m partymimic.terrain_infer --robot g1mj --motion_dir <npz clips> [--workers 24] [--dry_run]
+    python -m partymimic.terrain_infer --robot g1mj --motion_dir <npz clips> [--workers 24] [--out_dir <dir>] [--dry_run]
 """
 
 import argparse
 import glob
 import json
 import os
-import shutil
 import time
 from multiprocessing import Pool
 
@@ -360,8 +363,15 @@ def one(path: str):
                   "seat_s": float(seat.sum() / HZ), "lean_s": float(lean.sum() / HZ)}
 
 
-def build(motion_dir: str, robot: str, workers: int = 24, dry_run: bool = False) -> dict:
-    """Infers and checks every clip of motion_dir; returns the summary (see the module docstring)."""
+def build(motion_dir: str, robot: str, workers: int = 24, dry_run: bool = False, out_dir: str | None = None) -> dict:
+    """Infers and checks every clip of motion_dir; returns the summary (see the module docstring).
+
+    Read-only on ``motion_dir``: nothing is moved, written or overwritten there. The derived files go to ``out_dir``
+    (default ``<motion_dir>_terrain``) and the clips that fail the check are listed in ``terrain_summary.json``
+    (``dropped_clips``), which ``MotionLib.from_dir(exclude=...)`` leaves out of the library."""
+    out_dir = out_dir or motion_dir.rstrip("/") + "_terrain"
+    if os.path.realpath(out_dir) == os.path.realpath(motion_dir):
+        raise ValueError(f"terrain_infer never writes into the motion directory {motion_dir}; pick another --out_dir")
     t0 = time.time()
     files = _files(motion_dir, robot)[0]
     with Pool(workers, initializer=_init, initargs=(robot, motion_dir)) as pool:
@@ -372,20 +382,29 @@ def build(motion_dir: str, robot: str, workers: int = 24, dry_run: bool = False)
     for n, v in res.items():
         for k in v["kinds"]:
             kinds.setdefault(k, [0, 0])[0 if v["ok"] else 1] += 1
-    summary = {"robot": robot, "clips": len(files), "terrain": len(out), "dropped": len(failed),
-               "kinds_ok_failed": kinds, "seconds": round(time.time() - t0, 1)}
+    summary = {"robot": robot, "motion_dir": motion_dir, "out_dir": out_dir, "clips": len(files), "terrain": len(out),
+               "dropped": len(failed), "dropped_clips": failed, "kinds_ok_failed": kinds,
+               "seconds": round(time.time() - t0, 1)}
     if not dry_run:
-        drop = motion_dir.rstrip("/") + "_dropped"
-        os.makedirs(drop, exist_ok=True)
-        ext = os.path.splitext(files[0])[1] if files else ".npz"
-        for n in failed:
-            shutil.move(os.path.join(motion_dir, n + ext), os.path.join(drop, n + ext))
-        json.dump(res, open(os.path.join(motion_dir, "terrain_report.json"), "w"))
-        json.dump(summary, open(os.path.join(motion_dir, "terrain_summary.json"), "w"), indent=1)
-        tmp = os.path.join(motion_dir, "terrain.json.tmp")
+        os.makedirs(out_dir, exist_ok=True)
+        json.dump(res, open(os.path.join(out_dir, "terrain_report.json"), "w"))
+        json.dump(summary, open(os.path.join(out_dir, "terrain_summary.json"), "w"), indent=1)
+        tmp = os.path.join(out_dir, "terrain.json.tmp")
         json.dump(out, open(tmp, "w"))
-        os.replace(tmp, os.path.join(motion_dir, "terrain.json"))  # last: its presence marks the library as built
+        os.replace(tmp, os.path.join(out_dir, "terrain.json"))  # last: its presence marks the library as built
     return summary
+
+
+def resolve(motion_dir: str, terrain_dir: str = "") -> tuple[str, list[str]]:
+    """(directory of terrain.json, clips its build left out of the library) for ``motion_dir``.
+
+    Default ``<motion_dir>_terrain``; a legacy ``<motion_dir>/terrain.json`` of an earlier build (which moved the
+    failed clips to ``<motion_dir>_dropped``) is still read, never written."""
+    d = terrain_dir or motion_dir.rstrip("/") + "_terrain"
+    if not os.path.exists(os.path.join(d, "terrain.json")) and os.path.exists(os.path.join(motion_dir, "terrain.json")):
+        d = motion_dir
+    s = os.path.join(d, "terrain_summary.json")
+    return d, (list(json.load(open(s)).get("dropped_clips", [])) if os.path.exists(s) else [])
 
 
 if __name__ == "__main__":
@@ -393,6 +412,7 @@ if __name__ == "__main__":
     ap.add_argument("--robot", required=True)
     ap.add_argument("--motion_dir", required=True)
     ap.add_argument("--workers", type=int, default=24)
-    ap.add_argument("--dry_run", action="store_true", help="summary only: nothing written or moved")
+    ap.add_argument("--out_dir", default=None, help="directory of the derived files (default: <motion_dir>_terrain)")
+    ap.add_argument("--dry_run", action="store_true", help="summary only: nothing written")
     a = ap.parse_args()
-    print(json.dumps(build(a.motion_dir, a.robot, a.workers, a.dry_run), indent=1))
+    print(json.dumps(build(a.motion_dir, a.robot, a.workers, a.dry_run, a.out_dir), indent=1))

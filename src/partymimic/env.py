@@ -18,9 +18,10 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
 from . import grip, terrain
-from .dr import DomainRandomizer, XiLayout
+from .dr import DomainRandomizer, XiLayout, raise_torsion_condim
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
+from .deploy_guard import g1_actuator_table, guard_step_from_vel   #  B-line (no-op when deploy_slew is None)
 from .robot import RobotSpec
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .sensing import ObsPipeline
@@ -70,14 +71,25 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
+def make_sim(robot: RobotSpec, jacobian: str | None = None) -> SimulationCfg:
+    # Torsional friction only acts on contacts with condim >= 4, so dr.raise_torsion_condim() raises the condim of the
+    # torsion geoms on the compiled model *before* it is put on the device (see its docstring: MuJoCo-Warp sizes the
+    # constraint rows for the condim at put_model time, and raising it afterwards silently ran condim-4 contacts with a
+    # condim-3 budget - NaN with the sparse Jacobian, non-reproducible dynamics with the dense one).  With the condim
+    # raised in time, both Jacobians agree with MuJoCo's CPU reference ( scripted yaw test: same yaw to 4 decimals,
+    # same nefc 112/168), so torsion runs keep the default Jacobian; `jacobian` overrides it (the zero-shot A/B uses
+    # "dense" for a dense-without-torsion control).
+    # The budget is doubled for torsion runs: a condim-4 contact takes 2*(4-1) = 6 pyramid rows instead of 4, and
+    # constraints beyond njmax are dropped (standing G1 already needs 168 of the 500 default rows).
+    torsion = getattr(getattr(robot, "dr", None), "torsion_range", None) is not None
     return SimulationCfg(
-        njmax=robot.njmax,
+        njmax=robot.njmax * 2 if torsion else robot.njmax,
         nconmax=robot.nconmax,
         mujoco=MujocoCfg(
             timestep=PHYSICS_DT,
             integrator="implicitfast",
             cone="pyramidal",
+            jacobian=jacobian or "auto",
             solver="newton",
             iterations=100,
             ls_iterations=50,
@@ -105,6 +117,9 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
+    v19_soft_sat = None  # callable target -> soft-saturated target (set by train.py --v19_soft_sat_margin); None = off
+    pa = None  #  (T1): partymimic.phase_tables.PhaseAware (train.py sets it with --pa_sample); None = the  reset sampling / reset noise bit for bit
+
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
@@ -114,7 +129,9 @@ class TrackingSim:
         exactly on the reference)."""
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
-        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
+        model = self.scene.compile()
+        raise_torsion_condim(model, robot)  # the condim of the torsion geoms has to be raised before put_model
+        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=model, device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
@@ -129,6 +146,20 @@ class TrackingSim:
         dev = self.device
         self.default_q = self.robot.data.default_joint_pos[0].clone()
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
+        # per-env command delay (physics substeps, set by DomainRandomizer.startup) and the previous control step's target
+        self.cmd_delay = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.prev_target = self.default_q.unsqueeze(0).repeat(self.N, 1).clone()
+        self.lag_lo = self.lag_hi = 0  # upstream --act_lag (lo, hi): random command delay, off by default; see set_act_lag
+        #  B-line: deployment guard replication (None = off, nothing below runs)
+        self.deploy_slew = robot.dr.deploy_slew
+        if self.deploy_slew is not None:
+            kp, kd, eff, vel = g1_actuator_table(robot.joint_names)
+            self._g_kp = torch.tensor(kp, device=dev, dtype=torch.float32)
+            self._g_kd = torch.tensor(kd, device=dev, dtype=torch.float32)
+            self._g_eff = torch.tensor(eff, device=dev, dtype=torch.float32)
+            self._g_vel = torch.tensor(vel, device=dev, dtype=torch.float32)
+            # guard.cpp:286 -- the slew seed is the MEASURED q on taking control; refreshed at every reset
+            self.prev_guard_target = self.default_q.unsqueeze(0).repeat(self.N, 1).clone()
 
         # ---- sim context xi (layout in partymimic.dr; paper setup: friction, joint offsets, com offset) ----
         self.layout = XiLayout(robot, dev)
@@ -167,8 +198,6 @@ class TrackingSim:
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.a_prev = torch.zeros(self.N, self.J, device=dev)
-        self.lag_lo = self.lag_hi = 0
-        self.prev_target = torch.zeros(self.N, self.J, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
@@ -220,7 +249,11 @@ class TrackingSim:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        pa = self.pa if (self.pa is not None and self.pa.cfg.sample) else None
+        if pa is None:
+            soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        else:  #  --pa_sample: lower temperature and a cap on one bin's share (short clips: the winner took 93.5% of the softmax mass)
+            soft = pa.cap_softmax(torch.softmax(-pa.cfg.soft_temp * self.bin_G / self.G_max, 0))
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
         else:
@@ -230,6 +263,9 @@ class TrackingSim:
             probs = (1 - self.alloc_lambda) * floor + self.alloc_lambda * self.alloc.bin_probs()
         else:
             probs = 0.5 * floor + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+        if pa is not None:  # bins made of padded hold frames carry less mass, bins with take-off / landing windows more (mean frame weight of the bin)
+            probs = probs * pa.bin_scale
+            probs = probs / probs.sum()
         if self.fail_reset > 0:
             fail = torch.zeros_like(self.bin_fail).index_add_(0, self.bin_prev, self.bin_fail)
             fail = fail / fail.sum().clamp(min=1e-6)
@@ -241,10 +277,38 @@ class TrackingSim:
         bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
         clip_end = m.clip_end[m.bin_clip[bins]]
+        if pa is not None:  # frame inside the bin ~ frame weight (hold frames down, the windows before take-off / landing up)
+            return pa.draw_frames(bins, n, clip_end), bins
         end = torch.minimum(start + 50, clip_end)  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         # a clip's last bin can hold only its last frame (start == clip_end)
         return torch.minimum(f, clip_end - 1), bins
+
+    def _noise_scale(self, frames: torch.Tensor):
+        """ --pa_sample: factor on the rotation / velocity reset noise inside the take-off / flight / landing windows. The reset always writes the REFERENCE root linear and
+        angular velocity and joint velocities (ref_state), so an airborne reset carries the reference momentum; the noise around it shrinks (reset_noise_scale) instead of
+        being forbidden. Identity when the option is off."""
+        if self.pa is None or not self.pa.cfg.sample:
+            return lambda x: x
+        s = self.pa.noise_scale[frames].unsqueeze(-1)
+        return lambda x: x * s
+
+    def _oem_start(self, q: torch.Tensor, frames: torch.Tensor):
+        """with probability dr.reset_oem_prob an episode starting in the first dr.reset_oem_frames frames of its clip starts from a
+        factory-WalkRun standing joint pose (random member of dr.reset_oem_poses + noise) while the reference is still the start pose."""
+        c = self.spec.dr
+        if c.reset_oem_prob <= 0 or not c.reset_oem_poses or not self.reset_noise:
+            return q, torch.zeros(q.shape[0], dtype=torch.bool, device=self.device)
+        if getattr(self, '_oem_poses', None) is None:  # built on the first (eager) reset: no host->device copy inside a graph capture
+            self._oem_poses = torch.tensor(c.reset_oem_poses, device=self.device, dtype=q.dtype)
+        poses = self._oem_poses
+        n = q.shape[0]
+        a, b = (torch.randint(0, len(poses), (n,), device=self.device) for _ in range(2))
+        w = torch.rand(n, 1, device=self.device)
+        pose = w * poses[a] + (1 - w) * poses[b] + torch.randn_like(q) * c.reset_oem_noise
+        early = (frames - self.motion.clip_start[self.motion.clip_id[frames]]) < c.reset_oem_frames
+        use = early & (torch.rand(n, device=self.device) < c.reset_oem_prob)
+        return torch.where(use.unsqueeze(-1), pose, q), use
 
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
         if len(env_ids) == 0:
@@ -260,16 +324,21 @@ class TrackingSim:
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        ns = self._noise_scale(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
-            R = so3_exp(u(c.reset_rot)) @ R
-            v = v + u(c.reset_lin_vel)
-            w = w + u(c.reset_ang_vel)
+            R = so3_exp(ns(u(c.reset_rot))) @ R
+            v = v + ns(u(c.reset_lin_vel))
+            w = w + ns(u(c.reset_ang_vel))
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
-                qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+                qd = qd + ns(torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel))
+        q, oem = self._oem_start(q, frames)
+        p = p - torch.stack([torch.zeros_like(p[:, 0]), torch.zeros_like(p[:, 0]), 0.06 * oem.float()], -1)  # OEM stance is lower than the reference start
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        if self.deploy_slew is not None:
+            self.prev_guard_target[env_ids] = q.clone()          # guard.cpp:286 at take-over == episode start
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -279,6 +348,7 @@ class TrackingSim:
         self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
+        self.prev_target[env_ids] = q
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
@@ -320,15 +390,18 @@ class TrackingSim:
             if self.grip is not None:
                 self.grip.seeded.zero_()
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        ns = self._noise_scale(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(N, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
-            R = so3_exp(u(c.reset_rot)) @ R
-            v = v + u(c.reset_lin_vel)
-            w = w + u(c.reset_ang_vel)
+            R = so3_exp(ns(u(c.reset_rot))) @ R
+            v = v + ns(u(c.reset_lin_vel))
+            w = w + ns(u(c.reset_ang_vel))
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
-                qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+                qd = qd + ns(torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel))
+        q, oem = self._oem_start(q, frames)
+        p = p - torch.stack([torch.zeros_like(p[:, 0]), torch.zeros_like(p[:, 0]), 0.06 * oem.float()], -1)  # OEM stance is lower than the reference start
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
         # Simulation.reset (solver warm start, controls, ...) of the masked worlds, before the writes
         sim = self.sim
@@ -353,6 +426,7 @@ class TrackingSim:
         qpos[:, idx.joint_q_adr] = torch.where(d1, q, qpos[:, idx.joint_q_adr])
         qvel[:, idx.joint_v_adr] = torch.where(d1, qd, qvel[:, idx.joint_v_adr])
         ed.joint_pos_target.copy_(torch.where(d1, q, ed.joint_pos_target))
+        self.prev_target.copy_(torch.where(d1, q, self.prev_target))
         self.f.copy_(torch.where(d, frames, self.f))
         self.ep_step.masked_fill_(d, 0)
         self.a_prev.masked_fill_(d1, 0.0)
@@ -453,7 +527,10 @@ class TrackingSim:
     def set_act_lag(self, lo: int, hi: int) -> None:
         """Command lag of lo..hi physics substeps, drawn per control step and env (training randomization only): the
         previous joint target holds for that many substeps of the step. The first step of an episode is not delayed,
-        as its a_prev (zero) does not describe the reset target."""
+        as its a_prev (zero) does not describe the reset target.
+
+        ``lo = hi = 0`` (the default) switches it off; with both this and the per-env command delay (``--cmd_delay``)
+        active, this one wins (one delay mechanism per step: the substeps either track the previous or the new target)."""
         assert 0 <= lo <= hi <= DECIMATION, (lo, hi)
         self.lag_lo, self.lag_hi = lo, hi
 
@@ -478,15 +555,34 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
-        lagged = self.randomize and self.lag_hi > 0
-        if lagged:
+        if self.v19_soft_sat is not None:  # opt-in, NOT deployable (diagnostic): action -> target soft saturation before the guard clamp
+            target = self.v19_soft_sat(target)
+        if self.spec.dr.target_clip is not None:  # deployment guard semantics: the target never leaves the hard joint limits
+            m_ = self.spec.dr.target_clip
+            target = torch.clamp(target, self.mdp.kin.q_lo + m_, self.mdp.kin.q_hi - m_)
+        if self.deploy_slew is not None:  #  B-line: POS (above) -> SLEW -> TORQUE -> POS2, exactly as the deployed guard
+            frac, tfrac = self.deploy_slew
+            g_out, _, _ = guard_step_from_vel(
+                target, self.robot.data.joint_pos, self.robot.data.joint_vel, self.prev_guard_target,
+                self._g_vel, self._g_kp, self._g_kd, self._g_eff, self.mdp.kin.q_lo, self.mdp.kin.q_hi,
+                CONTROL_DT, speed_frac=frac, pos_margin=0.005, torque_frac=tfrac, with_mask=False)
+            # CUDA-graph safe: copy into the PRE-ALLOCATED state instead of rebinding a tensor that was
+            # allocated inside the capture (that variant produced an illegal memory access at 4096 envs).
+            self.prev_guard_target.copy_(g_out)
+            target = g_out
+        # one command-delay mechanism per step: upstream's random --act_lag (off by default) or the per-env --cmd_delay
+        if self.randomize and self.lag_hi > 0:  # --act_lag: a fresh random delay per env and step, none on an episode's first step
             lag = torch.randint(self.lag_lo, self.lag_hi + 1, (self.N,), device=self.device)
             lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
+        elif self.spec.dr.cmd_delay[1] > 0:  # the env's fixed delay in physics substeps
+            lag = self.cmd_delay.unsqueeze(-1)
         else:
+            lag = None
+        if lag is None:
             self.robot.set_joint_position_target(target)
-        for k in range(DECIMATION):
-            if lagged:
-                self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
+        for _sub in range(DECIMATION):
+            if lag is not None:  # the first `lag` substeps of a control step still track the previous target (a_{t-1})
+                self.robot.set_joint_position_target(torch.where(_sub < lag, self.prev_target, target))
             self.scene.write_data_to_sim()
             if self.grip is not None:
                 self.grip.substep(PHYSICS_DT)
@@ -496,7 +592,7 @@ class TrackingSim:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
-        if lagged:
+        if lag is not None:  # the next step's delayed substeps track this target (was at the end of step_core; same value)
             self.prev_target.copy_(target)
         S1 = self.state()
         f1 = f + 1
