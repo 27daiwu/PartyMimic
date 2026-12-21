@@ -13,9 +13,10 @@
 #   HHT=... tools/data/build_library.sh rp1_full
 #                                           after bones_full: its 65,374 originals G1 -> RP1 by R2R, the mirrors mirrored
 #                                           on RP1 -> data/motions/rp1_bones_full
-# Optional training-library inputs (BONES-SEED, KungfuAthlete, MotionDecode) are fetched from their current
-# Hugging Face revisions below; record those revisions if a bit-exact library is needed. XtremeMotion is SHA256-verified.
-# The core data download (tools/download_data.sh) is pinned by commit / dataset revision.
+# Optional training-library inputs (BONES-SEED, KungfuAthlete, MotionDecode) are pinned to the Hugging Face
+# revisions below (frozen 2026-12-21). The original training runs did not record all optional-dataset revisions, so
+# these pins reproduce the download from this date, not necessarily the exact original snapshots. XtremeMotion is
+# SHA256-verified. The core data download (tools/download_data.sh) is pinned by commit / dataset revision.
 # Needs tools/download_data.sh first. BONES-SEED is gated on Hugging Face: accept its terms, then `hf auth login` or
 # set HF_TOKEN. Disk: the 23.5 GB BONES archive (delete it after the bones step), 13 GB of G1 npz; RP1: 5 GB of csv,
 # 1 GB of npz.
@@ -24,6 +25,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 PY=${PYTHON:-uv run python}
 HFD=(uvx --from huggingface_hub hf download --repo-type dataset)
+REV_BONES=2f59b2077b9da34dd4e43618e705c7cb962c9a66
+REV_KUNGFU=ff09f3795dc99bef73b21413b03fa8470917a22c
+REV_MOTIONDECODE=6380f7420c83b20b6ad50124bc6cb829a7c0b178
 T=tools/data; RAW=data/raw; M=data/motions; TS=data/testsets
 P=${P:-4}; GPUS=(${GPUS:-0})
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -44,14 +48,14 @@ lafan() {
 
 bones() {
   log "BONES-SEED (download 23.5 GB, extract the 10,000 clips of manifests/bones_seed_div10k.txt)"
-  "${HFD[@]}" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
+  "${HFD[@]}" --revision "$REV_BONES" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
   tar -xzf $RAW/bones/g1.tar.gz -C $RAW/bones -T manifests/bones_seed_div10k.txt
   $PY $T/prep_motions.py --format bones --src $RAW/bones --list manifests/bones_seed_div10k.txt --out $M/g1/bones
 }
 
 kungfu() {
   log "KungfuAthlete"
-  "${HFD[@]}" LuluCao/KungfuAthleteBot --local-dir $RAW/kungfu \
+  "${HFD[@]}" --revision "$REV_KUNGFU" LuluCao/KungfuAthleteBot --local-dir $RAW/kungfu \
     --include "kungfu_athlete_for_g1_29dof/datasets/org_smooth/*.npz" --include "Action File Title.csv"
   local K=$RAW/kungfu/kungfu_athlete_for_g1_29dof/datasets/org_smooth
   $PY $T/kungfu.py qa $K "$RAW/kungfu/Action File Title.csv" $RAW/kungfu/qa.json
@@ -83,7 +87,7 @@ g1() { lafan; bones; kungfu; xtreme; mix; }
 
 bones_full() {
   log "BONES-SEED full (download 23.5 GB, the 130,026 clips of manifests/bones_seed_full_f.txt, lean npz)"
-  [ -f $RAW/bones/g1.tar.gz ] || "${HFD[@]}" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
+  [ -f $RAW/bones/g1.tar.gz ] || "${HFD[@]}" --revision "$REV_BONES" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
   tar -xzf $RAW/bones/g1.tar.gz -C $RAW/bones -T manifests/bones_seed_full_f.txt
   $PY $T/prep_motions.py --format bones --src $RAW/bones --list manifests/bones_seed_full_f.txt --lean \
     --workers "${WORKERS:-16}" --out $M/g1_bones_full
@@ -127,7 +131,7 @@ rp1_md() {
   log "MotionDecode source CSVs of the 228 held-out clips (CMRobot/MotionDecode)"
   mapfile -t inc < <(python3 -c "import csv,sys; [print('samples/' + r['path']) for s in ('locomotion','manipulation',
     'ground','dance') for r in csv.DictReader(open(f'$MD/{s}/selection_manifest.csv'))]")
-  "${HFD[@]}" CMRobot/MotionDecode "${inc[@]}" --local-dir $RAW/motiondecode
+  "${HFD[@]}" --revision "$REV_MOTIONDECODE" CMRobot/MotionDecode "${inc[@]}" --local-dir $RAW/motiondecode
   $PY $T/rp1_data.py md_in $R/md_g1csv --shards "$P" --md $MD --md-src $RAW/motiondecode/samples
   retarget $R/md_g1csv $R/md_rp1csv 120
   $PY $T/rp1_data.py testset $R/md_rp1csv "$SIM2REAL/datasets/motiondecode_rp1" --md $MD

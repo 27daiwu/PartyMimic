@@ -85,8 +85,9 @@ tools/download_data.sh         # pretrained weights + G1 description + LAFAN1 cl
 
 `tools/download_data.sh` pins upstream commits and the LAFAN1 dataset revision, verifies weight checksums, fetches only
 public artifacts and is safe to re-run. Weights and datasets are not tracked in this repository. Optional training
-libraries built by `tools/data/build_library.sh` fetch additional third-party datasets at their current revisions;
-record or pin those revisions if bit-exact reproduction is required.
+libraries built by `tools/data/build_library.sh` fetch additional third-party datasets at the revisions pinned in that
+script (frozen on 2026-12-21). The original training runs did not record all optional dataset revisions, so these pins
+make the download reproducible from this date rather than necessarily reproducing the exact original snapshots.
 
 ### 2.3 Video2Robot (video → motion)
 

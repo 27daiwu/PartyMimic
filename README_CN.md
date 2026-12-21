@@ -83,8 +83,9 @@ tools/download_data.sh         # 预训练权重 + G1 描述 + LAFAN1 片段 + R
 ```
 
 `tools/download_data.sh` 固定上游 commit 与 LAFAN1 数据集 revision、校验权重哈希，只下载公开文件，可重复执行。
-权重与数据集不存放在本仓库中。可选的训练库由 `tools/data/build_library.sh` 构建，会从第三方数据集的当前
-revision 下载；如需逐位复现，请记录或固定这些 revision。
+权重与数据集不存放在本仓库中。可选的训练库由 `tools/data/build_library.sh` 构建，使用该脚本中固定的第三方
+数据集 revision（2026-12-21 冻结）。原始训练运行未记录所有可选数据集的 revision，因此这些固定值使从该日期起的
+下载可复现，不一定等同于原始训练时的快照。
 
 ### 2.3 Video2Robot（视频 → 动作）
 
