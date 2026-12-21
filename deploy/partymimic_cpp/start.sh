@@ -12,7 +12,7 @@
 #   --export-logs [目录]  打包日志（默认 ./export）→ partymimic_logs_<主机>_<时间>.tar.gz（+ .sha256）
 #   --autostart [on|off|status]  开机自启动（用户级 systemd 服务名 partymimic，无需 sudo）：on（默认）= 安装并启用（可同时写入本次给的 --iface/--no-audio/--no-tts/--entry-fsm 等启动选项），
 #                     off = 停止并移除，status = 查看。启用后开机即在后台监听（同样只监听，遥控器按键后才动）；--stop / --restart / --estop 对自启动服务同样有效
-#   --uninstall       停止服务、移除开机自启动，并删除本部署目录（只清理本程序；不影响原厂服务）
+#   --uninstall       停止服务、移除指向本目录的开机自启动，并删除本部署目录（含 logs；只清理本程序；不影响原厂服务）
 # 其它选项（测试/调试）: --list 键位与测试模式表  --mode M (check|hold|exit|clip2|clip4|dance)  --iface IFACE  --entry-fsm N  --foreground
 #   --no-tts 不播语音  --no-audio 不放音乐/不亮灯  --no-standby 不预热  --keytest 只记录按键  --dry-run  --sim (开发机回环机器人)  --torque-ff/--no-torque-ff
 #   专家: --run-s S  --ref running|paused  --authority A  --ramp-s S  --end-hold-s S
@@ -133,9 +133,11 @@ do_uninstall() {   # 只删除当前这个解压后的部署包及其用户级�
   if [ -e "$D/.git" ]; then echo "拒绝卸载：$D 是开发仓库，不是解压后的部署包"; return 1; fi
   if [ -d "$D/dev" ] || [ -d "$D/analysis" ]; then echo "拒绝卸载：$D 是开发模板（含 dev/ 或 analysis/），不是解压后的部署包"; return 1; fi
   case "$D" in /|"$HOME"|/home|/opt|/usr|/usr/local|/tmp) echo "拒绝卸载：目标目录不安全：$D"; return 1;; esac
-  if unit_installed; then   # 同名 unit 若指向别的目录，删除它会误伤另一份安装
+  if unit_installed; then   # 同名 unit 若指向别的目录（或无法确认归属），删除它会误伤另一份安装
     UD="$(sed -n 's/^WorkingDirectory=//p' "$UDIR/$UNIT.service")"
-    if [ -n "$UD" ] && [ "$(readlink -f "$UD")" != "$D" ]; then echo "拒绝卸载：自启动服务 $UNIT 指向 $UD，不是本部署目录 $D"; return 1; fi
+    if [ -z "$UD" ] || [ "$(readlink -f "$UD")" != "$D" ]; then
+      echo "拒绝卸载：自启动服务 $UNIT 指向 ${UD:-<无法确认>}，不是本部署目录 $D"; return 1
+    fi
   fi
   echo "卸载：停止服务、移除开机自启动，并删除 $D"
   do_stop || { echo "卸载中止：服务未能安全停止/清理，未删除任何文件"; return 1; }
@@ -150,6 +152,7 @@ do_uninstall() {   # 只删除当前这个解压后的部署包及其用户级�
   cd /
   rm -rf -- "$D" || { echo "删除 $D 失败"; return 1; }
   echo "已卸载：服务与启动项已移除，$D 已删除。原厂服务未改动。"
+  echo "如果当前 shell 位于该目录，请执行 cd ~ 或重新打开终端。"
 }
 
 do_export() {
