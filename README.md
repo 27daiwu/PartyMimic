@@ -1,110 +1,263 @@
+<div align="right">
+
+**English** | [中文](README_CN.md)
+
+</div>
+
 # PartyMimic
 
-<p align="center">
-  <a href="https://roboparty.github.io/PartyMimic/"><img src="docs/static/cover.gif" width="100%" alt="PartyMimic: a general, fast-to-train humanoid low-level controller, built for agents"></a>
-</p>
-<p align="center">
-  <a href="https://roboparty.github.io/PartyMimic/"><img src="https://img.shields.io/badge/Project_Page-roboparty.github.io%2FPartyMimic-1f5fbf?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Project page"></a>
-</p>
+**Video → Sim → Real: turn a dance video into a humanoid policy and a deployable C++ package.**
 
-**General humanoid motion tracking in minutes on one GPU.** One whole-body tracking policy for a 41 h motion library,
-trained in about 30 min on a single RTX 4090, that tracks motions it has never seen, on Unitree G1 and RoboParty RP1.
-Results, videos, ablations and the recipe: [project page](https://roboparty.github.io/PartyMimic/).
+This repository is an engineering extension of [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic).
+The upstream project provides the motion-tracking algorithm and the training recipe; this repository completes the
+path from a monocular video to hardware: Video2Robot ingestion, one-command training and model selection,
+closed-loop simulation validation, C++ real-robot deployment, multi-dance packaging and audio synchronisation.
 
-![Mean held-out error against training compute](docs/static/hero.png)
-
-## Train
-
-Linux x86_64, an NVIDIA GPU with a CUDA 12.8 driver, and [uv](https://docs.astral.sh/uv/).
-
-```bash
-git clone git@github.com:Roboparty/PartyMimic.git partymimic && cd partymimic
-uv sync                    # mjlab, MuJoCo Warp, torch 2.9.0 (CUDA 12.8)
-tools/download_data.sh     # G1 and RP1 models, 40 LAFAN1 G1 clips
+```
+MP4 ── Video2Robot ──▶ NPZ (50 Hz) ── training ──▶ Sim2Sim ──▶ C++ package ──▶ real robot
 ```
 
-### PartyMimic: motion tracking (G1, RP1)
+## Demo
 
-```bash
-tools/data/build_library.sh g1        # 10,745 G1 clips -> data/motions/g1_mix (BONES-SEED is gated: hf auth login)
-HHT=<human-humanoid-tools checkout> tools/data/build_library.sh rp1    # the same clips on RP1 -> data/motions/rp1_mix
+Upstream demos (not verification results of this repository): [G1 dance](docs/static/videos/g1_dance.mp4) ·
+[G1 locomotion](docs/static/videos/g1_locomotion.mp4) · [G1 sit-stand, real robot](docs/static/videos/real_g1_sit_stand.mp4) ·
+[RP1 backflip, real robot](docs/static/videos/real_rp1_backflip.mp4). Upstream project page: [roboparty.github.io/PartyMimic](https://roboparty.github.io/PartyMimic/).
 
-bash scripts/train.sh logs/g1  --robot g1mj --motion_dir data/motions/g1_mix     # 12k iterations, ~30 min
-bash scripts/train.sh logs/rp1 --robot rp1  --motion_dir data/motions/rp1_mix
+## 1. Introduction
 
-mkdir -p deploy && uv run python tools/export_deploy_onnx.py logs/g1/last.pt deploy/g1.onnx   # + deploy/g1.yaml
-SIM2REAL=<sim2real checkout, tools/sim2real.patch applied> bash scripts/eval.sh logs/g1/last.pt eval/g1 g1
-```
+### 1.1 What this repository adds to upstream
 
-Common options: `--ref_enc xattn` (cross-attention reference encoder; on 24 GB add `--pi_batch 1024`),
-`--interface sparse5` (pelvis, torso, wrist and ankle poses instead of joint angles), `--terrain` (static boxes,
-seats, stairs and walls inferred per clip and checked on the first run), `--pipeline` (two GPUs),
-`--init <run>/last.pt` (fine-tune). `uv run python -m partymimic.train -h` lists all.
+| Capability | Upstream | This repository |
+|---|---|---|
+| Tracking algorithm and training recipe | Original (mjlab + MuJoCo Warp) | Used as-is, algorithm unchanged |
+| Video2Robot ingestion | — | Native 50 Hz NPZ input, kinematic QA ([video2robot](https://github.com/27daiwu/video2robot)) |
+| One-command training and selection | Training entry point by hand | `./partymimic.sh run`: import → train → select → export → Sim2Sim → package |
+| Sim2Sim validation | External `sim2real` checkout | Built-in closed-loop Sim2Sim (deployment control chain) |
+| C++ deployment template | — | Fixed `deploy/partymimic_cpp` template, `config.yaml`, remote chords, guardian, exit policy |
+| Multi-dance packaging | — | Model library, `pack` (up to 16 dances, add a dance without recompiling) |
+| Motion refinement and diagnostics | — | Optional reference post-processing, independent `pm validate` report |
+| Audio synchronisation | — | Timeline-aware audio (clip, time stretch, padding) with music-free operation |
 
-<details><summary>Project-page recipe (the results tables and <code>checkpoints/g1_mlp.pt</code>, <code>rp1_mlp.pt</code>)</summary>
+### 1.2 Pipeline
 
-```bash
-uv run python tools/motion_prior.py data/motions/g1_mix data/motions/g1_mix_prior.npz --robot g1mj
-R=(--obs_err kp --act_lag 0,0 --wrist_frame world --wrist_std 0 --wrist_ori_kernel 0
-   --dr_solref "" --dr_armature "" --dr_damping "" --dr_torsion ""
-   --reset_alloc lp --start_alloc lp --alloc_lambda 0.15 --alloc_last 1 --cover_win 100000000
-   --motion_prior data/motions/g1_mix_prior.npz)
-bash scripts/train.sh logs/g1_page --robot g1mj --motion_dir data/motions/g1_mix --seed 0 "${R[@]}"
-# RP1: --robot rp1 --motion_dir data/motions/rp1_mix, the same prior file; sparse5: --interface sparse5, no --obs_err kp
-```
-
-</details>
-
-### With load, contact and terrain: RP1 with DH116S hands
-
-`--robot rp1h` is RP1 with DH116S hands (rigid in training) under the sparse keypoint command. Training adds what a
-planner's commands meet in the world, seen by the world model and the critic but not by the policy: the clip's
-terrain, a hidden payload of up to 2 kg per wrist, a virtual object squeezed between the hands and held by friction
-alone (`--grip`: a hold flag in the observation, slip / drop / over-squeeze rewards, a load estimator from
-proprioception), and the feet's torsional friction (`--dr_torsion`, on by default for RP1).
-
-```bash
-# RP1 clips in a directory of their own (its terrain is inferred for rp1h): the full BONES-SEED on RP1
-tools/data/build_library.sh bones_full && HHT=<human-humanoid-tools checkout> tools/data/build_library.sh rp1_full
-mkdir -p data/motions/rp1h_lib && find $PWD/data/motions/rp1_bones_full -name '*.npz' -exec ln -s -t data/motions/rp1h_lib {} +
-
-B=(--robot rp1h --motion_dir data/motions/rp1h_lib --interface sparse5 --kp_skip --kp_aux 1 --terrain
-   --std_scale 1.0 --act_lag 0,2 --dr_kp 0.8,1.2 --dr_kd 0.8,1.2 --ckpt_every 10000)
-FT=(--kp_steps 0 --lr 1e-4 --pi_lr_mult 1 --lr_decay_ret 0 --lr_decay_by 0)
-# 1. without the object: 200k iterations from scratch (10.8 h on one RTX 4090)
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  bash scripts/train.sh logs/h_base "${B[@]}" --dr_torsion "" --iterations 200000
-# 2. the held object: three 30k-iteration fine-tunes, each from the last (3 x 3.3 h)
-I=logs/h_base/last.pt
-for n in 1 2 3; do
-  bash scripts/train.sh logs/h_grip$n "${B[@]}" "${FT[@]}" --grip --dr_torsion "" --iterations 30000 --init $I
-  I=logs/h_grip$n/last.pt
-done
-# 3. foot torsional friction: 15k iterations (1.6 h)
-bash scripts/train.sh logs/h_final "${B[@]}" "${FT[@]}" --grip --iterations 15000 --init $I
-uv run python tools/export_deploy_onnx.py logs/h_final/last.pt deploy/rp1_dh116s.onnx   # + .yaml
-```
-
-`--init` widens a checkpoint for `--grip` or a new `--dr_*` term, one of the two at a time, hence the order.
-
-The shipped checkpoint:
-
-| File | Contents |
+| Stage | What happens |
 |---|---|
-| [`checkpoints/rp1_dh116s.onnx`](checkpoints/rp1_dh116s.onnx) + [`.yaml`](checkpoints/rp1_dh116s.yaml) | deploy policy (28 body joints, 50 Hz) |
-| [`checkpoints/rp1_dh116s.pt`](checkpoints/rp1_dh116s.pt) | policy, world model, critic (for `--init`) |
-| [`assets/rp1_dh116s/`](assets/rp1_dh116s) | URDF with meshes, training MJCF (hands rigid, primitive collision shapes) |
+| Video → motion | Monocular MP4 → native 50 Hz NPZ (external Video2Robot repository) |
+| Import + QA | Kinematic quality gate; the source file is never modified |
+| Training | Whole-body tracking policy, default recipe `robust_d_v1`, 40,000 iterations, warm start from a pretrained G1 checkpoint |
+| Selection | Hard re-evaluation on an independent seed set, balance-first selection |
+| Sim2Sim | Closed-loop deployment chain (C++-equivalent guards, 200 Hz PD, MuJoCo) |
+| Packaging | Fixed C++ template + `config.yaml` + model files + optional music → zip |
+| Real robot | Compile once on board, arm with the remote controller |
 
-ONNX inputs, history H = 10: `proprio` [H·90] (joint pos − default, joint vel, root angular velocity, projected
-gravity, previous action), `root_quat_hist` [H·8] (robot and reference root quaternions), `ref_kp` [11·6·7] (world
-position + wxyz quaternion of pelvis, torso, wrists and ankles at the current and 10 future frames), `hold` [H]
-(1: squeeze-hold the object between the hands). Outputs: `action` [28] and `load_est` [3] (friction / 50 N,
-squeeze / 50 N, slip speed in m/s). The policy does not drive the fingers; close them with their own controller
-while `hold` is 1. Step 3 brings the stance-foot yaw rate at gait start from 1.07 to 0.26 rad/s (simulated at
-torsion 0.01) with crate lifts unchanged.
+Nothing before the last row connects to a robot. **Offline admission is not a real-robot result.**
 
-## License
+### 1.3 Hardware and tested environment
 
-Code: MIT ([LICENSE](LICENSE)); derived from BlinkMimic, supermimic_vibed and InstantTrack (MIT). The checkpoints and
-motion libraries follow the licenses of their datasets. Sources, attribution and terms:
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **The end-to-end pipeline (Video → Sim → Real) has been exercised on Unitree G1 (29 DoF). This is not a claim that every shipped policy passed real-robot validation.**
+- Training / Sim2Sim / evaluation: Unitree G1 and upstream's RP1 support.
+- **Measured on: NVIDIA RTX 4090 (24 GB), x86_64 Linux, Intel Core i9-14900KF.** No compatibility
+  promise is made for other GPUs or robot models. A different GPU, motion length or recipe changes the numbers.
+- Other robots supported by upstream are upstream results and are not this repository's verification.
+
+## 2. Installation
+
+### 2.1 Requirements
+
+- Linux x86_64 for training / Sim2Sim / packaging
+- NVIDIA GPU, CUDA 12.8 driver (installs torch 2.9.0 + warp-lang 1.16.0 by default)
+- [uv](https://docs.astral.sh/uv/) (manages Python 3.10–3.13)
+- Only training needs a GPU; Sim2Sim, packaging and C++ compilation run on CPU.
+- On-board computer (deployment): aarch64, g++ ≥ 7, cmake ≥ 3.16, Eigen3, Unitree SDK2 + CycloneDDS in `/usr/local`,
+  ONNX Runtime (system or bundled aarch64 build); no root, no network at runtime.
+
+### 2.2 Clone and install
+
+A shallow clone is recommended (the full history is not needed to use the project):
+
+```bash
+git clone --depth 1 https://github.com/27daiwu/PartyMimic.git partymimic
+cd partymimic
+uv sync                        # mjlab, MuJoCo Warp, torch (CUDA 12.8), onnxruntime ...
+tools/download_data.sh         # pretrained weights + G1 description + LAFAN1 clips + RP1 meshes (one time, needs network)
+./pm doctor                    # self-check: venv, Sim2Sim stack, C++ template, GPU, data root
+```
+
+`tools/download_data.sh` pins upstream commits and the LAFAN1 dataset revision, verifies weight checksums, fetches only
+public artifacts and is safe to re-run. Weights and datasets are not tracked in this repository. Optional training
+libraries built by `tools/data/build_library.sh` fetch additional third-party datasets at their current revisions;
+record or pin those revisions if bit-exact reproduction is required.
+
+### 2.3 Video2Robot (video → motion)
+
+Installation and configuration are documented in [27daiwu/video2robot](https://github.com/27daiwu/video2robot).
+PartyMimic consumes its output directory:
+
+```
+<data root>/<dance>/partymimic/<dance>/<dance>.npz                    original clip, 50 Hz
+<data root>/<dance>/partymimic/<dance>_padded/<dance>_padded.npz    1 s hold + clip + 1 s hold
+<data root>/<dance>/partymimic/<dance>_crop/<dance>_crop.npz        optional cropped variant
+```
+
+### 2.4 Data locations
+
+| Variable | Default | Content |
+|---|---|---|
+| `PM_DATASETS` | `~/motion_datasets/video` | `<dance>/partymimic/...`, one directory per dance |
+| `PM_AUDIO_DIR` | `~/motion_datasets/audio` | `<dance>.pcm` or `.wav`, 16 kHz mono 16-bit (optional) |
+| `PM_RESULTS` | `results/` | runs, reports, packages |
+| `PM_LIBRARY` | `library/` | admitted models (independent of `results/`) |
+
+Input may be a dance name, a Video2Robot project directory, a `partymimic/` directory, or a single `.npz`.
+The pipeline never resamples or re-pads: input must be a native 50 Hz NPZ.
+
+## 3. Usage
+
+### 3.1 Video to motion
+
+Run inside the Video2Robot checkout:
+
+```bash
+./video2robot.sh mydance.mp4      # -> <data root>/mydance/partymimic/mydance/mydance.npz (50 Hz)
+```
+
+### 3.2 One command: train, validate, package
+
+```bash
+./partymimic.sh run mydance
+```
+
+Stages: `import → train → select → export → sim2sim → package → report`, in a background tmux session. Running the
+command again resumes from `last.pt` and skips finished stages. When Sim2Sim admission passes, the final model is
+registered in the library automatically.
+
+Artifacts:
+
+| What | Path |
+|---|---|
+| Run directory (git-ignored) | `results/mydance/` |
+| Deploy package | `results/mydance/runs/<run>/deploy/*.zip` |
+| Reports | `results/mydance/runs/<run>/reports/` |
+| Admission record | `results/mydance/runs/<run>/pm/admission.json` |
+
+### 3.3 Automatic anomaly handling
+
+Training is supervised by `./pm`:
+
+- the adaptive short-run gate stops obviously failing runs before a long training session;
+- numeric anomalies (NaN / collapse / no progress) are detected from the training log and handled by the supervisor
+  (restart from the last checkpoint, keep backups);
+- periodic evaluation runs alongside training and model selection uses hard re-evaluation on an independent seed set;
+- a failed Sim2Sim or evaluation gate prevents packaging.
+
+### 3.4 Selection, simulation validation and packaging
+
+```bash
+./pm eval mydance --select          # hard re-evaluation + balance-first selection
+./pm export mydance                 # ONNX + parity check + deploy assets
+./pm sim2sim mydance                # closed-loop Sim2Sim + admission record
+./partymimic.sh pack mydance        # build the C++ package (admission required)
+./pm validate mydance               # independent report (does not change admission)
+```
+
+`pack` also accepts multiple dances:
+
+```bash
+./partymimic.sh pack --dances mydance,mydance2
+```
+
+The package is built from the fixed `deploy/partymimic_cpp` template. A dance that is not admitted is refused
+(`--allow-unadmitted` produces an explicitly marked UNADMITTED package for inspection only). `pack` also accepts
+`--root-name <dir>` to choose the single top-level directory inside the zip; packages built without it use
+`partymimic_cpp/`, while the example package uses `partymimic_example/`.
+
+### 3.5 Deploy on the robot
+
+```bash
+# On the PC: check, then copy (use your own IP / user)
+./partymimic.sh pack-info dist/<package>.zip
+scp dist/<package>.zip dist/<package>.zip.sha256 unitree@<robot-ip>:~/
+
+# On the robot: verify -> unpack -> build -> start
+ssh unitree@<robot-ip>
+sha256sum -c <package>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new \
+  && unzip -q <package>.zip -d ~/pm_new && cd ~/pm_new/<package-root>
+./build.sh --jobs 4      # build + check + offline self-test
+./start.sh               # start the service: listens to the remote only, the robot does not move
+```
+
+The zip contains one top-level directory; enter it (`partymimic_cpp/` by default, `partymimic_example/` for the
+example). `./build.sh` and `./start.sh` are the only two scripts in the package; every other operation is a `start.sh` flag.
+
+### 3.6 Remote controller
+
+First stand the robot up in the factory WalkRun with the stock remote.
+
+| Keys | Effect |
+|---|---|
+| `F1+F3` | Enter dance selection and run the real-time admission check (read-only) |
+| That dance's own chord | Load the dance and play (the chord is the go key) |
+| Double-tap `START` | Interrupt at any stage and hand back to WalkRun immediately |
+| `L2+B` (≥ 0.1 s) | Emergency damping (PASSIVE) while running |
+
+The original safety protections are kept unchanged: no additional authorisation or confirmation flow was added.
+
+## 4. Example package
+
+The short example is distributed as a **GitHub Release asset**, not in the source repository:
+
+- `partymimic_example.zip` — one package with two short dances: `kun` (`L1+A`) and `shuo_ai_ni` (`L1+B`). It unpacks
+  to `partymimic_example/`; press `F1+F3` first, then the dance chord. Both dances share one C++ framework, one
+  `config.yaml`, one `build.sh` and one `start.sh`.
+
+The package uses the current C++ deployment template (one-command build, start, remote-controller dance selection and
+fault recovery). It ships **without music**; add your own local audio file and set its timeline in `config.yaml` if
+you want sound. Both dances are marked **EXPERIMENTAL**, and neither short clip has been run on a robot.
+
+> Release link: https://github.com/27daiwu/PartyMimic/releases
+>
+> The repository does not contain the third-party training datasets, full dances, original source videos, original
+> music or SMPL-X data; it ships only the small self-owned motion set and synthetic test fixtures described in
+> `THIRD_PARTY_NOTICES.md`.
+
+**Verification status of the examples**
+
+| Example | Simulation | Real robot |
+|---|---|---|
+| `kun` | Sim2Sim PASS for this short clip | the short clip has not been run on a robot; the earlier full-length policy run ended with an exit, **not a stable verified policy** |
+| `shuo_ai_ni` | Sim2Sim PASS for this short clip | the short clip has not been run on a robot; an earlier full-length run of the same policy completed |
+
+Both short clips are in the single package `partymimic_example.zip`; their status is stated in its release notes. A
+policy that has not passed real-robot verification is not described as stable or ready for use. Short duration does not
+automatically grant redistribution rights; material with unclear ownership or licensing is not published. No extra
+authorisation flow is added to the existing safety protections.
+
+## 5. FAQ and known limitations
+
+- **Only RTX 4090 + Unitree G1 were actually measured.** Other GPUs and robot models are not covered by any
+  compatibility promise.
+- **Offline admission is not a real-robot guarantee.** Sim2Sim, ONNX parity and the evaluator can pass while a
+  real run still fails. Keep a safe distance and follow the first-run procedure.
+- **Motion quality depends on the source video and retargeting.** Global translation is not fully observable by the
+  policy; large root motion or fast spins can be hard.
+- **No music in the example package.** Audio is optional; add a 16 kHz mono 16-bit `.pcm` / `.wav` file.
+- **First run on hardware**: stand the robot up in WalkRun first, keep a safety tether and the e-stop within reach;
+  use `./start.sh --mode check`, then `hold`, `exit`, `clip2`, `clip4`, then the full dance.
+
+## 6. Acknowledgements
+
+Thanks to upstream [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) and its contributors, and to the
+projects it builds on:
+
+- [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) (Fuyi Chen, MIT), [supermimic_vibed](https://github.com/zita-ch/supermimic_vibed),
+  [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack) — code lineage; notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- [mjlab](https://github.com/mujocolab/mjlab), MuJoCo, MuJoCo Warp, NVIDIA Warp, PyTorch, ONNX Runtime, Eigen, CycloneDDS, Unitree SDK2.
+- [video2robot](https://github.com/27daiwu/video2robot), built on PromptHMR and GMR.
+- Motion data sources and licences: see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+## 7. License
+
+Code is MIT — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Pretrained checkpoints and built motion libraries are derived from third-party datasets (LAFAN1 is CC BY-NC-ND 4.0, etc.)
+and are not covered by this repository's MIT licence. Videos under `docs/static` follow the terms of their source data.
+Review each dataset's terms before commercial use.
