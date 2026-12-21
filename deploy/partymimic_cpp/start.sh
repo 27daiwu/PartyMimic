@@ -12,6 +12,7 @@
 #   --export-logs [目录]  打包日志（默认 ./export）→ partymimic_logs_<主机>_<时间>.tar.gz（+ .sha256）
 #   --autostart [on|off|status]  开机自启动（用户级 systemd 服务名 partymimic，无需 sudo）：on（默认）= 安装并启用（可同时写入本次给的 --iface/--no-audio/--no-tts/--entry-fsm 等启动选项），
 #                     off = 停止并移除，status = 查看。启用后开机即在后台监听（同样只监听，遥控器按键后才动）；--stop / --restart / --estop 对自启动服务同样有效
+#   --uninstall       停止服务、移除开机自启动，并删除本部署目录（只清理本程序；不影响原厂服务）
 # 其它选项（测试/调试）: --list 键位与测试模式表  --mode M (check|hold|exit|clip2|clip4|dance)  --iface IFACE  --entry-fsm N  --foreground
 #   --no-tts 不播语音  --no-audio 不放音乐/不亮灯  --no-standby 不预热  --keytest 只记录按键  --dry-run  --sim (开发机回环机器人)  --torque-ff/--no-torque-ff
 #   专家: --run-s S  --ref running|paused  --authority A  --ramp-s S  --end-hold-s S
@@ -26,8 +27,9 @@ ACTION=start; OUT="export"; AS_CMD=on; PASS=()
 UNIT="${PM_AUTOSTART_UNIT:-partymimic}"; UDIR="$HOME/.config/systemd/user"
 ORIG=("$@")
 while [ $# -gt 0 ]; do case "$1" in
-  --help|-h) sed -n 2,19p "$0"; exit 0;;
+  --help|-h) sed -n 2,19p "$HERE/start.sh"; exit 0;;
   --status) ACTION=status;; --stop) ACTION=stop;; --restart) ACTION=restart;; --estop) ACTION=estop;; --clear-estop) ACTION=clear;;
+  --uninstall) ACTION=uninstall;;
   --autostart) ACTION=autostart; if [ $# -gt 1 ] && [ "${2#--}" = "$2" ]; then AS_CMD="$2"; shift; fi;;
   --export-logs) ACTION=export; if [ $# -gt 1 ] && [ "${2#--}" = "$2" ]; then OUT="$2"; shift; fi;;
   --mode) MODE="$2"; shift;; --list) LIST=1;; --dry-run) DRY=1;; --keytest) KT=1;;
@@ -125,6 +127,31 @@ do_stop() {   # 停服务（舞蹈中 = 立即交还 WalkRun，由 FSM 确认）
   return $rc
 }
 
+do_uninstall() {   # 只删除当前这个解压后的部署包及其用户级自启动服务；不碰原厂服务，也不碰开发仓库
+  local D UD; D="$(cd "$HERE" && pwd -P)"
+  [ -f "$D/CMakeLists.txt" ] && [ -f "$D/config.yaml" ] && [ -f "$D/src/service.cpp" ] && [ -d "$D/include/pm" ] || { echo "拒绝卸载：$D 不是 PartyMimic 部署目录（缺少模板文件）"; return 1; }
+  if [ -e "$D/.git" ]; then echo "拒绝卸载：$D 是开发仓库，不是解压后的部署包"; return 1; fi
+  if [ -d "$D/dev" ] || [ -d "$D/analysis" ]; then echo "拒绝卸载：$D 是开发模板（含 dev/ 或 analysis/），不是解压后的部署包"; return 1; fi
+  case "$D" in /|"$HOME"|/home|/opt|/usr|/usr/local|/tmp) echo "拒绝卸载：目标目录不安全：$D"; return 1;; esac
+  if unit_installed; then   # 同名 unit 若指向别的目录，删除它会误伤另一份安装
+    UD="$(sed -n 's/^WorkingDirectory=//p' "$UDIR/$UNIT.service")"
+    if [ -n "$UD" ] && [ "$(readlink -f "$UD")" != "$D" ]; then echo "拒绝卸载：自启动服务 $UNIT 指向 $UD，不是本部署目录 $D"; return 1; fi
+  fi
+  echo "卸载：停止服务、移除开机自启动，并删除 $D"
+  do_stop || { echo "卸载中止：服务未能安全停止/清理，未删除任何文件"; return 1; }
+  AS_CMD=off
+  if command -v systemctl >/dev/null 2>&1; then
+    do_autostart || { echo "卸载中止：未能移除开机自启动服务，未删除任何文件"; return 1; }
+  else
+    rm -f "$UDIR/$UNIT.service"
+    if [ -f "$HOME/.config/partymimic/linger_set_by_partymimic" ]; then loginctl disable-linger "$USER" 2>/dev/null && rm -f "$HOME/.config/partymimic/linger_set_by_partymimic"; fi
+  fi
+  rmdir "$HOME/.config/partymimic" 2>/dev/null || true
+  cd /
+  rm -rf -- "$D" || { echo "删除 $D 失败"; return 1; }
+  echo "已卸载：服务与启动项已移除，$D 已删除。原厂服务未改动。"
+}
+
 do_export() {
   [ -d "$LOGS" ] || { echo "没有 $LOGS 目录：无可导出内容"; exit 1; }
   mkdir -p "$OUT"; local TS NAME ST D r n; TS="$(date +%Y%m%d_%H%M%S)"; NAME="partymimic_logs_$(hostname)_$TS"; ST="$(mktemp -d)"; D="$ST/$NAME"; mkdir -p "$D/logs"
@@ -151,6 +178,7 @@ case "$ACTION" in
   estop) echo "estop $(date +%s)" > "$ESTOP"; echo "急停锁存已置位"; do_stop; exit $?;;
   export) do_export; exit 0;;
   autostart) do_autostart; exit $?;;
+  uninstall) do_uninstall; exit $?;;
   restart) do_stop || true; sleep 1
            if unit_installed && [ "$SIM" -eq 0 ] && [ $# -eq 0 ] && [ ${#ORIG[@]} -eq 1 ]; then   # 已安装自启动：重启 = 重启该服务（同一份启动选项）
              systemctl --user restart "$UNIT" && echo "已重启自启动服务 $UNIT（日志 ./logs/service.log）"; exit $?; fi;;

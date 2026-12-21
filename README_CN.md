@@ -183,6 +183,7 @@ sha256sum -c <package>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new \
 
 zip 内只有一个顶层目录；进入该目录（默认 `partymimic_cpp/`，示例包为 `partymimic_example/`）。
 包内只有 `build.sh` 和 `start.sh` 两个脚本，其余操作都是 `start.sh` 的参数。
+`./start.sh --uninstall` 会停止服务、移除用户级开机自启动服务并删除当前部署目录；不修改原厂服务。
 
 ### 3.6 遥控器
 

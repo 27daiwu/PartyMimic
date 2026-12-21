@@ -189,6 +189,8 @@ sha256sum -c <package>.zip.sha256 && rm -rf ~/pm_new && mkdir ~/pm_new \
 
 The zip contains one top-level directory; enter it (`partymimic_cpp/` by default, `partymimic_example/` for the
 example). `./build.sh` and `./start.sh` are the only two scripts in the package; every other operation is a `start.sh` flag.
+`./start.sh --uninstall` stops the service, removes the user-level autostart unit and deletes this deployment
+directory; it does not touch the stock services.
 
 ### 3.6 Remote controller
 

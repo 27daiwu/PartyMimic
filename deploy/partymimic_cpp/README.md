@@ -59,7 +59,8 @@ unzip <package>.zip && cd <package-root>      # 解压到全新目录（旧版�
 | **双击 START** | 任何阶段中断；接管前什么都不发，接管后立即请求 WalkRun 并确认（行为不变） | “急停” |
 | **L2+B**（≥0.1 s） | 仅运行期：紧急 PASSIVE / 阻尼（独立通道，行为不变） | “阻尼模式” |
 | 故障 / 失稳 / 正常结束 / 恢复失败 / 版本不一致 / 残留进程 | 自动请求 WalkRun，FSM 确认后报告，服务经 SETTLE 自动回 IDLE（可重复执行） | **不说话**：结果、原因、恢复状态见 `service.log`、`run_report.json`、`field_summary.txt` |
-| `./start.sh --status / --stop / --restart / --estop / --clear-estop / --export-logs / --autostart [on\|off\|status]` | 状态 / 停服务（运行中立即交还 WalkRun，并清理残留旧进程）/ 重启 / 置位急停闩锁并停服务 / 清除闩锁 / 打包日志 / 开机自启动（用户级 systemd 服务 `partymimic`，`off` 移除） | |
+| `./start.sh --status / --stop / --restart / --estop / --clear-estop / --export-logs / --autostart [on\|off\|status]` | 状态 / 停服务（运行中立即交还 WalkRun，并清理残留旧进程）/ 重启 / 置位急停闩锁并停服务 / 清除闩锁 / 打包日志 / 开机自启动（仅启动待机服务，不自动接管或播放；用户级 systemd 服务 `partymimic`） | |
+| `./start.sh --uninstall` | 停止服务、移除本程序的用户级开机自启动服务，并删除当前部署目录；不修改原厂服务 | |
 
 模式互相独立（任何顺序）：`check` 只读检查永不武装；`hold`/`exit` 冻结舞蹈第 0 帧；`clip2/clip4` 播前 2/4 s；`dance` 整段（前面补 1 s 冻结首帧，后面补 0.5 s 末帧保持，均不计入 `run_s`）。多个服务/残留进程：`./start.sh` 自动谨慎清理本框架的旧进程（控制锁被占用时绝不动，清不掉则拒绝启动）。
 
