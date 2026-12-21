@@ -1316,7 +1316,10 @@ def cmd_doctor(a):
             print("  " + line)
         if probe.get("_stderr_tail"):
             print("  probe stderr tail:\n" + str(probe["_stderr_tail"]).rstrip())
-    chk("pip onnxruntime lib (dev C++ selfcheck)", bool(list(core.REPO.glob(".venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.*"))))
+    from . import ortlib
+    ort = ortlib.probe(sys.executable, ortlib.header_api_version(core.CPP))
+    chk("pip onnxruntime lib (dev C++ selfcheck)", bool(ort.get("ok")),
+        f"{ort.get('version')} C API {ort.get('api_required')} ok: {ort.get('library')}" if ort.get("ok") else str(ort.get("error") or ""))
     chk("g++/cmake", bool(subprocess.run("which g++ cmake", shell=True, capture_output=True).stdout))
     print("configs:", json.dumps(core.list_cfgs(), ensure_ascii=False))
     print("dances in dataset:", ", ".join(sorted(p.name for p in DATASETS.iterdir() if (p / 'robot_motion.pkl').exists())) if DATASETS.exists() else "-")

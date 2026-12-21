@@ -10,7 +10,7 @@ no per-package generated header, no PACKAGE_ID / PACKAGE.SHA256 (integrity = the
 
 Safety gate: unless Sim2Sim (ONNX parity, evaluation eligibility) passed the model cannot be registered/packaged; `--allow-unadmitted` builds a clearly marked UNADMITTED package for offline
 inspection. FORMAL vs EXPERIMENTAL grading is kept: the grade of a package is the worst grade of its dances.
-Verification on the dev PC (x86): the template is built ONCE (cached by source hash) with the pip onnxruntime; for every package `partymimic check` + `partymimic selfcheck` run on the staged
+Verification on the dev PC (x86): the template is built ONCE (cached by source hash + ONNX Runtime state) with the pip onnxruntime; for every package `partymimic check` + `partymimic selfcheck` run on the staged
 tree and the C++ policy stack is compared with the Python replica used by Sim2Sim. None of it touches a robot.
 """
 from __future__ import annotations
@@ -28,11 +28,11 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from . import ortlib
 from . import registry as REG
 from .audio import audio_timing, playback
 from .core import CPP, PY, REPO, Logger, Run, die, now, read_json, sh, sha256, write_json
 
-ORT_PY = REPO / ".venv/lib/python3.12/site-packages/onnxruntime/capi"
 PREPARE_CHORD = "F1+F3"
 # Default dance trigger chords, in assignment order (user vocabulary R1/R2/L1/L2 + A/B/X/Y/UP/DOWN/LEFT/RIGHT). L2+B is the emergency chord and is NEVER assigned; every chord is >= 2 keys, has no START, is pairwise
 # exclusive with all others and with the prepare chord (validated by chord_problems before use). The assignments are written into config.yaml: nothing in the C++ binary maps a dance to a key.
@@ -235,38 +235,93 @@ def template_rules(stage: Path, dcfg: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- dev build / checks
-def _src_hash() -> str:
+def _src_hash(ort_version: str = "", ort_library_sha256: str = "") -> str:
+    """Cache key of the C++ development build.
+
+    The template sources, the bundled ONNX Runtime headers and the pip runtime selected
+    for this build are all inputs.  Without the runtime hash a venv upgrade (for example
+    onnxruntime 1.23.2 -> 1.32.0) would silently reuse a binary linked against the old ABI.
+    """
     h = hashlib.sha256()
     for f in framework_files():
         if not f.startswith("third_party/"):
             h.update(f.encode()); h.update((CPP / f).read_bytes())
+    for p in sorted((CPP / "third_party/onnxruntime/include").rglob("*")):
+        if p.is_file():
+            h.update(str(p.relative_to(CPP)).encode()); h.update(p.read_bytes())
     h.update((CPP / "dev/CMakeLists.txt").read_bytes()); h.update((CPP / "dev/golden_actions.cpp").read_bytes())
+    h.update(f"onnxruntime:{ort_version}:{ort_library_sha256}".encode())
     return h.hexdigest()[:16]
 
 
+def _devbuild_env(ort_lib: Path) -> dict:
+    """Environment for the dev binary: its copied ORT first, then the caller's library path."""
+    cur = os.environ.get("LD_LIBRARY_PATH", "")
+    return {"LD_LIBRARY_PATH": f"{ort_lib}:{cur}" if cur else str(ort_lib)}
+
+
+def _stage_ort_library(ort_root: Path, library: Path) -> Path:
+    """Copy the real pip library (not a user-made symlink) and create the two link names CMake/ld.so use."""
+    lib = ort_root / "lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    dst = lib / library.name
+    shutil.copy2(library, dst)
+    for name in ("libonnxruntime.so.1", "libonnxruntime.so"):
+        link = lib / name
+        if link.name == dst.name:
+            continue
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(dst.name)
+    return dst
+
+
+def _linked_ort(exe: Path, env: dict) -> tuple[Path | None, str]:
+    """Resolve the ONNX Runtime ldd reports for the dev binary (used to reject a wrong/system copy)."""
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return None, "ldd unavailable"
+    r = subprocess.run([ldd, str(exe)], capture_output=True, text=True, env={**os.environ, **env})
+    if r.returncode:
+        return None, f"ldd rc={r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}"
+    for line in r.stdout.splitlines():
+        if "libonnxruntime.so" in line and "=>" in line:
+            target = line.split("=>", 1)[1].strip().split(" (")[0].strip()
+            if not target or target == "not found":
+                return None, line.strip()
+            return Path(target).resolve(), line.strip()
+    return None, "no libonnxruntime.so entry in ldd output"
+
+
 def dev_template_build(log) -> dict:
-    """Build the fixed template ONCE per source state on this x86 PC (cached): returns dict(ok, dir, exe, golden, env). Never per package."""
+    """Build the fixed template ONCE per source + ONNX Runtime state on this x86 PC (cached): dict(ok, dir, exe, golden, env)."""
     rep = dict(ok=False)
-    sos = sorted(ORT_PY.glob("libonnxruntime.so.*")) if ORT_PY.exists() else []
-    if not sos:
-        rep["reason"] = "pip onnxruntime shared library not found"
+    ort_info = ortlib.probe(sys.executable, ortlib.header_api_version(CPP))
+    if not ort_info.get("ok"):
+        rep["reason"] = "pip onnxruntime shared library not usable for the C++ dev build: " + str(ort_info.get("error") or "unknown error")
         return rep
-    root = REPO / ".cache/devbuild" / _src_hash()
+    library = Path(ort_info["library"])
+    root = REPO / ".cache/devbuild" / _src_hash(str(ort_info.get("version") or ""), sha256(library))
     exe, golden = root / "build/partymimic", root / "build/dev/golden_actions"
     ort = root / "ort"
-    env = {"LD_LIBRARY_PATH": f"/usr/local/lib:{ort / 'lib'}"}
-    if exe.exists() and golden.exists():
-        return dict(ok=True, dir=str(root), exe=str(exe), golden=str(golden), env=env, cached=True)
-    shutil.rmtree(REPO / ".cache/devbuild", ignore_errors=True)
-    (root).mkdir(parents=True)
+    ort_lib = ort / "lib"
+    staged = ort_lib / library.name
+    env = _devbuild_env(ort_lib)
+    if exe.exists() and golden.exists() and staged.is_file():
+        if not shutil.which("ldd"):
+            return dict(ok=True, dir=str(root), exe=str(exe), golden=str(golden), env=env, cached=True,
+                        onnxruntime=f"{ort_info.get('version')} ({library})", ort_library=str(library))
+        linked, detail = _linked_ort(exe, env)
+        if linked is not None and linked == staged.resolve():
+            return dict(ok=True, dir=str(root), exe=str(exe), golden=str(golden), env=env, cached=True,
+                        onnxruntime=f"{ort_info.get('version')} ({library})", ort_library=str(library))
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
     src = root / "src"
     shutil.copytree(CPP, src, ignore=shutil.ignore_patterns("build", "logs", "assets", "analysis", ".git", "__pycache__"))
     (ort / "lib").mkdir(parents=True)
     shutil.copytree(CPP / "third_party/onnxruntime/include", ort / "include")
-    so = sos[0]
-    shutil.copy2(so, ort / "lib" / so.name)
-    (ort / "lib/libonnxruntime.so.1").symlink_to(so.name)
-    (ort / "lib/libonnxruntime.so").symlink_to(so.name)
+    staged = _stage_ort_library(ort, library)
     lg = root / "devbuild.log"
     lg.write_text("")
     if sh(["cmake", "-S", src, "-B", root / "build", "-DCMAKE_BUILD_TYPE=Release", f"-DPM_ORT_ROOT={ort}"], log=lg).returncode or \
@@ -274,7 +329,16 @@ def dev_template_build(log) -> dict:
         shutil.rmtree(root, ignore_errors=True)
         rep["reason"] = f"dev build of the template failed (see {lg})"
         return rep
-    return dict(ok=True, dir=str(root), exe=str(exe), golden=str(golden), env=env, cached=False)
+    linked, detail = _linked_ort(exe, env)
+    if shutil.which("ldd") and (linked is None or linked != staged.resolve()):
+        shutil.rmtree(root, ignore_errors=True)
+        rep["reason"] = f"dev build does not load the pip onnxruntime {staged}: {detail or linked}"
+        return rep
+    write_json(root / "build.json", dict(created=now(), python=ort_info.get("python"), python_version=ort_info.get("python_version"),
+                                         onnxruntime=ort_info.get("version"), library=str(library), library_sha256=sha256(library),
+                                         source_hash=_src_hash(str(ort_info.get("version") or ""), sha256(library)), framework_version=framework_version()))
+    return dict(ok=True, dir=str(root), exe=str(exe), golden=str(golden), env=env, cached=False,
+                onnxruntime=f"{ort_info.get('version')} ({library})", ort_library=str(library))
 
 
 def golden_states(default_pos, k: int):
@@ -329,7 +393,8 @@ def dev_check(stage: Path, entries: list[dict], work: Path, log) -> dict:
             par[e["name"]] = f"n/a ({type(ex).__name__}: {ex})"
     rep.update(passed=(chk.returncode == 0 and sc.returncode == 0 and "SELFCHECK PASS" in txt), check_rc=chk.returncode, rc=sc.returncode, summary=[l for l in txt.splitlines() if l.startswith("SELFCHECK")][-1:],
                check=chk.stdout.strip().splitlines()[:1], n_pass=txt.count("[PASS]"), n_warn=txt.count("[WARN]"), n_fail=txt.count("[FAIL]"), log=str(work / "selfcheck.txt"),
-               template_build="cached" if b.get("cached") else "built now", python_replica_vs_cpp_max_abs=par, note="x86 dev PC with pip onnxruntime; the robot's own build.sh re-runs check + selfcheck on aarch64")
+               template_build="cached" if b.get("cached") else "built now", onnxruntime=b.get("onnxruntime"), python_replica_vs_cpp_max_abs=par,
+               note="x86 dev PC with pip onnxruntime; the robot's own build.sh re-runs check + selfcheck on aarch64")
     return rep
 
 

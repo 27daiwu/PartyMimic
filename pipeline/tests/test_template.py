@@ -495,5 +495,61 @@ class TestAudio(unittest.TestCase):
         self.assertEqual((a.music, a.music_offset, a.music_volume), (["a=/x/s.pcm"], ["a=0.3"], ["a=60"]))
 
 
+class TestOrtDiscovery(unittest.TestCase):
+    def test_library_selection_prefers_installed_version_and_follows_symlinks(self):
+        from pmpipe import ortlib
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "onnxruntime"; capi = pkg / "capi"; capi.mkdir(parents=True)
+            one = capi / "libonnxruntime.so.1.23.2"; one.write_bytes(b"one")
+            two = capi / "libonnxruntime.so.1.32.0"; two.write_bytes(b"two")
+            (capi / "libonnxruntime.so").symlink_to(one.name)
+            (capi / "libonnxruntime.so.1").symlink_to(one.name)
+            (capi / "libonnxruntime_providers_shared.so").write_bytes(b"not the core runtime")
+            self.assertEqual(ortlib.find_library(pkg, "1.23.2"), one.resolve())
+            self.assertEqual(ortlib.find_library(pkg, "1.32.0"), two.resolve())
+            self.assertEqual(ortlib.find_library(pkg, None), two.resolve())          # no metadata: deterministic highest version
+
+    def test_library_selection_accepts_bare_user_symlink(self):
+        from pmpipe import ortlib
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "onnxruntime"; capi = pkg / "capi"; capi.mkdir(parents=True)
+            real = capi / "libonnxruntime.so.1.23.2"; real.write_bytes(b"x")
+            (capi / "libonnxruntime.so").symlink_to(real.name)                     # manual link must not hide the real library
+            self.assertEqual(ortlib.find_library(pkg, "1.23.2"), real.resolve())
+
+    def test_active_interpreter_and_bundled_c_api_contract(self):
+        from pmpipe import ortlib
+        cpp = REPO / "deploy/partymimic_cpp"
+        r = ortlib.probe(sys.executable, ortlib.header_api_version(cpp))
+        if not r.get("ok"):
+            self.skipTest("onnxruntime not available in this test environment: " + str(r.get("error")))
+        self.assertEqual(Path(r["library"]), Path(r["library"]).resolve())
+        self.assertTrue(Path(r["library"]).is_file())
+        self.assertTrue(r["api_supported"])
+        # the search must go through the running interpreter, never a fixed site-packages path
+        for f in ("pipeline/pmpipe/package.py", "pipeline/pmpipe/cli.py"):
+            self.assertNotIn("lib/python3.", (REPO / f).read_text())
+
+    def test_dev_cache_key_tracks_onnxruntime_and_headers(self):
+        from pmpipe import package as P
+        base = P._src_hash("1.23.2", "a" * 64)
+        self.assertNotEqual(base, P._src_hash("1.32.0", "a" * 64))
+        self.assertNotEqual(base, P._src_hash("1.23.2", "b" * 64))
+
+    def test_stage_library_creates_cmake_and_soname_links(self):
+        from pmpipe import package as P
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "libonnxruntime.so.1.23.2"; src.write_bytes(b"x")
+            dst = P._stage_ort_library(Path(td) / "ort", src)
+            self.assertEqual(dst.read_bytes(), b"x")
+            for name in ("libonnxruntime.so.1", "libonnxruntime.so"):
+                self.assertEqual((dst.parent / name).resolve(), dst.resolve())
+        with tempfile.TemporaryDirectory() as td:                                   # a real file already named .so.1 must not self-link
+            src = Path(td) / "libonnxruntime.so.1"; src.write_bytes(b"y")
+            dst = P._stage_ort_library(Path(td) / "ort", src)
+            self.assertEqual((dst.parent / "libonnxruntime.so").resolve(), dst.resolve())
+            self.assertFalse((dst.parent / "libonnxruntime.so.1").is_symlink())
+
+
 if __name__ == "__main__":
     unittest.main()
