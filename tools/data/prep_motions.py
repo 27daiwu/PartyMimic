@@ -1,7 +1,7 @@
 """Convert G1 clips to mjlab tracking motions at 50 Hz: joint_pos / joint_vel and the world pose and velocity of every
 body, taken from MuJoCo forward kinematics of mjlab's G1 so that references and simulated bodies share one definition.
 Sources: any4hdmi npz (``qpos`` [T, 36] = root xyz, root quat wxyz, 29 joints in mjlab's G1 joint order, 30 Hz),
-BONES-SEED G1 csv (120 Hz) or the LAFAN1 G1 retarget csv of tools/download_data.sh (30 Hz).
+BONES-SEED G1 csv (120 Hz) or the LAFAN1 G1 retarget csv of tools/download_data.sh lafan1 (30 Hz).
 
   python prep_motions.py --src <dir with *.npz> --out <dir> [--fps-in 30] [--fps 50]
   python prep_motions.py --format bones --src <extracted g1/csv> --out <dir> [--list <paths>] [--workers 16] [--lean]

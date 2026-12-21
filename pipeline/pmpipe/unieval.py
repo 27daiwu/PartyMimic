@@ -316,7 +316,7 @@ def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: st
     Never touches pm/admission.json. Needs `./pm sim2sim` (or at least `./pm export`) to have produced final/assets/it<N>."""
     import subprocess
     import sys
-    from .core import REPO, PY, Logger, die, load_cfg, now, sha256, write_json
+    from .core import REPO, PY, Logger, die, load_cfg, now, py_env, sha256, write_json
     log = log or Logger(run.logs / "unified.log")
     cfg = load_cfg("eval", cfg_name)
     fin = run.admission().get("final") or {}
@@ -342,7 +342,7 @@ def validate(run, cfg_name: str = "unified_v1", it: int | None = None, conds: st
     jf, rf = out / "jobs.json", out / "runs.json"
     jf.write_text(json.dumps(jobs, default=float))
     log(f"unified validation: {len(jobs)} runs ({len(cs)} conditions), it{it}, procs {procs}")
-    env = {**__import__("os").environ, "PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}
+    env = {**__import__("os").environ, **py_env({"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})}
     r = subprocess.run([PY, str(REPO / "pipeline/pmpipe/unieval_worker.py"), "--jobs", str(jf), "--out", str(rf), "--procs", str(procs)], env=env, capture_output=True, text=True)
     (out / "worker.log").write_text(r.stdout + r.stderr[-4000:])
     if r.returncode or not rf.exists():

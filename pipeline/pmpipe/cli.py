@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import core
-from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, read_csv, read_json, say, sh, sha256, shell_quote, snapshot_cfgs,
+from .core import (CONFIGS, DATASETS, PY, REPO, RESULTS, Dance, Logger, Run, die, gpus, load_cfg, now, pick_gpu, py_env, read_csv, read_json, say, sh, sha256, shell_quote, snapshot_cfgs,
                    tmux, tmux_has, tmux_kill_window, tmux_window, tmux_windows, train_procs, write_json)
 
 PM_ENV = f"export PYTHONPATH={REPO / 'pipeline'}:{REPO / 'src'}" + "".join(f" {k}={shell_quote(os.environ[k])}" for k in ("PM_RESULTS", "PM_DATASETS") if k in os.environ)
@@ -196,6 +196,9 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
         ensure_support_windows(run, sess or run.session, None, a)
         return run
     # ---- fresh start / resume
+    from .preflight import clear_fatal_error, require_g1, require_gpu
+    clear_fatal_error(run)
+    require_g1(checkpoint=not run.init_pt.exists(), context=f"training {d.name}/{run.id}")
     if run.done("train_done") and run.iteration() < target:  # extend a finished run
         for mk in ("train_done", "eval_done", "post_done"):
             if run.marker(mk).exists():
@@ -203,6 +206,7 @@ def start_training(a, iters: int | None, resume: bool = False) -> Run:
     g = pick_gpu(getattr(a, "gpu", "auto"), getattr(a, "num_envs", None) or (256 if smoke else tcfg["num_envs"]))
     if g["index"] is None:
         die("no CUDA GPU detected (nvidia-smi failed)")
+    require_gpu(gpu=g["index"], context=f"training {d.name}/{run.id}")
     for w in g["warnings"]:
         say("[pm] WARNING:", w)
     others = [p for p in train_procs() if str(run.train) not in p]
@@ -250,10 +254,22 @@ def ensure_support_windows(run: Run, sess: str, gpu, a):
     if "eval" not in ws and not run.done("eval_done"):
         say("[pm] eval daemon:", tmux_window(sess, "eval", eval_daemon_cmd(run, "", gpu)))
     if not getattr(a, "no_tb", False) and "tensorboard" not in ws:
+        from .tbwait import url_file, valid_training_data, write_url
         port = int(getattr(a, "tb_port", None) or 6006)
         while not tb_port_free(port) and port < 6100:
             port += 1
-        say(f"[pm] tensorboard: http://localhost:{port}  ", tmux_window(sess, "tensorboard", f"{REPO / '.venv/bin/tensorboard'} --logdir {run.tb} --port {port} --bind_all 2>&1 | tee -a {run.logs}/tensorboard.log"))
+        try:
+            url_file(run).unlink()
+        except FileNotFoundError:
+            pass
+        tb = f"{REPO / '.venv/bin/tensorboard'} --logdir {run.tb} --port {port} --bind_all"
+        if valid_training_data(run):
+            url = write_url(run, port)
+            say(f"[pm] tensorboard: {url}  ", tmux_window(sess, "tensorboard", f"{tb} 2>&1 | tee -a {run.logs}/tensorboard.log"))
+        else:
+            wait = f"{PM_ENV}; {PY} -m pmpipe.tbwait --dance {run.dance.name} --run-id {run.id} --port {port}"
+            say("[pm] tensorboard: waiting for the first valid training row; the URL will appear in `./pm status` and the tensorboard window once ready",
+                tmux_window(sess, "tensorboard", f"{wait} && {{ {tb} 2>&1 | tee -a {run.logs}/tensorboard.log; }}"))
     if "monitor" not in ws:
         tmux_window(sess, "monitor", f"{REPO / 'pm'} status {run.dance.name} --run-id {run.id} --watch")
 
@@ -320,6 +336,13 @@ def status_text(run: Run, tcfg_iters=None) -> str:
     else:
         L.append("train: no log yet")
     L.append(f"checkpoints: {len(run.ckpts())} (latest {run.ckpts()[-1] if run.ckpts() else '-'})   markers: {' '.join(sorted(p.name for p in run.state.glob('*') if p.suffix == '')) if run.state.exists() else '-'}")
+    from .tbwait import url_file, valid_training_data
+    tb_url = url_file(run)
+    if sess and "tensorboard" in tmux_windows(sess) and valid_training_data(run) and tb_url.is_file():
+        L.append("tensorboard: " + tb_url.read_text().strip())
+    fatal = read_json(run.state / "fatal_error.json", {})
+    if fatal:
+        L.append(f"last failure: {fatal.get('title')} [{fatal.get('kind')}]  (see {run.logs / 'supervisor.log'})")
     ev = read_csv(run.eval / "summary.csv")
     if ev:
         L.append("eval (it balance fidelity combined surv full_mpjpe; failed clips also show alive MPJPE / reached fraction):")
@@ -374,6 +397,8 @@ def cmd_status(a):
 def cmd_eval(a):
     d = _dance(a)
     run = d.run(getattr(a, "run_id", None))
+    from .preflight import require_g1
+    require_g1(checkpoint=False, context=f"evaluation {d.name}/{run.id}")
     ecfg = _eval_cfg(a, run)
     if a.ckpt:
         from . import evaluator as E
@@ -391,7 +416,7 @@ def cmd_eval(a):
     if live_session(run) and "eval" in tmux_windows(live_session(run)):
         say("[pm] the eval daemon is running (tmux window 'eval'); showing its results. Use --select for the final balance-first selection.")
     else:
-        sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env={"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}, check=True)
+        sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env=py_env({"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}), check=True)
     from .post import candidates, hard_reeval, select
     if a.select:
         log = Logger(run.logs / "post.log")
@@ -408,8 +433,10 @@ def _final_it(run: Run, a) -> int | None:
 
 def cmd_export(a):
     from .post import candidates, export_model, hard_reeval, select
+    from .preflight import require_g1
     d = _dance(a)
     run = d.run(getattr(a, "run_id", None))
+    require_g1(checkpoint=False, context=f"export {d.name}/{run.id}")
     ecfg, dcfg = _eval_cfg(a, run), _deploy_cfg(a, run)
     log = Logger(run.logs / "post.log")
     it = a.it
@@ -426,17 +453,24 @@ def cmd_export(a):
 
 
 def cmd_sim2sim(a):
-    from .post import export_model, select_and_validate, sim2sim, sim2sim_gate
+    from .post import existing_sim2sim_artifact, export_model, select_and_validate, sim2sim, sim2sim_gate
+    from .preflight import require_g1
     d = _dance(a)
     run = d.run(getattr(a, "run_id", None))
     ecfg, dcfg = _eval_cfg(a, run), _deploy_cfg(a, run)
     log = Logger(run.logs / "post.log")
     if a.it:  # one specific checkpoint, ad-hoc (does not change the admission record)
-        art = export_model(run, a.it, ecfg, dcfg, log)
+        art = existing_sim2sim_artifact(run, a.it)
+        if art is None:
+            require_g1(checkpoint=False, context=f"Sim2Sim {d.name}/{run.id}")
+            art = export_model(run, a.it, ecfg, dcfg, log)
+        else:
+            log(f"sim2sim it{a.it}: reusing existing ONNX and deploy params (no training checkpoint or G1 download resources required)")
         res = sim2sim(run, art, ecfg, log, procs=a.procs, n=a.n)
         g = sim2sim_gate(res, ecfg)
         print(json.dumps(g, indent=1))
         sys.exit(0 if g["passed"] else 1)
+    require_g1(checkpoint=False, context=f"Sim2Sim {d.name}/{run.id}")
     adm = select_and_validate(run, ecfg, dcfg, log, procs=a.procs)
     print(f"[pm] admission: {adm['real_robot_admission']}  final it{adm.get('final', {}).get('iteration')}  -> {run.reports / 'SELECTION_REPORT.md'}")
     sys.exit(0 if adm["real_robot_admission"] == "PASS" else 1)
@@ -787,6 +821,10 @@ def cmd_run(a):
         from .postprocess import runhook
         auto_rid = not a.run_id
         a.run_id = runhook.run_id_for(pp, a.run_id)  # never the formal run name
+    tname = getattr(a, "train_cfg", None) or "robust_d_v1"
+    target = getattr(a, "iters", None) or (100 if getattr(a, "smoke", False) else load_cfg("train", tname)["iterations"])
+    from .preflight import needs_g1_checkpoint, require_g1
+    require_g1(checkpoint=needs_g1_checkpoint(_find_run(a), target), context=f"pipeline {d.name}")
     if not a.foreground:
         # re-exec ourselves inside tmux window `pipeline` so it survives the terminal
         run_id = a.run_id or ("smoke" if a.smoke else None)
@@ -883,8 +921,12 @@ def cmd_run(a):
         run = start_training(a_train, a.iters)
     ecfg = _eval_cfg(a, run)
     log("waiting for training", target=run.manifest().get("iterations"), it=run.iteration())
+    from .preflight import DETERMINISTIC_FAILURE_RC, fatal_error_text, read_fatal_error
     while not run.done("train_done"):
         time.sleep(30)
+        fatal = read_fatal_error(run)
+        if fatal:
+            die(fatal_error_text(fatal), DETERMINISTIC_FAILURE_RC)
         if run.done("gate_fail"):
             die("short-run gate failed earlier: refusing to continue training", 9)
         sess = live_session(run)
@@ -904,7 +946,7 @@ def cmd_run(a):
     while not run.done("eval_done"):
         time.sleep(20)
         if live_session(run) is None or "eval" not in tmux_windows(live_session(run)):
-            sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env={"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})
+            sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env=py_env({"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}))
             run.mark("eval_done")
     log("evaluation done")
     if getattr(a, "stop_after", None) == "eval":
@@ -987,6 +1029,10 @@ def _wait_stage(run: Run, d: Dance, marker: str, log, poll: int = 20):
         time.sleep(poll)
         alive = bool(train_procs(run.train)) or _supervisor_alive(run, d)
         gone = 0 if alive else gone + 1
+        from .preflight import DETERMINISTIC_FAILURE_RC, fatal_error_text, read_fatal_error
+        fatal = read_fatal_error(run)
+        if fatal:
+            die(fatal_error_text(fatal), DETERMINISTIC_FAILURE_RC)
         if gone >= 6:
             die(f"stage-1 training ended without marker '{marker}' (supervisor aborted?). See {run.logs / 'supervisor.log'}; fix and re-run `./pm run`", 10)
     log("stage 1 finished", it=run.iteration())
@@ -1001,7 +1047,7 @@ def _gate_on_checkpoint(run: Run, d: Dance, it: int, cap_it: int, prev: list, lo
         sess = live_session(run)
         if time.time() - t0 > 600 and not (sess and "eval" in tmux_windows(sess)):
             log("eval daemon not running: evaluating the gate checkpoint here")
-            sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env={"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})
+            sh([PY, "-m", "pmpipe.evald", "--dance", d.name, "--run-id", run.id, "--once"], env=py_env({"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}))
             if not all(p.exists() for p in need):
                 return "FAIL", ["evaluation result missing: treated as FAIL"], {}, {}
             break
@@ -1234,6 +1280,7 @@ def _sim2sim_ok() -> bool:
 
 def cmd_doctor(a):
     ok = True
+    from .preflight import GPU_FIX_ADVICE, g1_missing, gpu_section_error, run_gpu_probe
 
     def chk(name, cond, detail=""):
         nonlocal ok
@@ -1243,11 +1290,32 @@ def cmd_doctor(a):
     chk("main venv", Path(PY).exists(), PY)
     chk("Sim2Sim stack (mujoco + onnxruntime + repo G1 model)", _sim2sim_ok(), "")
     chk("C++ framework", (core.CPP / "CMakeLists.txt").exists(), str(core.CPP))
-    chk("pretrained checkpoint", (REPO / "checkpoints/g1_mlp.pt").exists())
+    ckpt_ok = (REPO / "checkpoints/g1_mlp.pt").is_file()
+    g1_desc_missing = g1_missing(checkpoint=False)
+    chk("pretrained checkpoint", ckpt_ok, "" if ckpt_ok else " -> run: tools/download_data.sh")
+    chk("G1 description + MJCF", not g1_desc_missing,
+        "" if not g1_desc_missing else "; ".join(g1_desc_missing) + " -> run: tools/download_data.sh")
     chk("dataset root", DATASETS.exists(), str(DATASETS))
     chk("tmux", Path(core.TMUX).exists(), core.TMUX)
     g = gpus()
-    chk("GPU", bool(g), "; ".join(f"{x['index']}:{x['name']} free {x['free_mib']} MiB util {x['util']}%" for x in g))
+    chk("GPU inventory (nvidia-smi)", bool(g), "; ".join(f"{x['index']}:{x['name']} free {x['free_mib']} MiB util {x['util']}%" for x in g))
+    # Same selection as training, then the same isolated import/init probe the trainer uses.
+    gp = pick_gpu("auto", 4096)
+    probe = run_gpu_probe(gpu=gp["index"])
+    t, w, imp = probe.get("torch") or {}, probe.get("warp") or {}, probe.get("training_imports") or {}
+    perr = probe.get("probe_error")
+    chk("training import chain (torch -> partymimic.env)", bool(imp.get("ok")),
+        imp.get("import", "") if imp.get("ok") else (gpu_section_error(imp) or perr or "failed"))
+    chk("PyTorch CUDA:0 initialization", bool(t.get("ok")),
+        (f"torch {t.get('version')} / CUDA {t.get('cuda_version')}: {t.get('name')}" if t.get("ok") else (gpu_section_error(t) or perr or "initialization failed")))
+    chk("Warp CUDA:0 initialization", bool(w.get("ok")),
+        (f"warp {w.get('version')}, devices {w.get('devices')}" if w.get("ok") else (gpu_section_error(w) or perr or "initialization failed")))
+    if not probe.get("ok"):
+        print("  GPU fix:")
+        for line in GPU_FIX_ADVICE.splitlines()[1:]:
+            print("  " + line)
+        if probe.get("_stderr_tail"):
+            print("  probe stderr tail:\n" + str(probe["_stderr_tail"]).rstrip())
     chk("pip onnxruntime lib (dev C++ selfcheck)", bool(list(core.REPO.glob(".venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.*"))))
     chk("g++/cmake", bool(subprocess.run("which g++ cmake", shell=True, capture_output=True).stdout))
     print("configs:", json.dumps(core.list_cfgs(), ensure_ascii=False))
@@ -1296,7 +1364,7 @@ def build_parser():
     s = add("eval", cmd_eval, "评估：补评未评估的 checkpoint；--select 做硬复评+平衡优先筛选；--ckpt 评估指定权重")
     s.add_argument("--select", action="store_true"); s.add_argument("--ckpt", nargs="*", default=None, help="路径或迭代数"); s.add_argument("--hard", action="store_true"); s.add_argument("--reps", type=int, default=None); s.add_argument("--seed", type=int, default=None); s.add_argument("--eval-cfg", default=None)
     s = add("export", cmd_export, "导出选定 checkpoint 的 ONNX + 一致性校验 + 部署资产"); s.add_argument("--it", type=int, default=None); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
-    s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录)")
+    s = add("sim2sim", cmd_sim2sim, "筛选 + 导出 + Sim2Sim 部署链闭环 + 写准入记录（失败则不准入）"); s.add_argument("--it", type=int, default=None, help="只对该迭代做一次性 Sim2Sim(不改准入记录；已有导出 ONNX/资产时无需训练权重或 G1 资源)")
     s.add_argument("--procs", type=int, default=16); s.add_argument("--n", type=int, default=None, help="Sim2Sim 采样初态数（默认取评估配置 sim2sim.n=14）；每工况总初态 = n + 10 个真机站姿"); s.add_argument("--eval-cfg", default=None); s.add_argument("--deploy-cfg", default=None)
     s = sub.add_parser("dance-entry", help="登记模型 -> 机载 config.yaml 的 YAML 块（含 sha256）+ 拷贝命令；--apply <解压的包目录> 直接改包目录（不重新编译）"); s.add_argument("name")
     s.add_argument("--load", default=None, help="加载键，如 F3+X（默认取第一个不冲突的）"); s.add_argument("--config", default=None, help="现有 config.yaml（检查按键冲突 / max_run_s / 机器人级参数一致）"); s.add_argument("--apply", default=None); s.set_defaults(fn=cmd_dance_entry)

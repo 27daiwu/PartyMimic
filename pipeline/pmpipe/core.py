@@ -112,10 +112,42 @@ def sh(cmd, *, log=None, env=None, cwd=None, check=False, capture=False, timeout
     return r
 
 
+def is_wsl2() -> bool:
+    """True inside WSL2. WSL_DISTRO_NAME is the standard marker; /proc/version covers stripped environments."""
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def cuda_ld_library_path() -> str:
+    """LD_LIBRARY_PATH with WSL2's libcuda dir prepended when needed; no change on native Linux.
+
+    Warp 1.16 can report CUDA error 100 if a Linux CUDA package is found before the WSL2
+    driver library. `/usr/lib/wsl/lib/libcuda.so.1` is the Windows driver's paravirtualised
+    library. Keep all existing entries; do not set CUDA_VISIBLE_DEVICES (GPU choice belongs
+    to the caller). PM_WSL_CUDA_LIB_DIR is a test/unusual-mount override.
+    """
+    current = os.environ.get("LD_LIBRARY_PATH", "")
+    if not is_wsl2():
+        return current
+    libdir = os.environ.get("PM_WSL_CUDA_LIB_DIR", "/usr/lib/wsl/lib")
+    if not (Path(libdir) / "libcuda.so.1").is_file():
+        return current
+    if libdir in current.split(":"):
+        return current
+    return f"{libdir}:{current}" if current else libdir
+
+
 def py_env(extra: dict | None = None) -> dict:
     """Environment of the training / evaluation / export processes (same as the validated train_ythn.sh)."""
     cache = REPO / ".cache/torch_compile"
     e = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{REPO / 'src'}", "OMP_NUM_THREADS": "4"}
+    ld = cuda_ld_library_path()
+    if ld:
+        e["LD_LIBRARY_PATH"] = ld
     if cache.exists():
         e.update(TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"), TRITON_CACHE_DIR=str(cache / "triton"))
     e.update(extra or {})
@@ -295,9 +327,33 @@ def tmux_windows(session: str) -> list[str]:
     return r.stdout.split() if r.returncode == 0 else []
 
 
+def _tmux_shell_env() -> str:
+    """Explicit exports for tmux windows: a pre-existing tmux server has its own (possibly stale) env."""
+    path = os.environ.get("PATH", "")
+    local_bin = str(Path.home() / ".local/bin")
+    parts = ([local_bin] + [p for p in path.split(":") if p]) if path else []
+    exports = []
+    if parts:
+        exports.append("export PATH=" + shell_quote(":".join(dict.fromkeys(parts))))
+    else:
+        exports.append("export PATH=$HOME/.local/bin:$PATH")
+    ld = cuda_ld_library_path()
+    if ld:
+        exports.append("export LD_LIBRARY_PATH=" + shell_quote(ld))
+    pypath = os.environ.get("PYTHONPATH", "")
+    if pypath:
+        exports.append("export PYTHONPATH=" + shell_quote(pypath))
+    return "; ".join(exports) + "; " if exports else ""
+
+
 def tmux_window(session: str, name: str, shell_cmd: str, cwd: Path | str = REPO) -> str:
-    """Start `shell_cmd` in tmux window `name` of `session` (session created on demand). Idempotent: an existing window is left alone."""
-    wrapped = f"bash -lc {shell_quote(f'set -o pipefail; export PATH=$HOME/.local/bin:$PATH; cd {cwd}; {shell_cmd}; rc=$?; echo; echo [window {name} finished rc=$rc]; sleep 86400')}"
+    """Start `shell_cmd` in tmux window `name` of `session` (session created on demand). Idempotent: an existing window is left alone.
+
+    PATH, LD_LIBRARY_PATH (including the WSL2 libcuda dir) and PYTHONPATH are exported in the window
+    itself, so a tmux server started with an older environment cannot hide the GPU from Python children.
+    """
+    inner = f"set -o pipefail; {_tmux_shell_env()}cd {shell_quote(str(cwd))}; {shell_cmd}; rc=$?; echo; echo [window {name} finished rc=$rc]; sleep 86400"
+    wrapped = f"bash -lc {shell_quote(inner)}"
     if not tmux_has(session):
         r = tmux("new-session", "-d", "-s", session, "-n", name, wrapped)
         return "created session" if r.returncode == 0 else f"FAILED: {r.stderr}"

@@ -14,7 +14,7 @@
 
 --md: sim2real's datasets/motiondecode (https://github.com/EGalahad/sim2real); --md-src: the G1 CSVs of MotionDecode
 (https://huggingface.co/datasets/CMRobot/MotionDecode, samples/); --xml: the RP1 MJCF (default data/rp1_28dof_mjlab,
-from tools/download_data.sh). The test-set manifests store the absolute MJCF path.
+from tools/download_data.sh rp1). The test-set manifests store the absolute MJCF path.
 """
 import argparse
 import csv

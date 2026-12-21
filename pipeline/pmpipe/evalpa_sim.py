@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def run_onnx(a, out: Path):
     from . import unieval as U
-    from .core import PY, load_cfg
+    from .core import PY, load_cfg, py_env
     from .evalpa import find_sidecar, render_md
     cfg = load_cfg("eval", a.config)
     sc = Path(a.sidecar) if a.sidecar else find_sidecar(a.padded)
@@ -23,7 +23,7 @@ def run_onnx(a, out: Path):
     jf, rf = out / "jobs.json", out / "runs.json"
     jf.write_text(json.dumps(jobs, default=float))
     r = subprocess.run([PY, str(REPO / "pipeline/pmpipe/unieval_worker.py"), "--jobs", str(jf), "--out", str(rf), "--procs", str(a.procs)],
-                       env={**__import__("os").environ, "PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"}, capture_output=True, text=True)
+                       env={**__import__("os").environ, **py_env({"PYTHONPATH": f"{REPO / 'pipeline'}:{REPO / 'src'}"})}, capture_output=True, text=True)
     (out / "worker.log").write_text(r.stdout + r.stderr[-4000:])
     if r.returncode or not rf.exists():
         sys.exit(f"worker failed rc={r.returncode}, see {out / 'worker.log'}")

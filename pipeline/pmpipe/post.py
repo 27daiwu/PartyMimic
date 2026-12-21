@@ -90,6 +90,22 @@ def select(run: Run, R: dict[int, dict], ecfg: dict, log) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- export / sim2sim
+def existing_sim2sim_artifact(run: Run, it: int) -> dict | None:
+    """Reuse an already exported ONNX + deploy params without requiring training weights.
+
+    Sim2Sim itself needs only the policy, its deploy params and the padded reference. The checkpoint,
+    the pretraining checkpoint and the G1 training description are export-time resources.
+    """
+    onnx = run.final / f"onnx/{run.dance.name}_it{it:06d}.onnx"
+    assets = run.final / f"assets/it{it:06d}"
+    params = assets / "policy_params.txt"
+    if not (onnx.is_file() and onnx.stat().st_size > 0 and params.is_file() and params.stat().st_size > 0):
+        return None
+    ckpt = run.ckpt(it)
+    return dict(iteration=it, checkpoint=str(ckpt) if ckpt.is_file() else None, onnx=str(onnx),
+                yaml=str(onnx.with_suffix(".yaml")), assets=str(assets), parity=None)
+
+
 def export_model(run: Run, it: int, ecfg: dict, dcfg: dict, log) -> dict:
     """ONNX export of ckpt `it` + ONNX parity + deploy assets (policy_params.txt / motion.bin ...). Returns the artifact dict."""
     d = run.final / "onnx"

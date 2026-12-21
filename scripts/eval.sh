@@ -8,6 +8,7 @@
 # SET=<any4hdmi dataset dir> scores that set instead (e.g. the Extreme set of tools/data/kungfu.py write), -> <out_dir>/set/
 set -eu
 cd "$(dirname "$0")/.."
+. tools/wsl_cuda_env.sh
 CKPT=${1:?usage: bash scripts/eval.sh <ckpt.pt> <out_dir> [g1|rp1]}; OUT=$(realpath -m "${2:?out_dir}"); ROBOT=${3:-g1}
 S2R=${SIM2REAL:?set SIM2REAL to a checkout of github.com/EGalahad/sim2real}
 mkdir -p "$OUT"

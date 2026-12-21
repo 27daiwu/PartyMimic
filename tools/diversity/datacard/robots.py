@@ -1,6 +1,7 @@
 """Robot specs of the kinematic features. MJCF: G1 from unitree_mujoco (the model the published numbers used; its key
 bodies sit up to 7 mm from those of the rev-1.0 G1 of mjlab), RP1 from PartyMimic's data/rp1_28dof_mjlab
-(tools/download_data.sh); override with ``DATACARD_MJCF_<NAME>`` (e.g. ``DATACARD_MJCF_G1_29DOF``).
+(`tools/download_data.sh rp1`); the G1 MJCF comes from `tools/download_data.sh diversity`. Override both with
+``DATACARD_MJCF_<NAME>`` (e.g. ``DATACARD_MJCF_G1_29DOF``).
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ ROBOTS: dict[str, RobotSpec] = {
     "rp1_28dof": RobotSpec(
         name="rp1_28dof",
         default_mjcf=str(DATA / "rp1_28dof_mjlab/rp1_28dof.xml"),
-        hint="tools/download_data.sh",
+        hint="tools/download_data.sh rp1",
         num_joints=28,
         root_body="base_link",
         key_bodies=(
@@ -55,7 +56,7 @@ ROBOTS: dict[str, RobotSpec] = {
     "g1_29dof": RobotSpec(
         name="g1_29dof",
         default_mjcf=str(DATA / "unitree_mujoco_g1/g1_29dof.xml"),
-        hint="tools/download_data.sh",
+        hint="tools/download_data.sh diversity",
         num_joints=29,
         root_body="pelvis",
         key_bodies=(

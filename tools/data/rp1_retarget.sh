@@ -3,7 +3,8 @@
 #   HHT=<human-humanoid-tools checkout> tools/data/rp1_retarget.sh <G1 CSV dir> <out dir> [source fps, default 50]
 # Input: tools/data/rp1_data.py g1csv (50 Hz) or md_in (120 Hz) output; its shard_* subdirectories are retargeted one
 # after another into <out dir>/shard_* (run several copies on separate input dirs to use more GPUs). Robot presets:
-# assets/hhtools_robots (G1 source, RP1 target with the zero-pose calibration), meshes from tools/download_data.sh.
+# assets/hhtools_robots (G1 source, RP1 target with the zero-pose calibration); meshes from tools/download_data.sh
+# (G1, default) and tools/download_data.sh rp1 (RP1).
 # Resumable: a rerun skips finished clips (a Newton crash kills the worker, so each shard is retried).
 set -u
 IN=$(realpath "${1:?G1 CSV dir}"); OUT=$(realpath -m "${2:?out dir}"); SFPS=${3:-50}

@@ -120,11 +120,23 @@ class State:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- stages
+def preflight_resources(a, d: Dance, rid: str, tcfg: dict, stages: list[str]) -> None:
+    """Fail fast when the default G1 resources are absent, before import/detach and before training."""
+    if not any(s in stages for s in ("train", "select", "export", "sim2sim")):
+        return
+    from .preflight import needs_g1_checkpoint, require_g1
+    existing = d.run(rid) if rid in d.index()["runs"] else None
+    target = a.iters or (100 if a.smoke else tcfg["iterations"])
+    need_ckpt = "train" in stages and not a.init_from and needs_g1_checkpoint(existing, target)
+    require_g1(checkpoint=need_ckpt, context=f"pipeline {d.name}/{rid}")
+
+
 def run_stages(a):
     d = Dance(a.name)
     tcfg = load_cfg("train", a.train_cfg)
     rid, dev = resolve_run_id(a, tcfg)
     stages = stage_list(a)
+    preflight_resources(a, d, rid, tcfg, stages)
     log = Logger(d.dir / "logs" / "oneclick.log")
     st = State(d, rid)
     log(f"=== partymimic one-click: dance={d.name} run={rid} stages={','.join(stages)} deviates_from_default={dev} ===")
@@ -166,6 +178,11 @@ def run_stages(a):
         if rc:
             gate = "PASS" if run.done("gate_pass") else ("FAIL" if run.done("gate_fail") else "PENDING")
             st.set("train", status="FAILED", iterations=run.iteration(), gate=gate, gate_pass=run.done("gate_pass"), train_done=run.done("train_done"), returncode=rc)
+        from .preflight import DETERMINISTIC_FAILURE_RC, fatal_error_text, read_fatal_error
+        fatal = read_fatal_error(run)
+        if fatal:
+            log(fatal_error_text(fatal))
+            die(fatal_error_text(fatal), DETERMINISTIC_FAILURE_RC)
         need(log, rc, "train")
         gate = "PASS" if run.done("gate_pass") else ("FAIL" if run.done("gate_fail") else "PENDING")
         st.set("train", status="COMPLETED", iterations=run.iteration(), gate=gate, gate_pass=run.done("gate_pass"), train_done=run.done("train_done"), returncode=0)
@@ -267,6 +284,7 @@ def cmd_run(a):
     tcfg = load_cfg("train", a.train_cfg)
     rid, dev = resolve_run_id(a, tcfg)
     stages = stage_list(a)
+    preflight_resources(a, d, rid, tcfg, stages)
     if a.foreground or "train" not in stages and set(stages) <= {"import", "select", "export", "package", "report"}:
         return run_stages(a)
     # detach: the (cheap, fail-fast) import runs here, everything else in tmux session pm1c-<name>-<run>
