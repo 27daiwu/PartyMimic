@@ -139,10 +139,18 @@ def run(onnx, init, authority=0.3, ramp_s=0.3, run_s=1.0, ref_mode="paused", gua
     return out
 
 def init_from_trace(path, row=0):
-    import pandas as pd
-    P = load_params(); d = pd.read_csv(path); r = d.iloc[row]; n = P["names"]
-    return dict(q=np.array([r["q:" + x] for x in n]), dq=np.array([r["dq:" + x] for x in n]),
-                quat=np.array([r["quat_w"], r["quat_x"], r["quat_y"], r["quat_z"]]), gyro=np.array([r["gyro_x"], r["gyro_y"], r["gyro_z"]]))
+    # stdlib CSV only: pandas is not a project dependency (a fresh `uv sync` must run Sim2Sim).
+    import csv
+    P = load_params(); n = P["names"]
+    with open(path, newline="") as f:
+        for i, r in enumerate(csv.DictReader(f)):
+            if i == row:
+                break
+        else:
+            raise IndexError(f"{path}: no trace row {row}")
+    return dict(q=np.array([float(r["q:" + x]) for x in n]), dq=np.array([float(r["dq:" + x]) for x in n]),
+                quat=np.array([float(r[k]) for k in ("quat_w", "quat_x", "quat_y", "quat_z")]),
+                gyro=np.array([float(r[k]) for k in ("gyro_x", "gyro_y", "gyro_z")]))
 
 def ss(x): 
     x = np.clip(x, 0, 1); return x * x * x * (10 + x * (-15 + 6 * x))

@@ -77,6 +77,37 @@ class TestParamsResolution(unittest.TestCase):
         self.assertEqual(len(d["params_sha256"]), 16)
         self.assertEqual(len(d["effort_lim"]), 29)
 
+    def test_trace_initial_state_needs_no_pandas(self):
+        trace = next((REPO / "pipeline/ref_data/walkrun_real_runs").glob("*/trace.csv"), None)
+        if trace is None:
+            self.skipTest("archived real trace missing")
+        from unittest import mock
+        import builtins
+        from sim2sim_deploy import init_from_trace
+        real_import = builtins.__import__
+
+        def blocked(name, *args, **kwargs):
+            if name == "pandas" or name.startswith("pandas."):
+                raise ModuleNotFoundError("pandas blocked for this test")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=blocked):
+            s = init_from_trace(str(trace))
+        self.assertEqual(len(s["q"]), 29)
+        self.assertEqual(len(s["dq"]), 29)
+        self.assertEqual(len(s["quat"]), 4)
+        self.assertEqual(len(s["gyro"]), 3)
+
+    def test_wrapper_makes_the_run_params_canonical(self):
+        import subprocess
+        params = REPO / "deploy/partymimic_cpp/assets/ssb/policy_params.txt"
+        code = ("import sys; sys.path[:0] = [%r, %r]; sys.argv = ['sim2sim_bench.py', '--params', %r]; "
+                "import sim2sim_bench, pm_stack; print(pm_stack.resolved_params_path())") % (
+            str(REPO / "pipeline/sim2sim"), str(REPO / "pipeline/pmpipe"), str(params))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(REPO))
+        self.assertEqual(r.returncode, 0, r.stderr[-1000:])
+        self.assertEqual(r.stdout.strip().splitlines()[-1], str(params))
+
 
 class TestRampDefault(unittest.TestCase):
     def test_deploy_run_default_is_the_shipped_three_tenths(self):
