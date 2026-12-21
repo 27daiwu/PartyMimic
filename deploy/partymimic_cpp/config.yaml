@@ -1,0 +1,74 @@
+# PartyMimic 部署配置—— 唯一配置文件。改完执行 ./start.sh --restart，不需要重新编译。
+# 严格解析：未知键、重复键、非法组合键、缺文件都会让服务拒绝启动并写明原因。
+# 固定保护（不可配置）：双击 START = 交还 WalkRun；L2+B = 紧急阻尼；急停锁存文件；guard / guardian / 失稳退出。
+framework: V2.6.2
+package: dev_example
+
+keys:
+  prepare: F1+F3        # 进入舞蹈选择（此时什么都不会加载或接管），再按下面某个舞蹈自己的组合键
+
+# 灯光与音乐（音乐文件放在 audio/，格式 16 kHz 单声道 16-bit .pcm 或同格式 .wav）
+audio:
+  light: true               # 跳舞期间灯带粉红 RGB(255,105,180)，整个舞蹈期间持续刷新
+  idle_color: [0, 0, 255]   # 舞蹈结束 / 异常退出后恢复的待机色 [R, G, B]
+  light_refresh_s: 1.0      # 粉红色重发间隔（秒）
+
+# 本文件即框架唯一配置（也是打包模板：打包只替换 framework / package / dances 三处）。
+# 舞蹈：trigger = 该舞蹈的启动键（先 F1+F3）；run_s = 舞蹈窗口（秒）；enabled: false = 随包携带但不可用
+# 模型文件默认在 assets/<name>/（policy.onnx、policy_params.txt、motion.bin），完整性由 assets/manifest.sha256 自动维护
+# audio：music 开关，pcm 文件名，offset_s 音乐相对舞蹈开始的偏移（秒，负数提前，只能在前导 1 s 内），volume 音量 0~100（默认 60）
+dances:
+  - name: example
+    trigger: L1+A
+    run_s: 7.1
+    audio:
+      music: false
+      pcm: example.pcm
+      offset_s: 0.0
+      volume: 60
+# 测试模式（./start.sh --mode 名称；不带参数默认 dance）
+modes:
+  - name: check
+    ref: check
+    run_s: 3.0
+    desc: "只读准入检查，永不接管"
+  - name: hold
+    ref: paused
+    run_s: 3.0
+    desc: "接管后保持舞蹈第 0 帧 3 秒再交还 WalkRun"
+    validated: true
+  - name: exit
+    ref: paused
+    run_s: 8.0
+    desc: "保持第 0 帧最长 8 秒；运动中双击 START 验证主动退出"
+  - name: clip2
+    ref: running
+    run_s: 2.0
+    desc: "播放舞蹈前 2 秒再交还"
+  - name: clip4
+    ref: running
+    run_s: 4.0
+    desc: "播放舞蹈前 4 秒再交还"
+  - name: dance
+    ref: running
+    run_s: dance
+    desc: "整段舞蹈 + 1 秒前导冻结 + 0.5 秒末帧保持后交还"
+
+runtime:
+  entry_fsm_allowed: [500, 505, 801, 802]   # 允许从哪些原厂 FSM 接管（WalkRun 族）；0 / 1 永远拒绝
+  run_s: 3.0              # 非模式启动时的默认窗口
+  authority: 1.0          # 策略权限（1.0 = 完整权限，0.05~0.9 的中间值不稳定）
+  ref_mode: paused        # 非模式启动时的参考：paused / running
+  ramp_s: 0.3             # 权限 0 → authority 的平滑时间
+  end_hold_s: 0.5         # 舞蹈结束后参考冻结多久再交还
+  lead_in_s: 1.0          # 舞蹈前冻结首帧的前导时间（训练片段的一部分）
+  max_run_s: 12           # 单次窗口上限（必须 ≥ 最长舞蹈； 打包按动作时长自动写，无固定 60 s 截断）
+  max_authority: 1.0
+  tts: 1                  # 语音播报（仅 6 句）：1 开 / 0 只写日志
+  tts_volume: 100         # 语音音量（与舞蹈音乐音量无关）
+  announce_wait_s: 0.5    # “开始舞蹈”播完后再等多久才接管
+  standby_max: 3          # 预热几个舞蹈的 runner（加快 F1+F3 之后的响应）
+  log_mode: compact       # 日志：compact（默认，精简）| full（含 50 Hz 全量，仅回放/调试用）
+  log_trace_hz: 10        # compact 轨迹采样频率（1/2/5/10/25/50 Hz；故障、限位裁剪等关键 tick 始终记录）
+  log_keep_runs: 20       # 只保留最近多少次运行目录
+  log_max_mb: 2048        # 运行目录总大小上限（MB），超出删最旧
