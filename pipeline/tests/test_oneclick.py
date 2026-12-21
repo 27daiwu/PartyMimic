@@ -160,7 +160,7 @@ class TestOneclickRules(unittest.TestCase):
                 return 9
             with mock.patch.object(O, "Dance", return_value=d), mock.patch.object(O, "load_cfg", return_value={"name": "robust_d_v1", "iterations": 40000}), \
                  mock.patch.object(O, "resolve_run_id", return_value=("robust_d_v1", False)), mock.patch.object(O, "stage_list", return_value=["train"]), \
-                 mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=stopped):
+                 mock.patch.object(O, "preflight_resources"), mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=stopped):
                 with self.assertRaises(SystemExit) as cm:
                     O.run_stages(a)
             self.assertEqual(cm.exception.code, 9)
@@ -189,7 +189,7 @@ class TestOneclickRules(unittest.TestCase):
                 return {"name": "kun_v2"}, None
             with mock.patch.object(O, "Dance", return_value=d), mock.patch.object(O, "load_cfg", return_value={"name": "robust_d_v1", "iterations": 40000}), \
                  mock.patch.object(O, "resolve_run_id", return_value=("robust_d_v1", False)), mock.patch.object(O, "stage_list", return_value=["sim2sim"]), \
-                 mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=fake_call), \
+                 mock.patch.object(O, "preflight_resources"), mock.patch.object(O.PPC, "plan_from_args", return_value=None), mock.patch.object(O, "call_pm", side_effect=fake_call), \
                  mock.patch.object(O, "summary", return_value=""), mock.patch("pmpipe.registry.try_register", side_effect=fake_reg):
                 O.run_stages(a)
             self.assertNotIn("register", calls)       # no separate `pm register` subprocess any more
